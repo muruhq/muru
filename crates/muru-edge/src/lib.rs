@@ -40,6 +40,7 @@ pub mod detour;
 pub mod development;
 pub mod endpoints;
 pub mod errors;
+pub mod filters;
 pub mod finished;
 pub mod grpc;
 pub mod headers;
@@ -2613,6 +2614,10 @@ async fn serve<I>(
                     limits: Arc::clone(&in_force),
                     server_name: None,
                     virtual_host: routing.host_name(host.as_deref(), &listener),
+                    names: shared
+                        .access_log
+                        .wants_hosts()
+                        .then(|| routing.names_of(host.as_deref(), &listener)),
                     app,
                     release,
                     group,

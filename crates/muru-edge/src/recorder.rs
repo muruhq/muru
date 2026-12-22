@@ -931,6 +931,7 @@ pub(crate) mod tests {
             release: "r3".to_owned(),
             host: "localhost".to_owned(),
             virtual_host: String::new(),
+            names: None,
             referer: None,
             user_agent: None,
             group: "default".to_owned(),

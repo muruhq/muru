@@ -730,6 +730,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     trailer.extend(request_notes(resolved));
     trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(resolved.filters.notes(&resolved.serving));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, false));
     trailer.extend(place_notes(resolved));
@@ -1192,6 +1193,7 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
     trailer.extend(request_notes(resolved));
     trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(resolved.filters.notes(&resolved.serving));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, true));
     trailer.extend(place_notes(resolved));

@@ -517,12 +517,39 @@ impl Classed {
     }
 }
 
+/// The releases that take requests, with what tells which classes apply
+/// to theirs.
+pub fn taking_requests(store: &Store, changes: &[Change]) -> Vec<Classed> {
+    taking(store, changes)
+        .into_iter()
+        .map(|release| {
+            Classed::new(
+                &release.app.name,
+                &release.id,
+                &release.app.settings.client_classes,
+                &release.spec,
+            )
+        })
+        .collect()
+}
+
+/// A release that takes requests.
+#[derive(Debug, Clone)]
+pub struct Taking {
+    /// Its application's record.
+    pub app: crate::model::App,
+    /// The release.
+    pub id: String,
+    /// What it is.
+    pub spec: ReleaseSpec,
+}
+
 /// The releases that take requests: each application's serving release,
 /// those a route's traffic policy gives a share or a class, with the
 /// active overlays laid over the routes, and the candidates of the
 /// rollouts under way. With planned `changes` made, the serving release
 /// is the one they leave.
-pub fn taking_requests(store: &Store, changes: &[Change]) -> Vec<Classed> {
+pub fn taking(store: &Store, changes: &[Change]) -> Vec<Taking> {
     let overlays = store.overlays().unwrap_or_default();
     let states = store.overlay_states().unwrap_or_default();
     let mut routes = store.routes().unwrap_or_default();
@@ -606,12 +633,11 @@ pub fn taking_requests(store: &Store, changes: &[Change]) -> Vec<Classed> {
                 .or_else(|| store.release(&name, &id).ok().map(|release| release.spec));
 
             if let Some(spec) = spec {
-                taking.push(Classed::new(
-                    &name,
-                    &id,
-                    &after.settings.client_classes,
-                    &spec,
-                ));
+                taking.push(Taking {
+                    app: after.clone(),
+                    id,
+                    spec,
+                });
             }
         }
     }

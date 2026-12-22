@@ -2,7 +2,7 @@
 
 # Applied files
 
-The keys of the files `muructl apply` reads, which say what the daemon serves: applications and their releases, hosts, routes, upstreams, services and overlays, with the client classes, rate limits and conditions that belong to them. A file of this kind kept beside a project's code is named `muru.deploy.toml`, since `muru.toml` there is the project's settings, which have other keys. `muructl deploy` reads a file of that name in its source directory: the `deployment` key and the `[app.NAME]` table of the application it deploys, and it refuses one that holds a release table, another application's table, hosts or routes. A table of the daemon's own configuration here, such as `[[listener]]` or `[limits]`, is refused. A client class, rate limit or condition may not have the name of one the daemon's own file defines. A relative path is taken from the file's directory, except a release's own static directories and error pages, which are taken from its source directory; apply sends the daemon the absolute paths.
+The keys of the files `muructl apply` reads, which say what the daemon serves: applications and their releases, hosts, routes, upstreams, services and overlays, with the client classes, request filters, rate limits and conditions that belong to them. A file of this kind kept beside a project's code is named `muru.deploy.toml`, since `muru.toml` there is the project's settings, which have other keys. `muructl deploy` reads a file of that name in its source directory: the `deployment` key and the `[app.NAME]` table of the application it deploys, and it refuses one that holds a release table, another application's table, hosts or routes. A table of the daemon's own configuration here, such as `[[listener]]` or `[limits]`, is refused. A client class, request filter, rate limit or condition may not have the name of one the daemon's own file defines. A relative path is taken from the file's directory, except a release's own static directories and error pages, which are taken from its source directory; apply sends the daemon the absolute paths.
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/deployment.schema.json`.
 
@@ -20,6 +20,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `host` | table of tables, {ref}`[host.NAME] <config-deployment-host-name>` |  | Virtual hosts by name. |
 | `overlay` | table of tables, {ref}`[overlay.NAME] <config-deployment-overlay-name>` |  | Overlays by name: partial configuration laid over the routes and applications while active. |
 | `rate_limit` | table of tables, {ref}`[rate_limit.NAME] <config-deployment-rate-limit-name>` |  | Rate limits by name, from the daemon's own file or an applied one. |
+| `request_filter` | array of tables, {ref}`[[request_filter]] <config-deployment-request-filter>` |  | Request filters: names for some requests, which `access_log`, `access_log_exclude` and the lists of `muructl requests --follow` choose them by, from the daemon's own file or an applied one. A filter here is for every application, and takes the place of one of its name that an application or its project defines. |
 | `route` | array of tables, {ref}`[[route]] <config-deployment-route>` |  | Routes, in the order written. |
 | `service` | table of tables, {ref}`[service.NAME] <config-deployment-service-name>` |  | Services by name: commands the daemon keeps running. |
 | `snapshot` | boolean | `false` | Whether `muructl deploy` deploys a snapshot of the source: the project's files packed as `muructl source pack` packs them and stored by the daemon, which the release runs from, in place of the source directory itself. `--snapshot` and `--no-snapshot` say so for one deploy. A key of the `muru.deploy.toml` that `muructl deploy` reads alone; `muructl apply` does nothing with it. |
@@ -283,7 +284,7 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `concurrency` | integer | the release's | Requests an ASGI worker's event loop takes at once. |
-| `match` | table, {ref}`[app.NAME.release.ID.groups.NAME.match] <config-deployment-app-name-release-id-groups-name-match>` |  | What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path. |
+| `match` | table, {ref}`[request_filter.match] <config-deployment-request-filter-match>` |  | What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path. |
 | `max_lifetime` | string | the release's | How long a worker of the group lives before it is replaced, for example 1h, with jitter. |
 | `max_requests` | integer | the release's | Requests a worker of the group serves before it is replaced, with jitter. |
 | `max_surge` | integer | the release's | How many workers the group may run over its count while workers are swapped. |
@@ -297,19 +298,6 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | `sync_threads` | integer | the release's | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | the release's | Application threads per worker. |
 | `timeouts` | table, {ref}`[app.NAME.release.ID.timeouts] <config-deployment-app-name-release-id-timeouts>` |  | The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's. |
-
-(config-deployment-app-name-release-id-groups-name-match)=
-## `[app.NAME.release.ID.groups.NAME.match]`
-
-The requests a worker group takes for its paths: every list given must name the request's class, host or method.
-
-The same keys apply at `[app.NAME.release.ID.requests.match]`.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `client_class` | array of strings |  | Client classes. |
-| `host` | array of strings |  | Hosts: a virtual host's name or a name it answers to, or under `muructl run` the name the request carries. |
-| `method` | array of strings |  | Methods, compared in upper case. |
 
 (config-deployment-app-name-release-id-instrumentation)=
 ## `[[app.NAME.release.ID.instrumentation]]`
@@ -408,7 +396,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 | `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well. |
 | `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
 | `hash` | array of strings | `["sha256"]` | The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`. |
-| `match` | table, {ref}`[app.NAME.release.ID.groups.NAME.match] <config-deployment-app-name-release-id-groups-name-match>` |  | What the rule asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries. |
+| `match` | table, {ref}`[request_filter.match] <config-deployment-request-filter-match>` |  | What the rule asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries. |
 | `max_body_size` | string | the release's | The largest body of a request the rule covers, for example 100MB. |
 | `max_file_size` | string |  | The largest file of an upload, for example 10MB, where that is less than the body may be; a file is bounded by `max_body_size` when absent. Needs `upload`. |
 | `max_files` | integer | `100` | The most files of one request. Needs `upload`. |
@@ -873,6 +861,41 @@ The same keys apply at `[route.match]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `client_class` | array of strings |  | Client classes. |
+
+(config-deployment-request-filter)=
+## `[[request_filter]]`
+
+A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `all_of` | string or array of strings |  | Request filters that all have to match. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `slow:DURATION` and `path:PATTERN`. |
+| `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `group` | string or array of strings |  | The worker group that served the request, or a list of them. |
+| `match` | table, {ref}`[request_filter.match] <config-deployment-request-filter-match>` |  | The client classes, hosts and methods of the requests, each list any of its entries. |
+| `name` | string | required | The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names. |
+| `none_of` | string or array of strings |  | Request filters none of which may match. |
+| `paths` | array of strings |  | Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees. |
+| `reason` | string or array of strings |  | Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them. |
+| `slower_than` | string |  | The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open. |
+| `status` | integer or string or array of integers or strings |  | The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these. |
+| `virtual_host` | string or array of strings |  | The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone. |
+| `websocket_close` | string or array of strings |  | How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them. |
+
+(config-deployment-request-filter-match)=
+## `[request_filter.match]`
+
+The requests a worker group takes for its paths: every list given must name the request's class, host or method.
+
+The same keys apply at `[app.NAME.release.ID.groups.NAME.match]` and `[app.NAME.release.ID.requests.match]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `client_class` | array of strings |  | Client classes. |
+| `host` | array of strings |  | Hosts: a virtual host's name or a name it answers to, or under `muructl run` the name the request carries. |
+| `method` | array of strings |  | Methods, compared in upper case. |
 
 (config-deployment-route)=
 ## `[[route]]`

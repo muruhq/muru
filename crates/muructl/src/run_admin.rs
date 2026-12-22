@@ -302,6 +302,8 @@ pub struct RunState {
     pub connections: muru_edge::ConnectionCounts,
     /// The access log.
     pub access_log: Arc<AccessLog>,
+    /// The request filters its lists name.
+    pub filters: Arc<crate::run_filters::InForce>,
     /// Recent host and worker output.
     pub logs: Logs,
     /// The host's control connection.
@@ -2390,16 +2392,36 @@ impl Admin for Service {
     ) -> Result<Response<Self::WatchRequestsStream>, Status> {
         use futures::StreamExt as _;
 
-        let watch = muru_edge::finished::Watch::parse(&request.into_inner())
-            .map_err(Status::invalid_argument)?;
+        // One application is served, so a reader that names none asks for
+        // its requests, and may name its filters.
+
+        let watch =
+            muru_edge::finished::Watch::parse_for(&request.into_inner(), Some(&self.state.app))
+                .map_err(Status::invalid_argument)?;
 
         watch
-            .refuse_strict(&muru_common::filters::Set::default())
+            .refuse_strict(&self.state.access_log.defined())
             .map_err(Status::failed_precondition)?;
 
         let batches = muru_edge::finished::watch(&self.state.access_log, watch);
 
         Ok(Response::new(Box::pin(batches.map(Ok))))
+    }
+
+    async fn list_request_filters(
+        &self,
+        request: Request<pb::ListRequestFiltersRequest>,
+    ) -> Result<Response<pb::ListRequestFiltersResponse>, Status> {
+        let app = request.into_inner().app;
+
+        if !app.is_empty() && app != self.state.app {
+            return Err(Status::not_found(format!(
+                "no application named {app}; this run serves {}",
+                self.state.app
+            )));
+        }
+
+        Ok(Response::new(self.state.filters.filters().listed(&app)))
     }
 
     type WatchHistoryStream = muru_controller::history::PointStream;

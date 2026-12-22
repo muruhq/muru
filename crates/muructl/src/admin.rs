@@ -4688,6 +4688,104 @@ pub fn entries(given: &[String]) -> Vec<String> {
     given.to_vec()
 }
 
+/// What `muructl filters` shows.
+#[derive(Args)]
+pub struct FiltersArgs {
+    /// Only the filters that a list for this application may name: its
+    /// own, its project's, the node's and Muru's.
+    pub app: Option<String>,
+
+    /// Show what names the filters, each with the ones it names, instead
+    /// of the filters.
+    #[arg(long)]
+    pub used: bool,
+
+    #[command(flatten)]
+    pub socket: SocketArgs,
+
+    #[command(flatten)]
+    pub output: JsonArgs,
+}
+
+/// Show the request filters that are defined, or with `--used` what
+/// names them. A name that nothing defines is said on standard error.
+pub async fn filters(args: FiltersArgs) -> anyhow::Result<()> {
+    let mut client = client::connect(&args.socket.endpoint()?).await?;
+    let answer = client
+        .list_request_filters(pb::ListRequestFiltersRequest {
+            app: args.app.unwrap_or_default(),
+        })
+        .await
+        .map_err(explain)?
+        .into_inner();
+
+    if args.output.json {
+        return print_answer(&answer);
+    }
+
+    let cells = |texts: &[&str]| texts.iter().map(|&text| text.to_owned()).collect();
+
+    if args.used {
+        if answer.lists.is_empty() {
+            println!("nothing names a request filter");
+            return Ok(());
+        }
+
+        let mut rows: Vec<Vec<String>> = vec![cells(&["WHAT", "FILTERS"])];
+
+        for list in &answer.lists {
+            rows.push(vec![list.what.clone(), list.entries.join(", ")]);
+        }
+
+        crate::instances::print_table(&rows);
+    } else {
+        let mut rows: Vec<Vec<String>> = vec![cells(&[
+            "NAME", "LEVEL", "FOR", "PATH", "MATCHES", "USED BY",
+        ])];
+
+        for filter in &answer.filters {
+            let or_dash = |text: String| {
+                if text.is_empty() {
+                    "-".to_owned()
+                } else {
+                    text
+                }
+            };
+
+            rows.push(vec![
+                filter.name.clone(),
+                filter.level.clone(),
+                if filter.releases.is_empty() {
+                    "every application".to_owned()
+                } else {
+                    filter.releases.join(", ")
+                },
+                filter.path.clone(),
+                if filter.circular {
+                    format!("{} (nothing: a circle of names)", filter.definition)
+                } else {
+                    filter.definition.clone()
+                },
+                or_dash(filter.used_by.join("; ")),
+            ]);
+        }
+
+        crate::instances::print_table(&rows);
+    }
+
+    let undefined: std::collections::BTreeSet<&String> = answer
+        .lists
+        .iter()
+        .flat_map(|list| &list.undefined)
+        .collect();
+
+    for warning in undefined {
+        eprintln!("muru: warning: {warning}");
+    }
+
+    Ok(())
+}
+
 /// The entries of an option that says which requests to take. With
 /// nothing in it, it is refused: it reads as every request, and was
 /// likely meant as none.
@@ -7400,9 +7498,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
     // The deployment the application belongs to and how it was chosen,
     // with what the deploy did or warns of beside it.
 
-    for warning in &release.deploy_warnings {
-        eprintln!("muru: warning: {warning}");
-    }
+    print_warnings(&release);
 
     for note in &release.deploy_notes {
         eprintln!("muru: note: {note}");
@@ -8790,6 +8886,7 @@ pub async fn rollout(command: RolloutCommand) -> anyhow::Result<()> {
                 "muru: release {}@{} is {} and serving",
                 release.app, release.id, release.state
             );
+            print_warnings(&release);
             Ok(())
         }
         RolloutCommand::Status {
@@ -12176,6 +12273,14 @@ pub async fn release_wait(
     Ok(())
 }
 
+/// What a deploy, a rollback or a promotion warns of about the release
+/// it moved the traffic to.
+fn print_warnings(release: &pb::Release) {
+    for warning in &release.deploy_warnings {
+        eprintln!("muru: warning: {warning}");
+    }
+}
+
 /// Roll an application back to its previous release.
 pub async fn rollback(app: String, socket: SocketArgs, json: bool) -> anyhow::Result<()> {
     let mut client = client::connect(&socket.endpoint()?).await?;
@@ -12193,6 +12298,7 @@ pub async fn rollback(app: String, socket: SocketArgs, json: bool) -> anyhow::Re
         "muru: rolled back to {}@{} ({})",
         release.app, release.id, release.state
     );
+    print_warnings(&release);
     Ok(())
 }
 

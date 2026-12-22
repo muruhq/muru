@@ -193,7 +193,7 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
         # The name that nothing defines is warned of once, and with
         # --strict the stream is refused for it.
 
-        assert said.count("names the request filter bots, which is not defined") == 1
+        assert said.count("names the request filter bots, which plain-wsgi@r1 does not") == 1
         assert said.startswith("muru: warning: --any-of names")
 
         strict = Following(socket, "--any-of", "bots", "--strict")
@@ -237,7 +237,7 @@ def test_the_daemon_streams_the_requests_its_edge_finishes(daemon: Daemon) -> No
         "requests", "shop", "--follow", "--none-of", "probes", "--strict", check=False
     )
     assert strict.returncode != 0
-    assert "none_of names the request filter probes, which is not defined" in strict.stderr
+    assert "none_of names the request filter probes, which shop@r1 does not" in strict.stderr
 
     refused = daemon.muructl("requests", "--follow", "--query", "all", check=False)
     assert refused.returncode != 0

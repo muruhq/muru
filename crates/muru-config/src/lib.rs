@@ -2712,6 +2712,310 @@ impl From<Vec<String>> for FilterNames {
     }
 }
 
+/// A status a request filter matches: a number, a range such as
+/// `500-503` or a class such as `4xx`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FilterStatus {
+    /// One status.
+    Number(u16),
+    /// A range or a class of them, or one written as text.
+    Text(String),
+}
+
+/// The statuses a request filter matches, of which one alone may be
+/// written without a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FilterStatuses {
+    /// One status, range or class.
+    One(FilterStatus),
+    /// Several, any of which a response may have.
+    Many(Vec<FilterStatus>),
+}
+
+impl FilterStatuses {
+    fn list(&self) -> &[FilterStatus] {
+        match self {
+            Self::One(status) => std::slice::from_ref(status),
+            Self::Many(statuses) => statuses,
+        }
+    }
+}
+
+/// A `[[request_filter]]` table (section 11.2, ADR 0148): a name for
+/// some requests, which the access log's lists, the lists of
+/// `muructl requests --follow` and other filters choose them by. A
+/// request matches when every key given holds, and a key with several
+/// entries holds when any of them does, except `all_of` and `none_of`.
+/// A filter only says which requests are seen, and changes nothing for
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestFilter {
+    /// The filter's name: lowercase letters, digits and hyphens, up to
+    /// 63 characters. `errors`, `http-errors`, `websocket-errors` and
+    /// `slow` are Muru's own filters, and `all`, `none` and `path` are
+    /// entries of a list, so no filter may have one of these names.
+    pub name: String,
+    /// Path patterns, one of which covers the request's path: each a
+    /// prefix on segment boundaries, in which `*` stands for exactly one
+    /// segment, so `/healthz` covers `/healthz` and every path under it.
+    /// A filter for every application compares the path the client sent;
+    /// one that names an application, or that an application or a
+    /// project defines, the path the application sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Whether each of `paths` covers that path alone, and not the paths
+    /// under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub exact: Option<bool>,
+    /// The client classes (section 4.14), hosts and methods of the
+    /// requests, each list any of its entries.
+    #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<GroupMatch>,
+    /// The application the request is for, or a list of them. A key of a
+    /// filter for the whole node alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<FilterNames>,
+    /// The virtual host that took the request, by its name in the
+    /// configuration, or a list of them. A key of a filter for the whole
+    /// node alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_host: Option<FilterNames>,
+    /// The worker group that served the request, or a list of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<FilterNames>,
+    /// The response's status: a number such as 404, a range such as
+    /// `500-503`, a class such as `4xx`, or a list of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<FilterStatuses>,
+    /// The least total time, for example 500ms. The record of a
+    /// WebSocket closing never matches, since its time is how long the
+    /// socket was open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slower_than: Option<String>,
+    /// Muru's reason for a response it made itself, such as
+    /// `queue_timeout`, or a list of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FilterNames>,
+    /// How a WebSocket closed, on the record of it closing: `normal`,
+    /// `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`,
+    /// `protocol_error`, `server_error` or `other`, or a list of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_close: Option<FilterNames>,
+    /// Request filters, at least one of which has to match: names,
+    /// `slow:DURATION` and `path:PATTERN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any_of: Option<FilterNames>,
+    /// Request filters that all have to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_of: Option<FilterNames>,
+    /// Request filters none of which may match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none_of: Option<FilterNames>,
+}
+
+/// Read a `[[request_filter]]` table defined at `level`: what is wrong in
+/// it itself. A name in it that nothing defines is no mistake.
+pub fn read_request_filter(
+    filter: &RequestFilter,
+    level: muru_common::filters::Level,
+) -> Result<muru_common::filters::Filter, String> {
+    use muru_common::filters::{CLOSES, Entry, Kind, Level, check_name, parse_list, parse_status};
+
+    check_name(&filter.name).map_err(|error| format!("request_filter: {error}"))?;
+
+    let fail = |error: String| format!("request_filter {}: {error}", filter.name);
+
+    // The names a key gives, each of the form `is` takes.
+
+    let names = |key: &str,
+                 given: &Option<FilterNames>,
+                 is: &dyn Fn(&str) -> bool,
+                 what: &str|
+     -> Result<Vec<String>, String> {
+        let Some(given) = given else {
+            return Ok(Vec::new());
+        };
+
+        if given.list().is_empty() {
+            return Err(fail(format!("{key} has nothing in it")));
+        }
+
+        match given.list().iter().find(|name| !is(name)) {
+            Some(name) => Err(fail(format!("{key}: {name:?} is not {what}"))),
+            None => Ok(given.list().to_vec()),
+        }
+    };
+
+    let entries =
+        |key: &str, given: &Option<FilterNames>, kind: Kind| -> Result<Vec<Entry>, String> {
+            let Some(given) = given else {
+                return Ok(Vec::new());
+            };
+
+            if given.list().is_empty() {
+                return Err(fail(format!("{key} has nothing in it")));
+            }
+
+            parse_list(given.list(), kind).map_err(|error| fail(format!("{key}: {error}")))
+        };
+
+    if level != Level::Operator {
+        for (key, given) in [
+            ("app", filter.app.is_some()),
+            ("virtual_host", filter.virtual_host.is_some()),
+        ] {
+            if given {
+                return Err(fail(format!(
+                    "{key} is for a filter of the whole node; this one matches the requests of \
+                     its own application alone"
+                )));
+            }
+        }
+    }
+
+    check_group_match(filter.matches.as_ref()).map_err(fail)?;
+
+    if filter.exact == Some(true) && filter.paths.is_empty() {
+        return Err(fail("exact needs paths".to_owned()));
+    }
+
+    let paths = filter
+        .paths
+        .iter()
+        .map(|path| {
+            muru_common::paths::check_text(path)?;
+            muru_common::patterns::Pattern::parse(&muru_common::paths::of_text(path))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|error| fail(format!("paths: {error}")))?;
+
+    let statuses = filter.status.as_ref().map(FilterStatuses::list);
+
+    if statuses.is_some_and(<[FilterStatus]>::is_empty) {
+        return Err(fail("status has nothing in it".to_owned()));
+    }
+
+    let status = statuses
+        .unwrap_or_default()
+        .iter()
+        .map(|status| match status {
+            FilterStatus::Number(number) => parse_status(&number.to_string()),
+            FilterStatus::Text(text) => parse_status(text),
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|error| fail(format!("status: {error}")))?;
+
+    let slower_than = filter
+        .slower_than
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .map_err(|error| fail(format!("slower_than: {error}")))?;
+
+    let is_reason = |reason: &str| {
+        !reason.is_empty()
+            && reason
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    };
+
+    let matches = filter.matches.clone().unwrap_or_default();
+
+    let read = muru_common::filters::Filter {
+        name: filter.name.clone(),
+        paths,
+        exact: filter.exact.unwrap_or(false),
+        methods: matches
+            .method
+            .iter()
+            .map(|method| method.to_ascii_uppercase())
+            .collect(),
+        hosts: matches
+            .host
+            .iter()
+            .map(|host| host.to_ascii_lowercase())
+            .collect(),
+        client_classes: matches.client_class,
+        apps: names("app", &filter.app, &valid_name, "an application's name")?,
+        virtual_hosts: names(
+            "virtual_host",
+            &filter.virtual_host,
+            &|name| !name.is_empty(),
+            "a virtual host's name",
+        )?,
+        groups: names(
+            "group",
+            &filter.group,
+            &|name| !name.is_empty(),
+            "a worker group's name",
+        )?,
+        status,
+        slower_than,
+        reasons: names(
+            "reason",
+            &filter.reason,
+            &is_reason,
+            "a reason such as queue_timeout",
+        )?,
+        websocket_close: names(
+            "websocket_close",
+            &filter.websocket_close,
+            &|name| CLOSES.contains(&name),
+            &format!("one of {}", CLOSES.join(", ")),
+        )?,
+        any_of: entries("any_of", &filter.any_of, Kind::Include)?,
+        all_of: entries("all_of", &filter.all_of, Kind::Other)?,
+        none_of: entries("none_of", &filter.none_of, Kind::Other)?,
+    };
+
+    let says_nothing = muru_common::filters::Filter {
+        name: read.name.clone(),
+        ..Default::default()
+    };
+
+    if read == says_nothing {
+        return Err(fail(
+            "it says nothing of the requests it matches".to_owned(),
+        ));
+    }
+
+    Ok(read)
+}
+
+/// Read the `[[request_filter]]` tables one file gives at `level`: each
+/// name once, and no circle of names among them.
+pub fn read_request_filters(
+    filters: &[RequestFilter],
+    level: muru_common::filters::Level,
+) -> Result<Vec<muru_common::filters::Filter>, String> {
+    let mut read: Vec<muru_common::filters::Filter> = Vec::new();
+
+    for filter in filters {
+        let filter = read_request_filter(filter, level)?;
+
+        if read.iter().any(|earlier| earlier.name == filter.name) {
+            return Err(format!("request_filter {} is declared twice", filter.name));
+        }
+
+        read.push(filter);
+    }
+
+    let set = muru_common::filters::Set::new(&[(level, &read)]);
+
+    match set.circular().as_slice() {
+        [] => Ok(read),
+        [one] => Err(format!("request_filter {one} names itself")),
+        several => Err(format!(
+            "the request filters {} name each other in a circle",
+            several.join(", ")
+        )),
+    }
+}
+
 /// Check the two lists that say what the access log writes (section
 /// 11.2), which a table gives as `access_log` and `access_log_exclude`:
 /// what is wrong in an entry itself. A name that nothing defines is no
@@ -8822,6 +9126,14 @@ pub struct Document {
     /// daemon's own file or an applied one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_class: Vec<ClientClass>,
+    /// Request filters (section 11.2): names for some requests, which
+    /// `access_log`, `access_log_exclude` and the lists of `muructl
+    /// requests --follow` choose them by, from the daemon's own file or
+    /// an applied one. A filter here is for every application, and takes
+    /// the place of one of its name that an application or its project
+    /// defines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filter: Vec<RequestFilter>,
     /// Rate limits by name (section 4.15), from the daemon's own file or
     /// an applied one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -8891,6 +9203,7 @@ impl Document {
             overlay_webhook,
             host: _,
             client_class: _,
+            request_filter: _,
             rate_limit: _,
             overlay: _,
             condition: _,
@@ -8973,6 +9286,7 @@ impl Document {
         self.listener.extend(other.listener);
         self.route.extend(other.route);
         self.client_class.extend(other.client_class);
+        self.request_filter.extend(other.request_filter);
 
         for (name, limit) in other.rate_limit {
             if self.rate_limit.contains_key(&name) {
@@ -11080,6 +11394,18 @@ fn machine_classes(document: &toml::Table) -> Result<Vec<ClientClass>, String> {
     Ok(classes)
 }
 
+/// The `[[request_filter]]` tables of muru.local.toml or a serve file
+/// (issue 1422), checked where the level they are at is known.
+fn machine_filters(document: &toml::Table) -> Result<Vec<RequestFilter>, String> {
+    match document.get("request_filter") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<RequestFilter>>()
+            .map_err(|error| format!("[[request_filter]] {error}")),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// The `[secrets]` table of muru.local.toml or a serve file (issue
 /// 1185), checked.
 fn machine_secrets(document: &toml::Table) -> Result<BTreeMap<String, SecretBinding>, String> {
@@ -11162,6 +11488,9 @@ pub struct ServeFile {
     /// file `--config` names are tried before both. Each takes the place
     /// of a class of the same name below it.
     pub client_class: Vec<ClientClass>,
+    /// The `[[request_filter]]` tables (issue 1422), layered as the
+    /// client classes are.
+    pub request_filter: Vec<RequestFilter>,
     /// The `[secrets]` table (issue 1185): where the secrets the project
     /// names come from in this deployment, by the secret's name.
     pub secrets: BTreeMap<String, SecretBinding>,
@@ -11240,13 +11569,14 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
                 | "lazy_imports"
                 | "import_report"
                 | "client_class"
+                | "request_filter"
                 | "secrets"
         )
     }) {
         return Err(format!(
             "{key} is not a key of {SERVE_FILE}, which takes only the [serve] table, [places], \
-             [vars], [secrets], [[static]], [[instrumentation]], [[client_class]], tracing, \
-             lazy_imports and import_report; \
+             [vars], [secrets], [[static]], [[instrumentation]], [[client_class]], \
+             [[request_filter]], tracing, lazy_imports and import_report; \
              the application's settings belong in the project's pyproject.toml or muru.toml"
         ));
     }
@@ -11326,6 +11656,7 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
         vars,
         static_dirs: machine_static(&document)?,
         client_class: machine_classes(&document)?,
+        request_filter: machine_filters(&document)?,
         secrets: machine_secrets(&document)?,
         instrumentation,
         tracing,
@@ -12051,6 +12382,113 @@ mod tests {
 
         assert!(check_rate_limit("Crawlers", &RateLimit::default()).is_err());
         assert!(check_rate_limit("ai_crawler", &RateLimit::default()).is_err());
+    }
+
+    #[test]
+    fn request_filters_are_checked() {
+        use muru_common::filters::Level;
+
+        let filter = |text: &str| -> RequestFilter { toml::from_str(text).unwrap() };
+        let read = |text: &str| read_request_filter(&filter(text), Level::Operator);
+
+        let whole = read(
+            "name = 'noise'\npaths = ['/healthz', '/sites/*/live']\nexact = true\n\
+             match = { method = ['get'], host = ['Shop.example.com'], client_class = ['bots'] }\n\
+             app = 'shop'\nvirtual_host = ['main']\ngroup = 'default'\n\
+             status = [404, '500-503', '3xx']\nslower_than = '1500ms'\n\
+             reason = 'queue_timeout'\nwebsocket_close = ['abnormal']\n\
+             any_of = ['errors', 'slow:250ms']\nnone_of = 'path:/api'\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            whole.describe(),
+            "paths = ['/healthz', '/sites/*/live'], exact = true, match.client_class = ['bots'], \
+             match.host = ['shop.example.com'], match.method = ['GET'], app = 'shop', virtual_host = \
+             'main', group = 'default', status = ['404', '500-503', '3xx'], slower_than = \
+             '1500ms', reason = 'queue_timeout', websocket_close = 'abnormal', any_of = \
+             ['errors', 'slow:250ms'], none_of = 'path:/api'"
+        );
+
+        for (text, says) in [
+            (
+                "name = 'Noise'\nstatus = 404",
+                "is not a valid request filter name",
+            ),
+            ("name = 'slow'\nstatus = 404", "slow is a name Muru gives"),
+            (
+                "name = 'x'",
+                "request_filter x: it says nothing of the requests",
+            ),
+            ("name = 'x'\nexact = true", "exact needs paths"),
+            ("name = 'x'\npaths = ['/a**']", "request_filter x: paths:"),
+            (
+                "name = 'x'\nmatch = {}",
+                "match names no client_class, host or method",
+            ),
+            (
+                "name = 'x'\nstatus = 'ok'",
+                "status: \"ok\" is not a status",
+            ),
+            ("name = 'x'\nstatus = []", "status has nothing in it"),
+            ("name = 'x'\nslower_than = 'soon'", "slower_than:"),
+            (
+                "name = 'x'\nreason = 'Queue timeout'",
+                "is not a reason such as",
+            ),
+            (
+                "name = 'x'\nwebsocket_close = 'gone'",
+                "is not one of normal",
+            ),
+            ("name = 'x'\nany_of = []", "any_of has nothing in it"),
+            (
+                "name = 'x'\nany_of = ['all', 'y']",
+                "any_of: all goes alone",
+            ),
+            (
+                "name = 'x'\nnone_of = 'all'",
+                "none_of: all has no place here",
+            ),
+        ] {
+            let error = read(text).unwrap_err();
+            assert!(error.contains(says), "{text}: {error}");
+        }
+
+        // What an application defines is for its own requests.
+
+        for key in ["app = 'shop'", "virtual_host = 'main'"] {
+            let own = filter(&format!("name = 'x'\n{key}"));
+            assert!(read_request_filter(&own, Level::Operator).is_ok());
+            let error = read_request_filter(&own, Level::Project).unwrap_err();
+            assert!(
+                error.contains("is for a filter of the whole node"),
+                "{error}"
+            );
+        }
+
+        // A name is given once, and names go in no circle.
+
+        let several = |text: &str| {
+            let document: Document = toml::from_str(text).unwrap();
+            read_request_filters(&document.request_filter, Level::Operator)
+        };
+        assert_eq!(
+            several(
+                "[[request_filter]]\nname = 'x'\nstatus = 404\n\
+                 [[request_filter]]\nname = 'x'\nstatus = 500\n"
+            )
+            .unwrap_err(),
+            "request_filter x is declared twice"
+        );
+        assert_eq!(
+            several(
+                "[[request_filter]]\nname = 'x'\nany_of = 'y'\n\
+                 [[request_filter]]\nname = 'y'\nnone_of = 'x'\n"
+            )
+            .unwrap_err(),
+            "the request filters x, y name each other in a circle"
+        );
+        assert!(several("[[request_filter]]\nname = 'x'\nany_of = 'y'\n").is_ok());
     }
 
     #[test]

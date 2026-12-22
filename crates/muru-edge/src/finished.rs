@@ -6,17 +6,17 @@
 //! waits for a watcher, so one that is slow misses records and is told
 //! how many.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::Stream;
 use muru_common::filters::{
-    Kind, List, Listed, MAX_ENTRIES, PathOf, Reach, Set, Tried, parse_list,
+    Defined, Kind, List, Listed, MAX_ENTRIES, PathOf, Reach, Set, Tried, parse_list,
 };
 use muru_proto::admin::v1 as pb;
 use tokio::sync::broadcast;
 
-use crate::access::{AccessLog, Query, Record};
+use crate::access::{AccessLog, Finished, Query, Record};
 
 /// How often a batch is sent.
 pub const INTERVAL: Duration = Duration::from_millis(250);
@@ -38,6 +38,8 @@ pub struct Watch {
     strict: bool,
     /// What the lists may name.
     reach: Reach,
+    /// The application whose filters they are, empty for the node's.
+    of: String,
 }
 
 /// The lists of a watch with their names resolved.
@@ -60,6 +62,15 @@ impl Lists {
 impl Watch {
     /// The watch a request asks for, or why it is refused.
     pub fn parse(request: &pb::WatchRequestsRequest) -> Result<Self, String> {
+        Self::parse_for(request, None)
+    }
+
+    /// The watch a request asks for where `only` is the one application
+    /// there is, whose filters its lists may name without naming it.
+    pub fn parse_for(
+        request: &pb::WatchRequestsRequest,
+        only: Option<&str>,
+    ) -> Result<Self, String> {
         let query = match request.query.as_str() {
             "" => Query::Keep,
             word => Query::parse(word)
@@ -70,7 +81,12 @@ impl Watch {
         // path its releases see; one of the whole node, the node's and the
         // client's.
 
-        let (reach, path_of) = if request.app.is_empty() {
+        let of = match only {
+            Some(only) if request.app.is_empty() => only,
+            _ => request.app.as_str(),
+        };
+
+        let (reach, path_of) = if of.is_empty() {
             (Reach::Operator, PathOf::Client)
         } else {
             (Reach::Every, PathOf::Application)
@@ -96,6 +112,7 @@ impl Watch {
             mark: list("mark", &request.mark, Kind::Other)?,
             strict: request.strict,
             reach,
+            of: of.to_owned(),
             app: request.app.clone(),
             release: request.release.clone(),
             group: request.group.clone(),
@@ -116,9 +133,31 @@ impl Watch {
         }
     }
 
-    /// The entries that name a filter which `set` does not define, each
-    /// with its warning.
-    pub fn unresolved(&self, set: &Set) -> Vec<pb::UnresolvedFilter> {
+    /// The entries that name a filter which is not defined, each with
+    /// its warning: for a watch of one application, for each release of
+    /// it that is served and that the watch takes.
+    pub fn unresolved(&self, defined: &Defined) -> Vec<pb::UnresolvedFilter> {
+        let releases: Vec<(String, &Arc<Set>)> = defined
+            .releases(&self.of)
+            .filter(|(release, _)| self.release.is_empty() || self.release == *release)
+            .map(|(release, set)| (format!("{}@{release}", self.of), set))
+            .collect();
+
+        // One the edge serves no release of is judged by the node's.
+
+        if releases.is_empty() {
+            return self.unresolved_in(defined.of_node(), None);
+        }
+
+        releases
+            .iter()
+            .flat_map(|(release, set)| self.unresolved_in(set, Some(release)))
+            .collect()
+    }
+
+    /// The entries that name a filter which `set` does not define, the
+    /// set of the release `of`.
+    fn unresolved_in(&self, set: &Set, of: Option<&str>) -> Vec<pb::UnresolvedFilter> {
         let lists = self.lists(set);
 
         [
@@ -132,10 +171,10 @@ impl Watch {
         .map(|(list, missing)| pb::UnresolvedFilter {
             entry: missing.entry.clone(),
             list: list.to_owned(),
-            release: String::new(),
+            release: of.unwrap_or_default().to_owned(),
             message: format!(
                 "{list} {}; the filters are {}",
-                missing.describe(),
+                missing.describe(of),
                 set.names(self.reach).join(", ")
             ),
         })
@@ -146,12 +185,12 @@ impl Watch {
     /// defines. Whatever answers the admin API asks this once, when the
     /// stream starts. The edge does not, since the daemon asks an edge
     /// again whenever it is replaced.
-    pub fn refuse_strict(&self, set: &Set) -> Result<(), String> {
+    pub fn refuse_strict(&self, defined: &Defined) -> Result<(), String> {
         if !self.strict {
             return Ok(());
         }
 
-        let unresolved = self.unresolved(set);
+        let unresolved = self.unresolved(defined);
 
         if unresolved.is_empty() {
             return Ok(());
@@ -262,7 +301,7 @@ fn unix_ms(time: SystemTime) -> u64 {
 struct Kept {
     /// Its place among those chosen.
     order: u64,
-    record: Arc<Record>,
+    finished: Arc<Finished>,
     /// The entries of `mark` it matches, the first as the lowest bit.
     marks: u64,
 }
@@ -298,11 +337,15 @@ impl Interval {
 /// The state of one watcher's stream.
 struct Watching {
     watch: Watch,
-    /// The filters defined, and the watch's lists resolved in them.
-    set: Set,
-    lists: Lists,
+    /// The log, which a stream does not keep.
+    log: Weak<AccessLog>,
+    /// The filters in force when the last batch was made, and the names
+    /// of the lists that they do not have.
+    defined: Arc<Defined>,
     unresolved: Vec<pb::UnresolvedFilter>,
-    records: broadcast::Receiver<Arc<Record>>,
+    /// The lists resolved in each set of filters met since.
+    lists: Vec<(Arc<Set>, Lists)>,
+    records: broadcast::Receiver<Arc<Finished>>,
     ticks: tokio::time::Interval,
     /// The requests that passed the filters so far, for `one_in`.
     passed: u64,
@@ -322,21 +365,40 @@ impl Watching {
     }
 
     /// Take a record into the interval, if it passes.
-    fn consider(&mut self, record: Arc<Record>) {
-        if !self.watch.takes(&record) {
+    fn consider(&mut self, finished: Arc<Finished>) {
+        if !self.watch.takes(&finished.record) {
             return;
         }
 
         self.interval.finished += 1;
 
-        let mut tried = Tried::new(&self.set, record.facts());
+        let set = &finished.set;
 
-        if !self.lists.pass(&mut tried) {
+        let place = match self.lists.iter().position(|(of, _)| Arc::ptr_eq(of, set)) {
+            Some(place) => place,
+            None => {
+                self.lists.push((Arc::clone(set), self.watch.lists(set)));
+                self.lists.len() - 1
+            }
+        };
+
+        let lists = &self.lists[place].1;
+        let mut tried = Tried::known(set, finished.record.facts(), &finished.answers);
+        let passes = lists.pass(&mut tried);
+
+        let marks = if passes {
+            lists.mark.matching(&mut tried)
+        } else {
+            0
+        };
+
+        finished.answers.learn(&tried);
+
+        if !passes {
             return;
         }
 
         self.interval.matched += 1;
-        let marks = self.lists.mark.matching(&mut tried);
         self.interval.marked.resize(self.watch.mark.len(), 0);
 
         for (place, count) in self.interval.marked.iter_mut().enumerate() {
@@ -353,7 +415,7 @@ impl Watching {
 
         let kept = Kept {
             order: self.interval.chosen,
-            record,
+            finished,
             marks,
         };
 
@@ -394,6 +456,17 @@ impl Watching {
         interval.kept.sort_by_key(|kept| kept.order);
         let marks = Listed::texts(&self.watch.mark);
 
+        // What a name means follows the definitions: a reload, an apply
+        // or a deploy since the last batch changed them.
+
+        if let Some(defined) = self.log.upgrade().map(|log| log.defined())
+            && !Arc::ptr_eq(&defined, &self.defined)
+        {
+            self.unresolved = self.watch.unresolved(&defined);
+            self.defined = defined;
+            self.lists.clear();
+        }
+
         let marked = |bits: u64| {
             marks
                 .iter()
@@ -407,7 +480,7 @@ impl Watching {
             requests: interval
                 .kept
                 .iter()
-                .map(|kept| message(&kept.record, self.watch.query, marked(kept.marks)))
+                .map(|kept| message(&kept.finished.record, self.watch.query, marked(kept.marks)))
                 .collect(),
             matched: interval.matched,
             missed: interval.missed,
@@ -431,16 +504,21 @@ impl Watching {
 
 /// The batches of a watch, from now on, until the watcher drops the
 /// stream or the access log is gone.
-pub fn watch(log: &AccessLog, watch: Watch) -> impl Stream<Item = pb::RequestBatch> + Send + use<> {
+pub fn watch(
+    log: &Arc<AccessLog>,
+    watch: Watch,
+) -> impl Stream<Item = pb::RequestBatch> + Send + use<> {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let now = SystemTime::now();
 
-    let set = Set::default();
+    let defined = log.defined();
+
     let watching = Watching {
-        lists: watch.lists(&set),
-        unresolved: watch.unresolved(&set),
-        set,
+        lists: Vec::new(),
+        unresolved: watch.unresolved(&defined),
+        defined,
+        log: Arc::downgrade(log),
         watch,
         records: log.watch(),
         ticks,
@@ -483,8 +561,8 @@ mod tests {
     use crate::access::tests::record;
     use crate::access::{Config, WebSocketEnd, json_line, tests::writing_nothing};
 
-    fn log() -> AccessLog {
-        let log = AccessLog::new(Config::default()).expect("no file to open");
+    fn log() -> Arc<AccessLog> {
+        let log = Arc::new(AccessLog::new(Config::default()).expect("no file to open"));
 
         log.set_choices(writing_nothing());
 
@@ -710,7 +788,7 @@ mod tests {
 
         // Only a strict watch is refused for it.
 
-        assert!(watching.refuse_strict(&Set::default()).is_ok());
+        assert!(watching.refuse_strict(&Defined::default()).is_ok());
 
         let strict = asking(pb::WatchRequestsRequest {
             all_of: texts(&["bots"]),
@@ -718,7 +796,9 @@ mod tests {
             ..Default::default()
         });
 
-        let refused = strict.refuse_strict(&Set::default()).expect_err("refused");
+        let refused = strict
+            .refuse_strict(&Defined::default())
+            .expect_err("refused");
         assert!(refused.contains("all_of names the request filter bots"));
     }
 
@@ -852,5 +932,52 @@ mod tests {
 
         drop(batches);
         assert!(!log.is_watched());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_follows_what_is_defined_while_a_stream_runs() {
+        use muru_common::filters::Filter;
+
+        let log = log();
+
+        let mut batches = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                any_of: vec!["missing-pages".to_owned()],
+                mark: vec!["errors".to_owned(), "missing-pages".to_owned()],
+                ..Default::default()
+            }),
+        ));
+
+        log.record(record("shop", 404, "/gone", Duration::from_millis(1)));
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (1, 0));
+        assert_eq!(batch.unresolved.len(), 2);
+
+        // The filter is defined, and the request that finishes after is
+        // judged by it, where the log's own list asks for it too.
+
+        let mut choices = writing_nothing();
+        choices.filters.node = vec![Filter {
+            name: "missing-pages".to_owned(),
+            status: vec![404..=404, 410..=410],
+            ..Filter::default()
+        }];
+        log.set_choices(choices);
+        log.record(record("shop", 404, "/gone", Duration::from_millis(1)));
+        log.record(record("shop", 500, "/", Duration::from_millis(1)));
+
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (2, 1));
+        assert!(batch.unresolved.is_empty());
+        assert_eq!(batch.requests[0].marked, ["errors", "missing-pages"]);
+
+        // And it is gone again.
+
+        log.set_choices(writing_nothing());
+        log.record(record("shop", 404, "/gone", Duration::from_millis(1)));
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (1, 0));
+        assert_eq!(batch.unresolved.len(), 2);
     }
 }

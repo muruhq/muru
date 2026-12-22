@@ -581,8 +581,9 @@ access_log_exclude = ['path:/healthz', 'path:/static']
 
 Both are lists of [request filters](request-filters.md). A request is
 written when it matches an entry of `access_log`, which is `all` when not
-given, and no entry of `access_log_exclude`. `access_log = 'none'` writes
-nothing. A request that is not written is still counted in the
+given, and no entry of `access_log_exclude`. A list can also name filters
+you [define](request-filters.md#defining-a-filter) with
+`[[request_filter]]`. `access_log = 'none'` writes nothing. A request that is not written is still counted in the
 [metrics](metrics.md) and shown among the dashboard's recent requests;
 `muructl logs --access` reads the file, so it shows only what was
 written.

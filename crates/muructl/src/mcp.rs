@@ -1299,6 +1299,20 @@ fn specs() -> Vec<Spec> {
             },
         },
         Spec {
+            name: "filters",
+            description: "The request filters that are defined, which the access log's lists and the stream of finished requests choose requests by: what each matches, where it is defined, what names it, and the names that nothing defines.",
+            changes: false,
+            properties: json!({
+                "app": {"type": "string"},
+            }),
+            required: &[],
+            command: |arguments| {
+                let mut command = words(&["filters"]);
+                command.extend(text(arguments, "app"));
+                Ok(command)
+            },
+        },
+        Spec {
             name: "detours",
             description: "The daemon's detours, development runs it routes to as releases of an application while they run: list them. The preview tool gives a link to one's preview.",
             changes: false,

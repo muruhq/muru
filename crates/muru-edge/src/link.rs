@@ -1854,6 +1854,9 @@ pub struct Context<'a> {
     /// The configured name of the virtual host the request is for, when
     /// one takes it.
     pub virtual_host: Option<Arc<str>>,
+    /// The name the request carried and that of the declared host its
+    /// virtual host is like, kept while a request filter asks for hosts.
+    pub names: Option<[Option<String>; 2]>,
     /// The application the request goes to, for the access log; empty
     /// before routing, or when nothing names it.
     pub app: String,
@@ -1977,6 +1980,7 @@ impl<'a> Context<'a> {
             limits: Arc::clone(&self.limits),
             server_name: self.server_name.clone(),
             virtual_host: self.virtual_host.clone(),
+            names: self.names.clone(),
             app: String::new(),
             release: String::new(),
             group: String::new(),
@@ -2227,6 +2231,7 @@ impl Recording {
                 .as_deref()
                 .unwrap_or_default()
                 .to_owned(),
+            names: context.names.clone(),
             referer: agent
                 .then(|| header(parts, http::header::REFERER))
                 .flatten(),

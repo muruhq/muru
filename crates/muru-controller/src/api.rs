@@ -1024,6 +1024,10 @@ impl Admin for Service {
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::invalid_argument)?;
 
+        placing
+            .warnings
+            .extend(self.filter_warnings(&created.app, &created.id, file.as_ref()));
+
         self.record_placing(&request.app, &placing, file.is_some(), was_deployed)
             .map_err(internal)?;
 
@@ -1274,6 +1278,9 @@ impl Admin for Service {
             placing.notes.extend(classes.defined);
             placing.notes.extend(classes.replaced);
             placing.warnings.extend(classes.warnings);
+            placing
+                .warnings
+                .extend(self.filter_warnings(&request.app, &id, file.as_ref()));
 
             // Issue 1246: a revision the templates name and the
             // deploy would not record.
@@ -1867,7 +1874,7 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::failed_precondition)?;
-        Ok(Response::new(release_message(release, &self.handle)))
+        Ok(Response::new(moved_message(release, &self.handle)))
     }
 
     async fn drain_release(
@@ -3048,7 +3055,7 @@ impl Admin for Service {
             muru_edge::finished::Watch::parse(&request).map_err(Status::invalid_argument)?;
 
         watch
-            .refuse_strict(&muru_common::filters::Set::default())
+            .refuse_strict(&self.filters().defined())
             .map_err(Status::failed_precondition)?;
         let (batches, received) = tokio::sync::mpsc::channel(4);
         self.handle
@@ -3062,6 +3069,22 @@ impl Admin for Service {
         });
 
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn list_request_filters(
+        &self,
+        request: Request<pb::ListRequestFiltersRequest>,
+    ) -> Result<Response<pb::ListRequestFiltersResponse>, Status> {
+        let app = request.into_inner().app;
+
+        if !app.is_empty() {
+            self.handle
+                .store
+                .app(&app)
+                .map_err(|_| Status::not_found(format!("no application named {app}")))?;
+        }
+
+        Ok(Response::new(self.filters().listed(&app)))
     }
 
     async fn reload_config(
@@ -3082,7 +3105,12 @@ impl Admin for Service {
             message: reloaded.message,
             stale: reloaded.stale,
             notes: reloaded.classes.notes,
-            warnings: reloaded.classes.warnings,
+            warnings: reloaded
+                .classes
+                .warnings
+                .into_iter()
+                .chain(reloaded.filters)
+                .collect(),
         }))
     }
 
@@ -3091,17 +3119,34 @@ impl Admin for Service {
         request: Request<pb::PlanReloadRequest>,
     ) -> Result<Response<pb::PlanReloadResponse>, Status> {
         let store = &self.handle.store;
+        let request = request.into_inner();
         let taking = crate::clients::taking_requests(store, &[]);
-        let file = request.into_inner().client_classes;
+        let file = request.client_classes;
         let change = crate::clients::node_change(
             &taking,
             &self.node_classes(),
             &taking,
             &crate::clients::node_names(&file, store, &[]),
         );
+        let mut warnings = change.warnings;
+
+        // Section 11.2: what the file's lists and what is served would
+        // name that nothing defines.
+
+        if let Some(rules) = request.filters {
+            let file = crate::filters::File::from_message(&rules);
+            let after = crate::filters::Filters::on_node(&file, store, &[]);
+
+            if let Some(circle) = after.node_circle() {
+                return Err(Status::failed_precondition(circle));
+            }
+
+            warnings.extend(after.warnings(&self.filters(), true));
+        }
+
         Ok(Response::new(pb::PlanReloadResponse {
             notes: change.notes,
-            warnings: change.warnings,
+            warnings,
         }))
     }
 
@@ -3882,7 +3927,7 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable(STOPPING))?
             .map_err(Status::failed_precondition)?;
-        Ok(Response::new(release_message(release, &self.handle)))
+        Ok(Response::new(moved_message(release, &self.handle)))
     }
 
     async fn set_scale(
@@ -4864,6 +4909,30 @@ fn node_classes(handle: &Handle) -> Vec<String> {
     crate::clients::node_names(&defined.client_classes, &handle.store, &[])
 }
 
+/// The request filters the node defines and what names them.
+fn filters(handle: &Handle) -> crate::filters::Filters {
+    let file = handle
+        .info
+        .defined
+        .read()
+        .expect("defined names poisoned")
+        .filters
+        .clone();
+
+    crate::filters::Filters::on_node(&file, &handle.store, &[])
+}
+
+/// A release that a rollback or a promotion gave the traffic, with the
+/// names its application's lists have and it does not define.
+fn moved_message(release: Release, handle: &Handle) -> pb::Release {
+    let warnings = filters(handle).warnings_for(&release.app, &release.id);
+
+    pb::Release {
+        deploy_warnings: warnings,
+        ..release_message(release, handle)
+    }
+}
+
 /// The application's own client classes that apply to a release's
 /// requests now (ADR 0123), in the order they are tried, each with
 /// where it is defined, and then those its groups and rules name that
@@ -5056,6 +5125,27 @@ impl Service {
     /// daemon's file's and the applied files'.
     fn node_classes(&self) -> Vec<String> {
         node_classes(&self.handle)
+    }
+
+    /// The request filters the node defines and what names them.
+    fn filters(&self) -> crate::filters::Filters {
+        filters(&self.handle)
+    }
+
+    /// The names that the lists for the release `id` of `app` have and
+    /// nothing defines, as warnings: the application's settings being
+    /// those the deploy's file states, when it reads one, else those
+    /// recorded.
+    fn filter_warnings(&self, app: &str, id: &str, file: Option<&DeployFile>) -> Vec<String> {
+        let mut record = config::app_after(self.handle.store.app(app).ok(), app, &[]);
+
+        if let Some(table) = file.and_then(|file| file.declared.document.app.get(app)) {
+            record.access_log = crate::model::AccessLogSpec::from_table(table);
+        }
+
+        let mut filters = self.filters();
+        filters.add(&record, id);
+        filters.warnings_for(app, id)
     }
 
     /// What a deploy says of its application's client classes (ADR

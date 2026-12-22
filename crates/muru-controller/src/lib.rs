@@ -29,6 +29,7 @@ pub mod edges;
 pub mod events;
 pub mod fdpass;
 pub mod filesystems;
+pub mod filters;
 pub mod guard;
 pub mod history;
 pub mod host;

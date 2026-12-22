@@ -2382,6 +2382,7 @@ mod tests {
             release: "r1".to_owned(),
             host: "shop.example.com".to_owned(),
             virtual_host: "shop".to_owned(),
+            names: None,
             referer: None,
             user_agent: None,
             group: "default".to_owned(),

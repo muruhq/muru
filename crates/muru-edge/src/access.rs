@@ -32,7 +32,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use muru_common::filters::{Entry, List, Listed, PathOf, Reach, Set, Tried};
+use muru_common::filters::{
+    Answers, Defined, Entry, Levels, List, Listed, Own, PathOf, Reach, Set, Tried,
+};
 
 use crate::metrics::{Metrics, SocketKey};
 
@@ -254,6 +256,9 @@ pub struct Choices {
     pub hosts: BTreeMap<String, Choice>,
     /// Applications' own choices, by name.
     pub apps: BTreeMap<String, Choice>,
+    /// The request filters defined, which the lists name beside Muru's
+    /// own.
+    pub filters: Levels,
 }
 
 impl Choices {
@@ -261,8 +266,7 @@ impl Choices {
     pub fn node(node: Node) -> Self {
         Self {
             node,
-            hosts: BTreeMap::new(),
-            apps: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -291,10 +295,24 @@ impl Choices {
             })
             .collect();
 
+        let mut filters = Levels {
+            node: crate::filters::from_messages(&snapshot.request_filters),
+            ..Levels::default()
+        };
+
+        for entry in &snapshot.apps {
+            filters
+                .apps
+                .entry(entry.app.clone())
+                .or_default()
+                .insert(entry.release.clone(), Own::default());
+        }
+
         Some(Self {
             node: Node::from_message(node),
             hosts,
             apps,
+            filters,
         })
     }
 
@@ -324,38 +342,98 @@ impl Lists {
     }
 }
 
-/// The choices in force with the filters their lists name.
-struct InForce {
-    choices: Choices,
-    set: Set,
+/// The lists that choose among the requests of one set of filters: the
+/// node's and the virtual hosts', whose names mean the same in every set,
+/// and the applications' whose releases have this one.
+struct Scope {
+    set: Arc<Set>,
     node: Lists,
     hosts: HashMap<String, Lists>,
     apps: HashMap<String, Lists>,
 }
 
-impl InForce {
-    fn new(choices: Choices) -> Self {
-        let set = Set::default();
-
-        let own = |choices: &BTreeMap<String, Choice>| {
-            choices
-                .iter()
-                .map(|(name, choice)| {
-                    (
-                        name.clone(),
-                        Lists::new(&set, &choice.include, &choice.exclude),
-                    )
-                })
-                .collect()
-        };
+impl Scope {
+    /// The scope of `set`, with the lists of the one application `app`,
+    /// or of all of them.
+    fn new(set: &Arc<Set>, choices: &Choices, app: Option<&str>) -> Self {
+        let lists = |choice: &Choice| Lists::new(set, &choice.include, &choice.exclude);
 
         Self {
-            node: Lists::new(&set, &choices.node.include, &choices.node.exclude),
-            hosts: own(&choices.hosts),
-            apps: own(&choices.apps),
-            set,
+            node: Lists::new(set, &choices.node.include, &choices.node.exclude),
+            hosts: choices
+                .hosts
+                .iter()
+                .map(|(name, choice)| (name.clone(), lists(choice)))
+                .collect(),
+            apps: choices
+                .apps
+                .iter()
+                .filter(|(name, _)| app.is_none_or(|app| app == name.as_str()))
+                .map(|(name, choice)| (name.clone(), lists(choice)))
+                .collect(),
+            set: Arc::clone(set),
+        }
+    }
+
+    /// Whether a record is written: when it matches the list of its
+    /// application, else its host's, else the node's, and nothing that
+    /// any of the three leaves out.
+    fn shows(&self, record: &Record, tried: &mut Tried<'_>) -> bool {
+        let levels = [
+            self.apps.get(&record.app),
+            self.hosts.get(&record.virtual_host),
+            Some(&self.node),
+        ];
+        let given = || levels.iter().flatten();
+
+        given()
+            .find(|lists| !lists.include.is_empty())
+            .is_none_or(|lists| lists.include.any(tried))
+            && !given().any(|lists| lists.exclude.any(tried))
+    }
+}
+
+/// The choices in force with the filters their lists name.
+struct InForce {
+    choices: Choices,
+    defined: Arc<Defined>,
+    /// The scope of every request whose release has no filters of its
+    /// own.
+    node: Scope,
+    /// By application, those of its releases that have.
+    releases: HashMap<String, HashMap<String, Scope>>,
+}
+
+impl InForce {
+    fn new(choices: Choices) -> Self {
+        let defined = Defined::new(&choices.filters);
+        let mut releases: HashMap<String, HashMap<String, Scope>> = HashMap::new();
+
+        for (app, release, set) in defined.every() {
+            if Arc::ptr_eq(set, defined.of_node()) {
+                continue;
+            }
+
+            releases
+                .entry(app.to_owned())
+                .or_default()
+                .insert(release.to_owned(), Scope::new(set, &choices, Some(app)));
+        }
+
+        Self {
+            node: Scope::new(defined.of_node(), &choices, None),
+            releases,
+            defined: Arc::new(defined),
             choices,
         }
+    }
+
+    /// The scope a record is judged in.
+    fn scope(&self, record: &Record) -> &Scope {
+        self.releases
+            .get(&record.app)
+            .and_then(|releases| releases.get(&record.release))
+            .unwrap_or(&self.node)
     }
 
     /// What a record keeps of the query string: its virtual host's
@@ -378,24 +456,6 @@ impl InForce {
                 .unwrap_or(self.choices.node.format),
             host.and_then(|choice| choice.file.clone()),
         )
-    }
-
-    /// Whether a record is written: when it matches the list of its
-    /// application, else its host's, else the node's, and nothing that
-    /// any of the three leaves out.
-    fn shows(&self, record: &Record) -> bool {
-        let levels = [
-            self.apps.get(&record.app),
-            self.hosts.get(&record.virtual_host),
-            Some(&self.node),
-        ];
-        let given = || levels.iter().flatten();
-        let mut tried = Tried::new(&self.set, record.facts());
-
-        given()
-            .find(|lists| !lists.include.is_empty())
-            .is_none_or(|lists| lists.include.any(&mut tried))
-            && !given().any(|lists| lists.exclude.any(&mut tried))
     }
 }
 
@@ -603,6 +663,9 @@ pub struct Record {
     /// The configured name of the virtual host that took the request,
     /// which chooses its filter, format and file; empty without one.
     pub virtual_host: String,
+    /// The name the request carried and that of the declared host its
+    /// virtual host is like, kept while a request filter asks for hosts.
+    pub names: Option<[Option<String>; 2]>,
     /// The request's Referer header, kept only while some record is
     /// written in the combined format.
     pub referer: Option<String>,
@@ -879,9 +942,12 @@ impl Record {
             app_path: self.app_path.as_deref().unwrap_or(client_path),
             method: &self.method,
             hosts: [
-                Some(self.host.as_str()),
+                match &self.names {
+                    Some(names) => names[0].as_deref(),
+                    None => Some(self.host.as_str()),
+                },
                 Some(self.virtual_host.as_str()).filter(|name| !name.is_empty()),
-                None,
+                self.names.as_ref().and_then(|names| names[1].as_deref()),
             ],
             virtual_host: &self.virtual_host,
             client_class: &self.client_class,
@@ -943,6 +1009,9 @@ pub struct AccessLog {
     /// Whether the choices write any record in the combined format, kept
     /// beside them so a request asks without taking their lock.
     agent: AtomicBool,
+    /// Whether a filter in force asks for the host of a request, kept
+    /// likewise.
+    hosts: AtomicBool,
     ring: Mutex<VecDeque<Record>>,
     minute: Mutex<[Bucket; MINUTE]>,
     metrics: Metrics,
@@ -963,7 +1032,18 @@ pub struct AccessLog {
     /// Each record as it is kept, for the watchers of finished requests
     /// (section 11.12). A watcher that is behind by more than the
     /// channel holds is told how many it missed.
-    finished: tokio::sync::broadcast::Sender<Arc<Record>>,
+    finished: tokio::sync::broadcast::Sender<Arc<Finished>>,
+}
+
+/// A record as the watchers of finished requests get it.
+#[derive(Debug)]
+pub struct Finished {
+    /// The record.
+    pub record: Record,
+    /// The filters it is tried against: those in force when it finished.
+    pub set: Arc<Set>,
+    /// What the log and the watchers have found of it so far.
+    pub answers: Answers,
 }
 
 /// How many finished requests a watcher of them may be behind.
@@ -1198,6 +1278,7 @@ impl AccessLog {
         Ok(Self {
             destination: config.destination,
             agent: AtomicBool::new(config.node.format == Format::Combined),
+            hosts: AtomicBool::new(false),
             in_force: RwLock::new(Arc::new(InForce::new(Choices::node(config.node)))),
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             minute: Mutex::new([Bucket::default(); MINUTE]),
@@ -1227,9 +1308,29 @@ impl AccessLog {
     /// Put new choices in force: every record completed from now on is
     /// written by them.
     pub fn set_choices(&self, choices: Choices) {
+        // Every snapshot carries them, and most change something else.
+
+        if self.in_force().choices == choices {
+            return;
+        }
+
         self.agent.store(choices.wants_agent(), Ordering::Relaxed);
         let in_force = Arc::new(InForce::new(choices));
+        self.hosts
+            .store(in_force.defined.asks_hosts(), Ordering::Relaxed);
         *self.in_force.write().expect("access log choices poisoned") = in_force;
+    }
+
+    /// The request filters in force. Another value is another set of
+    /// definitions, or of releases that are served.
+    pub fn defined(&self) -> Arc<Defined> {
+        Arc::clone(&self.in_force().defined)
+    }
+
+    /// Whether the names a request may be asked for by are kept for its
+    /// record: only while a filter in force asks for hosts.
+    pub fn wants_hosts(&self) -> bool {
+        self.hosts.load(Ordering::Relaxed)
     }
 
     /// Whether a request's referrer and user agent are kept for its
@@ -1327,11 +1428,25 @@ impl AccessLog {
         // record, whatever the log itself shows; with none, this is one
         // check and nothing is sent.
 
+        // They begin with what the log found of the request, so that a
+        // filter both ask for is tried once.
+
+        let scope = in_force.scope(&record);
+        let mut tried = Tried::new(&scope.set, record.facts());
+        let shows = self.destination != Destination::Off && scope.shows(&record, &mut tried);
+
         if self.is_watched() {
-            let _ = self.finished.send(Arc::new(record.clone()));
+            let answers = Answers::default();
+            answers.learn(&tried);
+
+            let _ = self.finished.send(Arc::new(Finished {
+                record: record.clone(),
+                set: Arc::clone(&scope.set),
+                answers,
+            }));
         }
 
-        if self.destination != Destination::Off && in_force.shows(&record) {
+        if shows {
             self.write(&record, &in_force);
         }
 
@@ -1524,7 +1639,7 @@ impl AccessLog {
     /// Every record from now on as it is kept, a request's when it
     /// finishes and a WebSocket's second when it closes, with what the access
     /// log's setting keeps of its query string (section 11.12).
-    pub fn watch(&self) -> tokio::sync::broadcast::Receiver<Arc<Record>> {
+    pub fn watch(&self) -> tokio::sync::broadcast::Receiver<Arc<Finished>> {
         self.finished.subscribe()
     }
 
@@ -2443,6 +2558,7 @@ pub(crate) mod tests {
             release: String::new(),
             host: String::new(),
             virtual_host: String::new(),
+            names: None,
             referer: None,
             user_agent: None,
             group: DEFAULT.to_owned(),
@@ -2495,7 +2611,9 @@ pub(crate) mod tests {
     }
 
     fn shows(choices: &Choices, record: &Record) -> bool {
-        InForce::new(choices.clone()).shows(record)
+        let in_force = InForce::new(choices.clone());
+        let scope = in_force.scope(record);
+        scope.shows(record, &mut Tried::new(&scope.set, record.facts()))
     }
 
     #[test]
@@ -2544,6 +2662,56 @@ pub(crate) mod tests {
         assert!(shows(&choice(&["all"]), &record("", 200, "/", quick)));
         assert!(shows(&choice(&[]), &record("", 200, "/", quick)));
         assert!(!shows(&choice(&["none"]), &record("", 500, "/", slow)));
+    }
+
+    #[test]
+    fn a_list_names_the_filters_that_are_defined() {
+        use muru_common::filters::Filter;
+
+        let quick = Duration::from_millis(10);
+        let mut choices = Choices::node(Node::default());
+        choices.node.exclude = node_list(&["probes", "ours"]);
+
+        choices.filters.node = vec![
+            Filter {
+                name: "probes".to_owned(),
+                paths: vec![muru_common::patterns::Pattern::parse("/healthz").expect("a pattern")],
+                ..Filter::default()
+            },
+            Filter {
+                name: "ours".to_owned(),
+                hosts: vec!["intranet.example.com".to_owned()],
+                ..Filter::default()
+            },
+        ];
+
+        assert!(!shows(&choices, &record("", 200, "/healthz/db", quick)));
+        assert!(shows(&choices, &record("", 200, "/health", quick)));
+
+        // A host is the one the request carried, its virtual host's name
+        // or that of the host its virtual host is like.
+
+        let from = |carried: &str, like: Option<&str>| Record {
+            host: "shown.example.com".to_owned(),
+            virtual_host: "main".to_owned(),
+            names: Some([Some(carried.to_owned()), like.map(str::to_owned)]),
+            ..record("", 200, "/", quick)
+        };
+        assert!(!shows(&choices, &from("intranet.example.com", None)));
+        assert!(!shows(
+            &choices,
+            &from("shop.localhost", Some("intranet.example.com"))
+        ));
+        assert!(shows(&choices, &from("shown.example.com", None)));
+
+        // What a request carried is kept only while a filter asks for it.
+
+        let log = AccessLog::new(Config::default()).expect("no file to open");
+        assert!(!log.wants_hosts());
+        log.set_choices(choices);
+        assert!(log.wants_hosts());
+        log.set_choices(Choices::node(Node::default()));
+        assert!(!log.wants_hosts());
     }
 
     #[test]
@@ -2625,6 +2793,12 @@ pub(crate) mod tests {
         // A snapshot carries the same, and one without a choice changes
         // nothing.
 
+        choices.filters.node = vec![muru_common::filters::Filter {
+            name: "missing-pages".to_owned(),
+            status: vec![404..=404, 410..=410],
+            ..Default::default()
+        }];
+
         let snapshot = muru_proto::edge::v1::Snapshot {
             access_log: Some(choices.node.to_message()),
             apps: vec![muru_proto::edge::v1::AppWorkers {
@@ -2632,6 +2806,7 @@ pub(crate) mod tests {
                 access_log: Some(errors.to_message()),
                 ..Default::default()
             }],
+            request_filters: crate::filters::to_messages(&choices.filters.node),
             hosts: vec![muru_proto::edge::v1::Host {
                 name: "intranet".to_owned(),
                 access_log: Some(layered.hosts["intranet"].to_message()),
@@ -2642,6 +2817,13 @@ pub(crate) mod tests {
         choices
             .hosts
             .insert("intranet".to_owned(), layered.hosts["intranet"].clone());
+
+        // A release is known by its workers' entry.
+
+        choices
+            .filters
+            .apps
+            .insert("shop".to_owned(), [(String::new(), Own::default())].into());
         assert_eq!(Choices::from_snapshot(&snapshot), Some(choices));
         assert_eq!(
             Choices::from_snapshot(&muru_proto::edge::v1::Snapshot::default()),

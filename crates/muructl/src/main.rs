@@ -38,6 +38,7 @@ mod pstats;
 mod release_metadata;
 mod render;
 mod run_admin;
+mod run_filters;
 mod run_services;
 mod run_tunnel;
 mod secret_bindings;
@@ -66,6 +67,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::watch::Watch;
+use muru_common::filters::{Listed, PathOf, Reach};
 use muru_controller::host::{HostProcess, HostSpec};
 use muru_controller::logs::Logs;
 
@@ -413,6 +415,11 @@ enum Command {
     /// or running, or each one
     Requests(admin::RequestsArgs),
 
+    /// Show the request filters that are defined, which the access log's
+    /// lists and muructl requests --follow choose requests by: what each
+    /// matches, where it is defined and what names it.
+    Filters(admin::FiltersArgs),
+
     /// Serve muructl's operations to a coding agent over the Model Context
     /// Protocol, and keep the skill a project carries for the agent.
     Mcp {
@@ -591,6 +598,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
     let access_log = access_log_config(
         &admin::chosen("--access-log", &args.access_log)?,
         &[],
+        ProjectLists::default(),
         args.access_log_file.as_deref(),
         muru_edge::access::Query::Keep,
     )?;
@@ -1006,6 +1014,11 @@ struct RunArgs {
     /// each, for the status (section 4.6, issue 1262).
     #[arg(skip)]
     cap_sources: CapSources,
+
+    /// Set by `muructl serve` likewise: which entries of the access
+    /// log's lists are the project's own (section 11.2).
+    #[arg(skip)]
+    project_lists: ProjectLists,
 
     /// One process and one thread, serving without forking, for debuggers.
     /// Implies --processes 1 --threads 1.
@@ -1975,6 +1988,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Websockets(args) => runtime.block_on(admin::websockets(args)),
         Command::Requests(args) => runtime.block_on(admin::requests(args)),
+        Command::Filters(args) => runtime.block_on(admin::filters(args)),
         Command::Mcp { command } => runtime.block_on(mcp::run(command)),
         Command::Proto { command } => proto::run(command),
         Command::Exec(args) => exit_with(runtime, admin::exec(args)),
@@ -2757,18 +2771,51 @@ fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
     limits
 }
 
+/// Which entries of the access log's lists the project's own table has,
+/// which name the project's request filters and Muru's alone (section
+/// 11.2). The others are of whoever runs the application, and name
+/// filters of every level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ProjectLists {
+    /// The list of the requests to write is the project's.
+    pub include: bool,
+    /// How many of the entries to leave out are, the first ones.
+    pub exclude: usize,
+}
+
+impl ProjectLists {
+    /// The two lists with what each entry may name. A `path:` entry of
+    /// either is compared with the path the application sees.
+    fn listed(self, include: &[String], exclude: &[String]) -> [Vec<Listed>; 2] {
+        let entries = |texts: &[String], project: bool| {
+            let reach = if project {
+                Reach::Project
+            } else {
+                Reach::Every
+            };
+            muru_edge::access::listed(texts, reach, PathOf::Application)
+        };
+        let (own, others) = exclude.split_at(self.exclude.min(exclude.len()));
+
+        [
+            entries(include, self.include),
+            [entries(own, true), entries(others, false)].concat(),
+        ]
+    }
+}
+
 /// The access log of a server of one application: the request filters
-/// that say which requests are written and which are left out, whose
-/// `path:` entries are compared with the path the application sees, to
-/// the terminal or as JSON lines to the file.
+/// that say which requests are written and which are left out, `project`
+/// saying which entries are the project's, to the terminal or as JSON
+/// lines to the file.
 fn access_log_config(
     include: &[String],
     exclude: &[String],
+    project: ProjectLists,
     file: Option<&Path>,
     query: muru_edge::access::Query,
 ) -> anyhow::Result<muru_edge::access::Config> {
-    use muru_common::filters::{PathOf, Reach};
-    use muru_edge::access::{Config, Destination, Node, listed};
+    use muru_edge::access::{Config, Destination, Node};
 
     // A table's lists were checked when it was read, so what is wrong here
     // was given as an option.
@@ -2782,6 +2829,8 @@ fn access_log_config(
         )
     })?;
 
+    let [listed_include, listed_exclude] = project.listed(include, exclude);
+
     // A log that is to write nothing opens no file.
 
     let destination = match file {
@@ -2793,8 +2842,8 @@ fn access_log_config(
     Ok(Config {
         destination,
         node: Node {
-            include: listed(include, Reach::Every, PathOf::Application),
-            exclude: listed(exclude, Reach::Every, PathOf::Application),
+            include: listed_include,
+            exclude: listed_exclude,
             query,
             ..Node::default()
         },
@@ -2830,6 +2879,8 @@ struct Serving {
     access_log_file: Option<PathBuf>,
     /// The request filters whose requests it leaves out.
     access_log_exclude: Vec<String>,
+    /// Which entries of the two lists are the project's.
+    project_lists: ProjectLists,
     /// What the access log keeps of the query string.
     access_log_query: muru_edge::access::Query,
     /// The dashboard's address, off, or none for the default.
@@ -2986,6 +3037,7 @@ impl Serving {
                 &settings.access_log_exclude,
                 &admin::entries(&args.access_log_exclude),
             ),
+            project_lists: args.project_lists,
             access_log_query,
             dashboard: args
                 .dashboard
@@ -3121,6 +3173,8 @@ struct Resolved {
     /// every level's laid over the ones below, with what was replaced
     /// and where each class that stands was written.
     classes: muru_controller::clients::Layered,
+    /// Section 11.2: the request filters of every level.
+    filters: run_filters::Levels,
     /// What the project's secrets are bound to (issue 1185), and the
     /// line a start says of each.
     secrets: Arc<secret_bindings::Bindings>,
@@ -3568,6 +3622,18 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     let mut serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
     serving.start.serve = serve.is_some();
 
+    // Section 11.2: a run's own table is the lowest layer of the access
+    // log's lists. Serve has said the same of its layers.
+
+    if serve.is_none() {
+        serving.project_lists = ProjectLists {
+            include: args.access_log.is_none()
+                && local_run.access_log.is_none()
+                && run_table.access_log.is_some(),
+            exclude: run_table.access_log_exclude.len(),
+        };
+    }
+
     // Section 13.1: the run's .env file, named explicitly, over what the
     // project's table declares. The file is read once, as the run starts.
 
@@ -3761,6 +3827,13 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     muru_controller::clients::ClientPolicies::scoped(classes.classes.clone())
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
+    // Section 11.2: the request filters, by the same levels.
+
+    let filters = match serve {
+        Some(mode) => run_filters::Levels::of_serve(&mode.filters),
+        None => run_filters::Levels::default(),
+    };
+
     // Issues 849 and 850: the places the application is given, and what
     // it serves checked against them, as a deploy checks a release.
 
@@ -3927,6 +4000,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         sendfile_header: table.sendfile_header,
         statics,
         classes,
+        filters,
         instrumentation_from_local: over,
         error_pages: table.error_pages,
         error_override: table.error_override,
@@ -5751,8 +5825,9 @@ async fn run_with(
     }
 
     let mut class_lines = class_report(&resolved);
+    let mut filter_lines = resolved.filters.report(&resolved.serving);
 
-    for line in &class_lines {
+    for line in class_lines.iter().chain(&filter_lines) {
         muru_common::muru_println!("{line}");
     }
 
@@ -5815,6 +5890,7 @@ async fn run_with(
     let access_log = access_log_config(
         &resolved.serving.access_log,
         &resolved.serving.access_log_exclude,
+        resolved.serving.project_lists,
         access_log_file.as_deref(),
         resolved.serving.access_log_query,
     )?;
@@ -6644,6 +6720,16 @@ async fn run_with(
 
     let written = edge.access_log();
 
+    // Section 11.2: the log's lists and the readers of requests find the
+    // filters every level defines, which a release brings with it.
+
+    let filters = Arc::new(run_filters::InForce::new(
+        edge.access_log(),
+        &label,
+        &resolved.serving,
+    ));
+    filters.put("r1", &resolved.filters);
+
     // Section 11.3: SIGUSR1 opens the access log file again by name, as
     // the edge process does, after something has renamed it; without a
     // file it does nothing, rather than end the run.
@@ -7242,6 +7328,7 @@ async fn run_with(
             pools: edge.pools(),
             connections: edge.connections(),
             access_log: edge.access_log(),
+            filters: Arc::clone(&filters),
             logs: logs.clone(),
             host: Arc::clone(&host_link),
             served: Arc::clone(&served),
@@ -7965,6 +8052,19 @@ async fn run_with(
 
                     class_lines = now;
 
+                    // Section 11.2: and the request filters, which take
+                    // effect with the release.
+
+                    let now = resolved.filters.report(&resolved.serving);
+
+                    if now != filter_lines {
+                        for line in &now {
+                            muru_common::muru_println!("{line}");
+                        }
+                    }
+
+                    filter_lines = now;
+
                     // Section 4.6: what a cap lowers is said again when a
                     // reload changes it.
 
@@ -8096,7 +8196,10 @@ async fn run_with(
                                 .map(|pools| pools.with_classes(Arc::clone(&client_classes)));
 
                                 match connected {
-                                    Ok(connected) => pools.replace(connected),
+                                    Ok(connected) => {
+                                        filters.put(&format!("r{release}"), &resolved.filters);
+                                        pools.replace(connected);
+                                    }
                                     Err(error) => {
                                         muru_common::muru_println!("release r{release} failed to start: {error:#}; release r{} keeps serving", current.release);
                                         next.stop(stop_budget).await;

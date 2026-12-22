@@ -507,6 +507,8 @@ struct Layered {
     /// The static entries the layers give, over the project's own
     /// `[[tool.muru.static]]`, by path prefix.
     statics: crate::statics::Laid,
+    /// Which entries of the access log's lists are the project's.
+    project_lists: crate::ProjectLists,
 }
 
 /// The list settings a layer merges with the layer beneath by name
@@ -604,6 +606,15 @@ impl Layered {
         file: bool,
     ) -> anyhow::Result<()> {
         for (key, value) in layer {
+            // What takes the place of the project's list of request
+            // filters, or of what it leaves out, is not the project's.
+
+            match key {
+                "access_log" => self.project_lists.include = false,
+                "access_log_exclude" if !file => self.project_lists.exclude = 0,
+                _ => {}
+            }
+
             if key == "static" {
                 for item in match &value {
                     Value::List(items) => items.as_slice(),
@@ -879,6 +890,9 @@ pub struct Mode {
     /// highest level first: the file a flag or the variable names, then
     /// muru.serve.toml. The project's own come after them.
     pub classes: Vec<muru_controller::clients::Level>,
+    /// The request filters the serve files define (section 11.2), by
+    /// level. The project's own come after them.
+    pub filters: ServeFilters,
     /// What the project's secrets are bound to (issue 1185): the
     /// options, the variables, the file a flag or the variable names,
     /// then muru.serve.toml.
@@ -1210,6 +1224,45 @@ fn class_levels(
         .collect()
 }
 
+/// The request filters of the serve files (section 11.2): those of the
+/// file a flag or the variable names are the operator's, and those of
+/// muru.serve.toml the application's.
+#[derive(Debug, Clone, Default)]
+pub struct ServeFilters {
+    /// The operator's.
+    pub operator: Vec<muru_common::filters::Filter>,
+    /// The application's.
+    pub application: Vec<muru_common::filters::Filter>,
+    /// The name of the operator's file, for what is said of them.
+    pub file: String,
+}
+
+impl ServeFilters {
+    fn of(project: &Path, files: &[(PathBuf, muru_config::ServeFile)]) -> anyhow::Result<Self> {
+        use muru_common::filters::Level;
+
+        let committed = project.join(PROJECT_SERVE_FILE);
+        let committed = std::path::absolute(&committed).unwrap_or(committed);
+        let mut filters = Self::default();
+
+        for (path, file) in files {
+            let read = |level| {
+                muru_config::read_request_filters(&file.request_filter, level)
+                    .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+            };
+
+            if *path == committed {
+                filters.application = read(Level::Application)?;
+            } else {
+                filters.operator = read(Level::Operator)?;
+                filters.file = format!("the serve file {}", path.display());
+            }
+        }
+
+        Ok(filters)
+    }
+}
+
 /// What serve binds the project's secrets to (issue 1185), the highest
 /// layer first: the options, the `MURU_SERVE_SECRET_NAME` variables, the
 /// file a flag or the variable names, then muru.serve.toml. A relative
@@ -1301,6 +1354,11 @@ fn below_flags(
             &crate::print_config::table_name(Some(path), "serve"),
             true,
         )?;
+
+        layered.project_lists = crate::ProjectLists {
+            include: layered.values.contains_key("access_log"),
+            exclude: layered.list("access_log_exclude").len(),
+        };
     }
 
     for (path, file) in files {
@@ -1736,6 +1794,7 @@ fn prepare(
         },
         statics: layered.statics.clone(),
         classes: class_levels(&project, &files),
+        filters: ServeFilters::of(&project, &files)?,
         secrets: secret_bindings(&project, &files, &args.secrets)?,
         tunnel: crate::serve_tunnel::Planned::of(&files, &run_dir)?,
         overlay: Overlay::of(&files),
@@ -1890,6 +1949,7 @@ fn prepare(
     // them, so the layer of each goes with them, for the status.
 
     run_args.cap_sources = layered.cap_sources();
+    run_args.project_lists = layered.project_lists;
 
     // The lists of request filters go as they are, since an entry may
     // have a comma in it, which an option would take for two.
@@ -2618,7 +2678,7 @@ mod tests {
         let file = mounted.display().to_string();
         let args = parse(&[&project, "--config", &file]);
         let none = |_: &str| None;
-        let (_, mode, layered) = prepare(&args, None, none).expect("prepares");
+        let (run, mode, layered) = prepare(&args, None, none).expect("prepares");
         let in_file = format!("[serve] in {file}");
 
         // A key the file sets is the file's, and one it leaves out the
@@ -2655,6 +2715,18 @@ mod tests {
             layered.list("access_log_exclude"),
             ["path:/healthz".to_owned(), "path:/metrics".to_owned()]
         );
+
+        // The project's entry comes first, and is the one that may name
+        // the project's request filters alone. A variable gives the list
+        // whole, and none of it is the project's.
+
+        assert_eq!(run.project_lists.exclude, 1);
+        assert!(!run.project_lists.include);
+        let given =
+            |name: &str| (name == "MURU_SERVE_ACCESS_LOG_EXCLUDE").then(|| "errors".to_owned());
+        let (run, ..) = prepare(&args, None, given).expect("prepares");
+        assert_eq!(run.project_lists, crate::ProjectLists::default());
+
         assert_eq!(layered.list("trusted_proxy"), ["10.0.0.2".to_owned()]);
         assert_eq!(layered.values["trusted_proxy"].1, in_file);
         assert_eq!(layered.list("services"), ["none".to_owned()]);

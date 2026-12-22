@@ -30,6 +30,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-daemon-places-name>` |  | Named places every application on the node may use, by name, from the daemon's own file: an absolute path, a path relative to the file's directory or a reference to another of the table's places, or a table with `path`, `create` and `mode`. An application's own `[app.NAME.places]` replaces one of the same name. |
 | `proxy` | table, {ref}`[proxy] <config-daemon-proxy>` |  | Trusted proxies and the headers taken from them. |
 | `rate_limit` | table of tables, {ref}`[rate_limit.NAME] <config-daemon-rate-limit-name>` |  | Rate limits by name, from the daemon's own file or an applied one. |
+| `request_filter` | array of tables, {ref}`[[request_filter]] <config-daemon-request-filter>` |  | Request filters: names for some requests, which `access_log`, `access_log_exclude` and the lists of `muructl requests --follow` choose them by, from the daemon's own file or an applied one. A filter here is for every application, and takes the place of one of its name that an application or its project defines. |
 | `secrets` | table, {ref}`[secrets] <config-daemon-secrets>` |  | Secret stores. |
 | `shutdown` | table, {ref}`[shutdown] <config-daemon-shutdown>` |  | What SIGTERM means to the daemon, and how a shutdown runs. |
 | `tools` | table, {ref}`[tools] <config-daemon-tools>` |  | uv and interpreter installs. |
@@ -397,6 +398,39 @@ The requests a rate limit or route applies to.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `client_class` | array of strings |  | Client classes. |
+
+(config-daemon-request-filter)=
+## `[[request_filter]]`
+
+A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `all_of` | string or array of strings |  | Request filters that all have to match. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `slow:DURATION` and `path:PATTERN`. |
+| `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `group` | string or array of strings |  | The worker group that served the request, or a list of them. |
+| `match` | table, {ref}`[request_filter.match] <config-daemon-request-filter-match>` |  | The client classes, hosts and methods of the requests, each list any of its entries. |
+| `name` | string | required | The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names. |
+| `none_of` | string or array of strings |  | Request filters none of which may match. |
+| `paths` | array of strings |  | Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees. |
+| `reason` | string or array of strings |  | Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them. |
+| `slower_than` | string |  | The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open. |
+| `status` | integer or string or array of integers or strings |  | The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these. |
+| `virtual_host` | string or array of strings |  | The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone. |
+| `websocket_close` | string or array of strings |  | How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them. |
+
+(config-daemon-request-filter-match)=
+## `[request_filter.match]`
+
+The requests a worker group takes for its paths: every list given must name the request's class, host or method.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `client_class` | array of strings |  | Client classes. |
+| `host` | array of strings |  | Hosts: a virtual host's name or a name it answers to, or under `muructl run` the name the request carries. |
+| `method` | array of strings |  | Methods, compared in upper case. |
 
 (config-daemon-secrets)=
 ## `[secrets]`

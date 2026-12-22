@@ -109,6 +109,35 @@ message Snapshot {
   repeated ListenerCertificate listener_certificates = 25; // section 4.3: listeners' own certificates, served to a connection no host with a certificate claims
   repeated string local_apps = 24;      // section 4.3: the applications a user daemon answers at APP.localhost with no host declared; a request for another loopback name on a loopback listener is shown their addresses
   bool previews = 23;                   // section 4.22: the edge is a daemon's, so /_muru/preview/ is its own, whether or not the daemon takes detours
+  repeated RequestFilter request_filters = 26; // section 11.2: the node's request filters, which lists name beside Muru's own; read with access_log
+}
+
+// Section 11.2 (ADR 0148): a request filter, a name for the requests
+// for which every key given holds; a key with several entries holds when
+// any of them does, except all_of and none_of.
+message RequestFilter {
+  string name = 1;
+  repeated string paths = 2;            // path patterns, prefixes in which * is one segment
+  bool exact = 3;                       // each of paths covers that path alone, not the paths under it
+  repeated string client_classes = 4;
+  repeated string hosts = 5;            // lower case
+  repeated string methods = 6;          // upper case
+  repeated string apps = 7;
+  repeated string virtual_hosts = 8;
+  repeated string groups = 9;
+  repeated StatusRange statuses = 10;
+  optional uint64 slower_than_ms = 11;  // the least total time
+  repeated string reasons = 12;
+  repeated string websocket_closes = 13;
+  repeated string any_of = 14;          // entries of a list, as they were written
+  repeated string all_of = 15;
+  repeated string none_of = 16;
+}
+
+// The statuses from first to last, both among them.
+message StatusRange {
+  uint32 first = 1;
+  uint32 last = 2;
 }
 
 // Section 11.2: which access records are written, where the edge was

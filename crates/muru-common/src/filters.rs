@@ -15,9 +15,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::durations::parse_duration;
+use crate::durations::{format_duration, parse_duration};
 use crate::patterns::Pattern;
 
 /// The most entries a list of the stream of finished requests takes.
@@ -306,6 +308,81 @@ pub struct Filter {
     pub none_of: Vec<Entry>,
 }
 
+impl Filter {
+    /// The filter's keys as they are written: `status = ['4xx', '5xx']`.
+    pub fn describe(&self) -> String {
+        self.keys().join(", ")
+    }
+
+    /// The filter as a TOML document of its own.
+    pub fn to_toml(&self) -> String {
+        format!("name = '{}'\n{}\n", self.name, self.keys().join("\n"))
+    }
+
+    /// Each key with its value as TOML. A key that takes only a list is
+    /// one, whatever it holds.
+    fn keys(&self) -> Vec<String> {
+        let quote = |value: &String| {
+            if value.contains('\'') {
+                format!("{value:?}")
+            } else {
+                format!("'{value}'")
+            }
+        };
+
+        let key = |name: &str, values: Vec<String>| {
+            let quoted: Vec<String> = values.iter().map(quote).collect();
+
+            match quoted.as_slice() {
+                [] => None,
+                [one] if name != "paths" && !name.starts_with("match.") => {
+                    Some(format!("{name} = {one}"))
+                }
+                _ => Some(format!("{name} = [{}]", quoted.join(", "))),
+            }
+        };
+
+        let texts = |entries: &[Entry]| -> Vec<String> {
+            entries.iter().map(|entry| entry.text.clone()).collect()
+        };
+
+        let time = self.slower_than.map(format_duration);
+
+        let keys = [
+            key("paths", self.paths.iter().map(Pattern::text).collect()),
+            self.exact.then(|| "exact = true".to_owned()),
+            key("match.client_class", self.client_classes.clone()),
+            key("match.host", self.hosts.clone()),
+            key("match.method", self.methods.clone()),
+            key("app", self.apps.clone()),
+            key("virtual_host", self.virtual_hosts.clone()),
+            key("group", self.groups.clone()),
+            key("status", self.status.iter().map(status_text).collect()),
+            key("slower_than", time.into_iter().collect()),
+            key("reason", self.reasons.clone()),
+            key("websocket_close", self.websocket_close.clone()),
+            key("any_of", texts(&self.any_of)),
+            key("all_of", texts(&self.all_of)),
+            key("none_of", texts(&self.none_of)),
+        ];
+
+        keys.into_iter().flatten().collect()
+    }
+}
+
+/// A status of a filter as it is written.
+fn status_text(range: &RangeInclusive<u16>) -> String {
+    let (first, last) = (*range.start(), *range.end());
+
+    if first == last {
+        first.to_string()
+    } else if first.is_multiple_of(100) && last == first + 99 {
+        format!("{}xx", first / 100)
+    } else {
+        format!("{first}-{last}")
+    }
+}
+
 /// Read a status of a filter: `404`, `500-503` or `4xx`.
 pub fn parse_status(text: &str) -> Result<RangeInclusive<u16>, String> {
     let wrong = || format!("{text:?} is not a status such as 404, 500-503 or 4xx");
@@ -483,19 +560,34 @@ pub struct Missing {
 impl Missing {
     /// What is wrong, to follow what the list is called: `names the
     /// request filter bots, which is not defined, so it matches no
-    /// request`.
-    pub fn describe(&self) -> String {
-        let are = if self.names.len() == 1 { "is" } else { "are" };
+    /// request`, or for a list judged for one release, `of`, `which
+    /// shop@r6 does not define, so it matches no request of shop@r6`.
+    pub fn describe(&self, of: Option<&str>) -> String {
         let names = self.names.join(" and ");
 
+        let match_ = if self.names.len() == 1 {
+            "matches"
+        } else {
+            "match"
+        };
+
+        let (undefined, request) = match of {
+            Some(of) => (
+                format!("which {of} does not define"),
+                format!("no request of {of}"),
+            ),
+            None if self.names.len() == 1 => {
+                ("which is not defined".to_owned(), "no request".to_owned())
+            }
+            None => ("which are not defined".to_owned(), "no request".to_owned()),
+        };
+
         if self.names == [self.entry.as_str()] {
-            format!(
-                "names the request filter {names}, which is not defined, so it matches no request"
-            )
+            format!("names the request filter {names}, {undefined}, so it matches {request}")
         } else {
             format!(
-                "names the request filter {}, which asks for {names}, which {are} not defined, so \
-                 {names} matches no request",
+                "names the request filter {}, which asks for {names}, {undefined}, so {names} \
+                 {match_} {request}",
                 self.entry
             )
         }
@@ -697,6 +789,56 @@ impl Set {
         BUILTIN.into_iter().chain(own).collect()
     }
 
+    /// The filters in force, those of the outermost level first and
+    /// Muru's own last.
+    pub fn filters(&self) -> impl Iterator<Item = InSet<'_>> {
+        self.filters.iter().map(|compiled| InSet {
+            filter: &compiled.filter,
+            level: compiled.level,
+            path_of: compiled.path_of,
+            circular: compiled.circular,
+        })
+    }
+
+    /// Whether a filter in force asks for the host of a request.
+    pub fn asks_hosts(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|compiled| !compiled.filter.hosts.is_empty())
+    }
+
+    /// The names the filters in force give each other that nothing
+    /// defines, each with the filter that has it.
+    pub fn missing(&self) -> Vec<(&str, Missing)> {
+        let mut missing = Vec::new();
+
+        for compiled in &self.filters {
+            let filter = &compiled.filter;
+            let lists = [
+                (&filter.any_of, &compiled.any_of),
+                (&filter.all_of, &compiled.all_of),
+                (&filter.none_of, &compiled.none_of),
+            ];
+
+            for (entry, item) in lists
+                .into_iter()
+                .flat_map(|(entries, items)| entries.iter().zip(items))
+            {
+                if let (Item::Always(false), Asks::Named(name)) = (item, &entry.asks) {
+                    missing.push((
+                        filter.name.as_str(),
+                        Missing {
+                            entry: entry.text.clone(),
+                            names: vec![name.clone()],
+                        },
+                    ));
+                }
+            }
+        }
+
+        missing
+    }
+
     /// The filters in a circle of names, which match nothing.
     pub fn circular(&self) -> Vec<&str> {
         self.filters
@@ -704,6 +846,137 @@ impl Set {
             .filter(|compiled| compiled.circular)
             .map(|compiled| compiled.filter.name.as_str())
             .collect()
+    }
+}
+
+/// A filter in force in a [`Set`].
+#[derive(Debug, Clone, Copy)]
+pub struct InSet<'a> {
+    /// The filter, as it is defined.
+    pub filter: &'a Filter,
+    /// The level that defines it.
+    pub level: Level,
+    /// The path its patterns are compared with.
+    pub path_of: PathOf,
+    /// It is one of a circle of names, so it matches nothing.
+    pub circular: bool,
+}
+
+/// Every filter defined on a node, by where it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Levels {
+    /// The operator's, for every application.
+    pub node: Vec<Filter>,
+    /// By application, each of its releases that is served with the
+    /// filters that are its own.
+    pub apps: BTreeMap<String, BTreeMap<String, Own>>,
+}
+
+/// The filters of one release of an application.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Own {
+    /// The application's, for the way it is run.
+    pub application: Vec<Filter>,
+    /// The project's.
+    pub project: Vec<Filter>,
+}
+
+/// The filters in force on a node: the node's own, and for a release
+/// whose application or project defines filters, the set of its requests.
+#[derive(Debug, Clone, Default)]
+pub struct Defined {
+    node: Arc<Set>,
+    /// By application, each of its releases that is served with its set,
+    /// the node's own when it defines none.
+    apps: BTreeMap<String, BTreeMap<String, Arc<Set>>>,
+}
+
+impl Defined {
+    /// The filters in force of those `levels` have, with Muru's.
+    pub fn new(levels: &Levels) -> Self {
+        let node = Arc::new(Set::new(&[(Level::Operator, &levels.node)]));
+
+        let set = |own: &Own| {
+            if own.application.is_empty() && own.project.is_empty() {
+                return Arc::clone(&node);
+            }
+
+            Arc::new(Set::new(&[
+                (Level::Operator, &levels.node),
+                (Level::Application, &own.application),
+                (Level::Project, &own.project),
+            ]))
+        };
+
+        let apps = levels
+            .apps
+            .iter()
+            .map(|(app, releases)| {
+                let releases = releases
+                    .iter()
+                    .map(|(release, own)| (release.clone(), set(own)))
+                    .collect();
+                (app.clone(), releases)
+            })
+            .collect();
+
+        Self { node, apps }
+    }
+
+    /// The node's set, for what is tied to no application.
+    pub fn of_node(&self) -> &Arc<Set> {
+        &self.node
+    }
+
+    /// The set a release's requests are tried against.
+    pub fn of(&self, app: &str, release: &str) -> &Arc<Set> {
+        self.apps
+            .get(app)
+            .and_then(|releases| releases.get(release))
+            .unwrap_or(&self.node)
+    }
+
+    /// The releases of `app` that are served, each with its set.
+    pub fn releases(&self, app: &str) -> impl Iterator<Item = (&str, &Arc<Set>)> {
+        self.apps
+            .get(app)
+            .into_iter()
+            .flatten()
+            .map(|(release, set)| (release.as_str(), set))
+    }
+
+    /// Each release that is served with its application and its set.
+    pub fn every(&self) -> impl Iterator<Item = (&str, &str, &Arc<Set>)> {
+        self.apps.iter().flat_map(|(app, releases)| {
+            releases
+                .iter()
+                .map(|(release, set)| (app.as_str(), release.as_str(), set))
+        })
+    }
+
+    /// Whether a filter in force anywhere asks for the host of a request.
+    pub fn asks_hosts(&self) -> bool {
+        self.node.asks_hosts() || self.every().any(|(_, _, set)| set.asks_hosts())
+    }
+}
+
+/// What has been found of one request: which of the first 64 filters of
+/// its set have been tried, and which of those matched. Whoever tries
+/// the request next begins with it.
+#[derive(Debug, Default)]
+pub struct Answers {
+    known: AtomicU64,
+    matched: AtomicU64,
+}
+
+impl Answers {
+    /// Take what `tried` found.
+    pub fn learn(&self, tried: &Tried<'_>) {
+        // The matches go in before the filters are said to be tried, and
+        // are read after, so that whoever sees one tried sees how it did.
+
+        self.matched.fetch_or(tried.matched, Ordering::Release);
+        self.known.fetch_or(tried.known, Ordering::Release);
     }
 }
 
@@ -755,6 +1028,18 @@ impl<'a> Tried<'a> {
             facts,
             known: 0,
             matched: 0,
+        }
+    }
+
+    /// The same request, some filters of the same set already tried.
+    pub fn known(set: &'a Set, facts: Facts<'a>, answers: &Answers) -> Self {
+        let known = answers.known.load(Ordering::Acquire);
+
+        Self {
+            set,
+            facts,
+            known,
+            matched: answers.matched.load(Ordering::Acquire),
         }
     }
 

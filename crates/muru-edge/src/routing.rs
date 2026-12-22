@@ -3238,13 +3238,30 @@ impl Routing {
     /// The configured name of the virtual host a request's host selects
     /// on a listener, as a redirect may name it too; none without one.
     pub fn host_name(&self, name: Option<&str>, listener: &str) -> Option<Arc<str>> {
+        self.host_named(name, listener)
+            .map(|host| Arc::clone(&host.label))
+    }
+
+    /// The names a list of hosts may give a request by beside its virtual
+    /// host's own (ADR 0033): the one it carried, and that of the
+    /// declared host an automatic host is like.
+    pub fn names_of(&self, name: Option<&str>, listener: &str) -> [Option<String>; 2] {
+        [
+            name.map(normalize),
+            self.host_named(name, listener)
+                .and_then(|host| host.like.clone()),
+        ]
+    }
+
+    /// The virtual host that takes a request that carried `name`.
+    fn host_named(&self, name: Option<&str>, listener: &str) -> Option<&Host> {
         if self.hosts.is_empty() {
             return None;
         }
 
         self.host_for(name, listener)
             .or_else(|| name.and_then(|name| self.hosts.iter().position(|host| host.name == name)))
-            .map(|index| Arc::clone(&self.hosts[index].label))
+            .map(|index| &self.hosts[index])
     }
 
     /// The host a name selects on a listener: exact, wildcard, default.
@@ -3384,6 +3401,7 @@ mod tests {
 
     fn snapshot() -> pb::Snapshot {
         pb::Snapshot {
+            request_filters: Vec::new(),
             version: 7,
             h2c: vec![pb::H2cPolicy {
                 listener: "0.0.0.0:8080".to_owned(),

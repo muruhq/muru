@@ -229,8 +229,10 @@ $ muructl requests shop --follow --all-of errors,path:/api --for 10m
 ```
 
 [Request filters](request-filters.md) has what an entry can be: `errors`,
-`http-errors`, `websocket-errors`, `slow`, `slow:DURATION` and
-`path:PATTERN`. With an application named, a path is the one the
+`http-errors`, `websocket-errors`, `slow`, `slow:DURATION`,
+`path:PATTERN` and the name of a [filter you
+define](request-filters.md#defining-a-filter), which `muructl filters`
+lists. With an application named, a path is the one the
 application sees. With none named, it is the path the client asked for.
 
 The lists are applied on the server, before `--one-in` and
@@ -253,7 +255,9 @@ When sampling leaves requests out, the line on standard error that says
 how many there were also says how many of them each entry matched.
 
 A name that is not defined matches no request, and a warning on standard
-error says so. With `--strict` the command does not start instead.
+error says so. When a reload, an apply or a deploy defines it, the
+stream uses the definition from then on. With `--strict` the command
+does not start instead.
 
 ### The stream in the admin API
 
@@ -276,7 +280,7 @@ stopped. A batch has:
 | `missed` | How many records were passed over, before the filters, because the reader fell behind |
 | `from_unix_ms`, `until_unix_ms` | The interval the batch covers |
 | `one_in`, `max_per_second` | The sampling in force |
-| `unresolved` | The entries that name a filter which is not defined now, each with its `entry`, its `list` and the warning as `message` |
+| `unresolved` | The entries that name a filter which is not defined now, each with its `entry`, its `list`, the `release` it is looked up for when the stream names an application, and the warning as `message` |
 
 To estimate totals from a sampled stream, multiply what is counted from
 a batch's `requests` by `matched` divided by the number of requests in

@@ -388,7 +388,7 @@ application's table, saying what to use:
 | --- | --- | --- |
 | A table of another application | a deploy reads the table of its own application alone | deploy that application from its own project, or `muructl apply -f` |
 | A release table, or `serving` | a deploy makes its own release, and an apply of the file with `--prune` would remove every release a deploy made | `muructl apply -f`, or take the release tables out |
-| Hosts, routes, upstreams, services, overlays, top-level client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+| Hosts, routes, upstreams, services, overlays, top-level client classes and request filters, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
 
 The application's own [client classes](client-classes.md#under-the-daemon)
 are part of its table, so a deploy reads them:
@@ -985,7 +985,8 @@ $ muructl deployment show --app shop --effective
 
 A warning says that a change can go ahead and that something in it is
 probably not what was meant, such as a client class that a worker group
-names and nothing defines. `--strict` makes any warning a failure, for a
+names, or a [request filter](request-filters.md) that a list names, and
+nothing defines. `--strict` makes any warning a failure, for a
 script or a pipeline that is to stop at one. `muructl deploy --dry-run`,
 `muructl apply --dry-run` and `muructl daemon config check` take it:
 
@@ -2331,7 +2332,8 @@ finds nothing to serve.
 file again, checks it whole, and applies what changed:
 
 - the `[proxy]`, `[compression]`, `[error_pages]`, `[error_override]`,
-  `[[client_class]]`, `[rate_limit]` and `[limits]` tables, and the
+  `[[client_class]]`, `[[request_filter]]`, `[rate_limit]` and
+  `[limits]` tables, and the
   `h2c` setting and the `limits` and `proxy` tables of a `[[listener]]`
   entry, which the edge is given at once; a connection already open keeps the limits it was accepted
   under;

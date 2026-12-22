@@ -460,6 +460,9 @@ pub struct Reloaded {
     /// What the change to the node's client classes did to the
     /// applications (issue 1424).
     pub classes: crate::clients::NodeChange,
+    /// The request filters that something names and nothing defines, in
+    /// the file or since the reload.
+    pub filters: Vec<String>,
 }
 
 /// The flag a daemon re-executes itself with for an upgrade, followed by
@@ -2545,6 +2548,9 @@ struct Daemon {
     /// 1425), and whether something may have changed them: a snapshot
     /// was made since the last look.
     undefined_classes: crate::clients::UndefinedWatch,
+    /// The request filters that lists name and nothing defines, as they
+    /// were when last looked at.
+    undefined_filters: crate::filters::Watch,
     classes_due: bool,
     /// The applications in maintenance mode (section 4.12), with when
     /// each was put there.
@@ -2622,6 +2628,8 @@ struct Daemon {
     /// Which records the access log writes, from the `[logs]` table
     /// (section 11.2), for every snapshot.
     access_log: muru_edge::access::Node,
+    /// The daemon file's request filters (section 11.2).
+    request_filters: Vec<muru_common::filters::Filter>,
     /// The command line's settings, laid over the file on every reload.
     overrides: crate::settings::Overrides,
     /// The settings read only at start, as this daemon started with
@@ -2947,6 +2955,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         tracing::warn!("{refusal}; the limit applies to no request for that class");
     }
 
+    // Section 11.2: a name of a request filter that nothing defines stops
+    // no start, and is said.
+
+    let filters = crate::filters::Filters::on_node(&settings.filters(), &store, &[]);
+
+    for warning in filters.warnings(&crate::filters::Filters::default(), true) {
+        tracing::warn!("{warning}");
+    }
+
     store.set_event_max_count(settings.events.max_count);
     let events = Events::new(Arc::clone(&store));
 
@@ -3028,6 +3045,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         },
         limits: settings.limits.clone(),
         conditions: settings.conditions.clone(),
+        filters: settings.filters(),
         services: settings.services,
         places: crate::places::shared_named(&settings.places),
         vars: settings.vars.keys().cloned().collect(),
@@ -3374,6 +3392,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         app_clients: HashMap::new(),
         enforcement: crate::clients::Enforcement::default(),
         undefined_classes: crate::clients::UndefinedWatch::default(),
+        undefined_filters: crate::filters::Watch::default(),
         classes_due: true,
         maintenance: HashMap::new(),
         host_maintenance: HashMap::new(),
@@ -3406,6 +3425,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         listener_proxies: settings.listener_proxies.clone(),
         limits: settings.limits.clone(),
         access_log: settings.access_log.clone(),
+        request_filters: settings.request_filters.clone(),
         overrides: config.overrides,
         read_at_start,
         sinks,
@@ -5503,6 +5523,19 @@ impl Daemon {
             return Err(refusal);
         }
 
+        // Section 11.2: what the lists of the node and of what it serves
+        // name, before the reload and after it.
+
+        let filters_were =
+            crate::filters::Filters::on_node(&self.filters_of_file(), &self.store, &[]);
+        let filters = crate::filters::Filters::on_node(&settings.filters(), &self.store, &[]);
+
+        if let Some(circle) = filters.node_circle() {
+            return Err(circle);
+        }
+
+        let filters = filters.warnings(&filters_were, true);
+
         check_listener_certificates(
             &settings.listener_certificates,
             &self.certs,
@@ -5561,6 +5594,10 @@ impl Daemon {
                 settings.listener_certificates != self.listener_certificates,
             ),
             ("[logs] access_log", settings.access_log != self.access_log),
+            (
+                "[[request_filter]]",
+                settings.request_filters != self.request_filters,
+            ),
         ] {
             if changed {
                 report.changed(table, "the edge has it");
@@ -5578,6 +5615,7 @@ impl Daemon {
         *self.info.limits.write().expect("limits poisoned") = self.limits.clone();
         *self.info.caps_stated.write().expect("caps poisoned") = settings.caps_stated;
         self.access_log = settings.access_log;
+        self.request_filters = settings.request_filters;
         self.h2c = settings.h2c;
         self.listener_limits = settings.listener_limits;
         self.listener_proxies = settings.listener_proxies;
@@ -5603,6 +5641,10 @@ impl Daemon {
             tracing::info!("{note}");
         }
 
+        for warning in &filters {
+            tracing::warn!("{warning}");
+        }
+
         if self.file_conditions != settings.conditions {
             self.file_conditions = settings.conditions;
             self.load_conditions();
@@ -5624,6 +5666,7 @@ impl Daemon {
         }
 
         let mut defined = self.client_rules.defined();
+        defined.filters = self.filters_of_file();
         defined.budget = self.budget_view(self.budget_usage());
         defined.limits = self.limits.clone();
         defined.conditions = self.file_conditions.clone();
@@ -5981,6 +6024,7 @@ impl Daemon {
         );
         let stale = report.waiting();
         report.outcome().map(|message| Reloaded {
+            filters,
             message,
             stale,
             classes,
@@ -7353,6 +7397,24 @@ impl Daemon {
         for event in self.undefined_classes.observe(&self.store, &node) {
             self.events
                 .emit(event.kind, &event.subject, event.level, &event.message);
+        }
+
+        // Section 11.2: and so is a list that names a request filter
+        // nothing defines.
+
+        let filters = crate::filters::Filters::on_node(&self.filters_of_file(), &self.store, &[]);
+
+        for event in self.undefined_filters.observe(&self.store, &filters) {
+            self.events
+                .emit(event.kind, &event.subject, event.level, &event.message);
+        }
+    }
+
+    /// What the daemon's file says of request filters.
+    fn filters_of_file(&self) -> crate::filters::File {
+        crate::filters::File {
+            filters: self.request_filters.clone(),
+            logs: self.access_log.clone(),
         }
     }
 
@@ -12291,6 +12353,11 @@ impl Daemon {
             listener_proxies: self.listener_proxies.clone(),
             limits: Some(self.limits.to_message()),
             access_log: Some(self.access_log.to_message()),
+            request_filters: muru_edge::filters::to_messages(&crate::filters::of_node(
+                &self.request_filters,
+                &self.store,
+                &[],
+            )),
             previews: true,
             listener_certificates: self
                 .listener_pairs

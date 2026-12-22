@@ -207,6 +207,10 @@ service Admin {
   // serve all answer.
   rpc WatchRequests(WatchRequestsRequest) returns (stream RequestBatch);
 
+  // The request filters that are defined and the lists that name them,
+  // with the names that nothing defines.
+  rpc ListRequestFilters(ListRequestFiltersRequest) returns (ListRequestFiltersResponse);
+
   // Re-read the daemon's configuration file for what can change while
   // running.
   rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigResponse);
@@ -1755,7 +1759,7 @@ message Release {
   string deployment = 54;           // from a deploy: the deployment the application belongs to (issue 1223)
   string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
   repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
-  repeated string deploy_warnings = 57; // from a deploy: what it warns of, a client class a group or a rule names that nothing defines
+  repeated string deploy_warnings = 57; // from a deploy, a rollback or a promotion: what it warns of, a request filter a list names or a client class a group or a rule names that nothing defines
   repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"; then each class its worker groups and requests rules name that nothing defines, as "NAME (not defined; named by WHAT)"
   repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
   string revision_note = 60;        // set when its templates name ${app:revision} and its metadata records no commit, so the reference is empty: what says so (issue 1246)
@@ -2722,11 +2726,44 @@ message ReloadConfigResponse {
   string message = 1;               // what was reloaded
   repeated string stale = 2;        // settings read at start that differ from what the daemon started with
   repeated string notes = 3;        // each application's own client class that the reload replaced with the node's, or put back in force
-  repeated string warnings = 4;     // each worker group and requests rule that names a client class nothing defines since the reload
+  repeated string warnings = 4;     // each worker group and requests rule that names a client class nothing defines since the reload, and each list that names a request filter nothing defines
 }
 
 message PlanReloadRequest {
   repeated string client_classes = 1; // the names of the file's [[client_class]] rules
+  FileFilters filters = 2;          // what the file says of request filters; not looked at when absent
+}
+
+// What a daemon's configuration file says of request filters.
+message FileFilters {
+  repeated string filters = 1;      // each [[request_filter]] table, as TOML
+  repeated string access_log = 2;   // the [logs] table's lists
+  repeated string access_log_exclude = 3;
+}
+
+message ListRequestFiltersRequest {
+  string app = 1;                   // the filters a list for this application may name; every one defined when empty
+}
+
+message ListRequestFiltersResponse {
+  repeated RequestFilter filters = 1; // Muru's own among them
+  repeated RequestFilterList lists = 2; // what names filters: the access log's lists, and filters that name others
+}
+
+message RequestFilter {
+  string name = 1;
+  string level = 2;                 // muru, node, application or project
+  repeated string releases = 3;     // the releases whose requests it is for, each APP@RELEASE; empty for one that is for every application
+  string definition = 4;            // its keys, as they are written
+  string path = 5;                  // the path its patterns are compared with: client or application
+  repeated string used_by = 6;      // the lists and the filters that name it
+  bool circular = 7;                // it is one of a circle of names, so it matches nothing
+}
+
+message RequestFilterList {
+  string what = 1;                  // [logs] access_log, [app.shop] access_log_exclude, request filter noise
+  repeated string entries = 2;      // as they were written
+  repeated string undefined = 3;    // a warning for each name that nothing defines, whole, for each release that lacks it
 }
 
 message PlanReloadResponse {

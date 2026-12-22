@@ -466,6 +466,7 @@ The file is read only when the flag or the variable names it, over
 | `[places]`, `[vars]` | Where the project's [named places](places.md) are and what its [named values](environment.md#named-values) are, by name, over `[tool.muru.serve.places]` and `[tool.muru.serve.vars]`. A place may be an absolute path |
 | `[[static]]` | Static entries with every key of [`[[tool.muru.static]]`](static-files.md), each in place of the project's entry with the same path prefix, or added. A `dir` may be an absolute path |
 | `[[client_class]]` | [Client classes](client-classes.md#under-muructl-serve), tried before the project's own, each in place of a class of the same name below it. Those of the serve file come before those of `muru.serve.toml`. A list file is taken from the directory of the file that names it and read again when it changes |
+| `[[request_filter]]` | [Request filters](request-filters.md#where-filters-are-defined), which `access_log` and `access_log_exclude` can name. One of the serve file takes the place of one of its name in `muru.serve.toml` |
 | `[[instrumentation]]` | [Instrumentation modules](instrumentation.md), which come before the project's |
 | `tracing`, `lazy_imports`, `import_report` | Each in place of the project's |
 

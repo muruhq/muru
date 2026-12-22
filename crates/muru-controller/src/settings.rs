@@ -119,6 +119,8 @@ pub struct NodeSettings {
     /// access_log_exclude, access_log_format and access_log_query,
     /// section 11.2), for every snapshot.
     pub access_log: muru_edge::access::Node,
+    /// The file's request filters (section 11.2), for the node.
+    pub request_filters: Vec<muru_common::filters::Filter>,
     /// Whether the daemon's standard streams carry the time (`[logs]
     /// timestamps`, section 11.8).
     pub timestamps: bool,
@@ -425,6 +427,10 @@ impl NodeSettings {
             relay: relay_from(document)?,
             python_logging,
             access_log: access_log_from(document)?,
+            request_filters: muru_config::read_request_filters(
+                &document.request_filter,
+                muru_common::filters::Level::Operator,
+            )?,
             timestamps: document
                 .logs
                 .as_ref()
@@ -467,6 +473,16 @@ impl NodeSettings {
             conditions,
             warnings,
         })
+    }
+}
+
+impl NodeSettings {
+    /// What the file says of request filters.
+    pub fn filters(&self) -> crate::filters::File {
+        crate::filters::File {
+            filters: self.request_filters.clone(),
+            logs: self.access_log.clone(),
+        }
     }
 }
 

@@ -99,7 +99,8 @@ impl File {
             File::Deployment => {
                 "The keys of the files `muructl apply` reads, which say what the daemon \
                  serves: applications and their releases, hosts, routes, upstreams, \
-                 services and overlays, with the client classes, rate limits and conditions that \
+                 services and overlays, with the client classes, request filters, rate limits and \
+                 conditions that \
                  belong to them. A file of this kind kept beside a project's code is \
                  named `muru.deploy.toml`, since `muru.toml` there is the project's \
                  settings, which have other keys. `muructl deploy` reads a file of that \
@@ -107,7 +108,7 @@ impl File {
                  table of the application it deploys, and it refuses one that holds a \
                  release table, another application's table, hosts or routes. A table of the daemon's own \
                  configuration here, such as `[[listener]]` or `[limits]`, is refused. \
-                 A client class, rate limit or condition may not have the name of one \
+                 A client class, request filter, rate limit or condition may not have the name of one \
                  the daemon's own file defines. A relative path is taken from the \
                  file's directory, except a release's own static directories and error \
                  pages, which are taken from its source directory; apply sends the \
@@ -256,6 +257,12 @@ struct ServeFile {
     /// taken from the directory of the file that names it and read
     /// again when it changes.
     client_class: Option<Vec<crate::ClientClass>>,
+    /// Request filters in this deployment: names for some requests,
+    /// which `access_log` and `access_log_exclude` and the lists of
+    /// `muructl requests --follow` choose them by. One in the file
+    /// `--config` names takes the place of one of its name in
+    /// muru.serve.toml.
+    request_filter: Option<Vec<crate::RequestFilter>>,
     /// Where the secrets the project names come from in this deployment,
     /// by the secret's name: `{ env = "VARIABLE" }` for another
     /// variable's value, or `{ file = "PATH" }` for a file's contents. A
@@ -288,7 +295,7 @@ pub const DEPLOYMENT_TABLES: [&str; 8] = [
 
 /// The top-level keys both files take: the daemon's file defines them
 /// for the node, and an applied file for what it declares.
-pub const SHARED_TABLES: [&str; 3] = ["client_class", "rate_limit", "condition"];
+pub const SHARED_TABLES: [&str; 4] = ["client_class", "request_filter", "rate_limit", "condition"];
 
 /// Keep the top-level properties `keep` accepts, and of the definitions
 /// only those the kept properties still reach.
