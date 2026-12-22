@@ -2904,6 +2904,7 @@ impl Admin for Service {
         diff_config(pb::DiffConfigRequest) -> pb::ConfigReport, "muructl deployment diff";
         list_deployments(pb::ListDeploymentsRequest) -> pb::ListDeploymentsResponse, "muructl deployment list";
         reload_config(pb::ReloadConfigRequest) -> pb::ReloadConfigResponse, "muructl daemon reload";
+        plan_reload(pb::PlanReloadRequest) -> pb::PlanReloadResponse, "muructl daemon config check";
         upgrade_daemon(pb::UpgradeDaemonRequest) -> pb::UpgradeDaemonResponse, "muructl daemon upgrade";
         restart_daemon(pb::RestartDaemonRequest) -> pb::RestartDaemonResponse, "muructl daemon restart";
         list_overlays(pb::ListOverlaysRequest) -> pb::ListOverlaysResponse, "muructl overlay";

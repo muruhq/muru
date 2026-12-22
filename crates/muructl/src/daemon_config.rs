@@ -181,8 +181,32 @@ impl Target {
 
     /// Check `text` as the daemon would were it the file, for what it
     /// warns of.
-    fn check(&self, text: &str) -> anyhow::Result<Vec<String>> {
+    fn check(&self, text: &str) -> anyhow::Result<Checked> {
         checked(text, &self.path, &self.secrets, &self.run)
+    }
+
+    /// What a reload of the file `checked` would do to the applications
+    /// of the daemon that runs (issue 1424): nothing to say with none
+    /// running, or with one from before it could be asked.
+    async fn plan(&self, checked: &Checked) -> anyhow::Result<pb::PlanReloadResponse> {
+        let Some((endpoint, _)) = &self.running else {
+            return Ok(pb::PlanReloadResponse::default());
+        };
+
+        let answer = client::connect(endpoint)
+            .await?
+            .plan_reload(pb::PlanReloadRequest {
+                client_classes: checked.client_classes.clone(),
+            })
+            .await;
+
+        match answer {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                Ok(pb::PlanReloadResponse::default())
+            }
+            Err(status) => Err(anyhow::anyhow!("{}", status.message())),
+        }
     }
 
     /// The flags the daemon was started with that stand over the file.
@@ -193,12 +217,23 @@ impl Target {
     }
 }
 
+/// What a check of a file that the daemon would take found.
+struct Checked {
+    /// What the daemon would warn of.
+    warnings: Vec<String>,
+    /// The names of its `[[client_class]]` rules.
+    client_classes: Vec<String>,
+}
+
 /// Check `text` as the daemon checks its file, as though it were at
-/// `path`, for what it warns of. A refusal names the file, which some of
+/// `path`, for what it warns of and defines. A refusal names the file, which some of
 /// the daemon's own messages leave to whoever started it to know.
-fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Result<Vec<String>> {
+fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Result<Checked> {
     NodeSettings::check(text, path, secrets, run, &Overrides::default())
-        .map(|settings| settings.warnings)
+        .map(|settings| Checked {
+            client_classes: settings.client_rules.defined().client_classes,
+            warnings: settings.warnings,
+        })
         .map_err(|error| {
             let at = path.display().to_string();
 
@@ -264,7 +299,7 @@ pub async fn run(command: DaemonConfigCommand) -> anyhow::Result<i32> {
         place,
     } = command
     {
-        return check(&target(&place).await?, file, strict, output.json);
+        return check(&target(&place).await?, file, strict, output.json).await;
     }
 
     carry_on(command).await.map(|()| 0)
@@ -371,13 +406,19 @@ fn show(target: &Target, full: bool, json: bool) -> anyhow::Result<()> {
 /// Check the daemon's file, or one named, where it lies. The exit code
 /// is 0 for a file the daemon would take, and with `strict` 1 when it
 /// warns of anything in it.
-fn check(target: &Target, file: Option<PathBuf>, strict: bool, json: bool) -> anyhow::Result<i32> {
-    let valid = |path: &Path, warnings: &[String]| {
+async fn check(
+    target: &Target,
+    file: Option<PathBuf>,
+    strict: bool,
+    json: bool,
+) -> anyhow::Result<i32> {
+    let valid = |path: &Path, warnings: &[String], notes: &[String]| {
         if json {
             crate::admin::print_answer(&serde_json::json!({
                 "path": path,
                 "valid": true,
                 "warnings": warnings,
+                "notes": notes,
             }))?;
         } else {
             println!("muru: {} is valid", path.display());
@@ -385,14 +426,20 @@ fn check(target: &Target, file: Option<PathBuf>, strict: bool, json: bool) -> an
             for warning in warnings {
                 eprintln!("muru: warning: {warning}");
             }
+
+            for note in notes {
+                eprintln!("muru: note: {note}");
+            }
         }
 
         Ok(crate::admin::strict_code(strict, warnings.len(), 0))
     };
 
     let Some(file) = file else {
-        let warnings = target.check(&target.text()?)?;
-        return valid(&target.path, &warnings);
+        let mut found = target.check(&target.text()?)?;
+        let plan = target.plan(&found).await?;
+        found.warnings.extend(plan.warnings);
+        return valid(&target.path, &found.warnings, &plan.notes);
     };
 
     // A file named is checked where it is: would a daemon started with
@@ -402,8 +449,10 @@ fn check(target: &Target, file: Option<PathBuf>, strict: bool, json: bool) -> an
     let text =
         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     let path = std::fs::canonicalize(&file).unwrap_or(file);
-    let warnings = checked(&text, &path, &target.secrets, &target.run)?;
-    valid(&path, &warnings)
+    let mut found = checked(&text, &path, &target.secrets, &target.run)?;
+    let plan = target.plan(&found).await?;
+    found.warnings.extend(plan.warnings);
+    valid(&path, &found.warnings, &plan.notes)
 }
 
 /// The file's text with one key set, or taken out when `value` is none,
@@ -622,6 +671,9 @@ struct Installed {
     /// What the check of the file warns of, and the keys the change
     /// touched that a start flag stands over.
     warnings: Vec<String>,
+    /// What the change does, or would do, to the applications' own
+    /// client classes.
+    notes: Vec<String>,
     /// Why a step after the write failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -635,6 +687,21 @@ impl Installed {
         }
 
         self.warnings.push(warning);
+    }
+
+    /// Say what the change does to the applications.
+    fn applications(&mut self, json: bool, warnings: Vec<String>, notes: Vec<String>) {
+        for warning in warnings {
+            self.warn(json, warning);
+        }
+
+        if !json {
+            for note in &notes {
+                eprintln!("muru: note: {note}");
+            }
+        }
+
+        self.notes = notes;
     }
 
     /// Say something in place of a reload.
@@ -655,11 +722,15 @@ async fn carry_out(
     json: bool,
     done: &mut Installed,
 ) -> anyhow::Result<()> {
-    for warning in target.check(text)? {
-        done.warn(json, warning);
+    let checked = target.check(text)?;
+
+    for warning in &checked.warnings {
+        done.warn(json, warning.clone());
     }
 
     if how.check {
+        let plan = target.plan(&checked).await?;
+        done.applications(json, plan.warnings, plan.notes);
         done.note(
             json,
             &format!("valid as {}; nothing was written", target.path.display()),
@@ -687,6 +758,8 @@ async fn carry_out(
     }
 
     if how.no_reload {
+        let plan = target.plan(&checked).await?;
+        done.applications(json, plan.warnings, plan.notes);
         return Ok(());
     }
 
@@ -711,6 +784,7 @@ async fn carry_out(
 
     done.reload = response.message;
     done.stale = response.stale;
+    done.applications(json, response.warnings, response.notes);
 
     if !how.restart {
         return Ok(());

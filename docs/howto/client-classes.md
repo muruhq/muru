@@ -166,6 +166,9 @@ seconds, under `muructl run`, `muructl serve` and a daemon.
   muru: note: client class ai-crawler of shop: the project's definition is replaced by [[app.shop.client_class]]
   ```
 
+  A change to the node's classes says it too, for each application that
+  has a class of that name; see [changing them](#changing-them).
+
 - **One application's classes are its own.** Classes at levels 2 and 3
   class only the requests routed to their application. Two applications
   on one daemon may each define `ai-crawler` their own way, and each
@@ -428,6 +431,38 @@ one route or on every route of an application.
 
 `muructl daemon reload`, or SIGHUP, reads the daemon's file again and
 gives the edge changed classes and limits without a restart.
+
+A class added there or at the top level of an applied file replaces the
+definition of every application that has one of that name, and a class
+taken away puts theirs back in force. The answer says so, for each
+application:
+
+```console
+$ muructl daemon reload
+...
+muru: note: client class ai-crawler of shop: the project's definition is replaced by the node's client class of that name
+```
+
+```text
+muru: note: client class ai-crawler of shop: the project's definition is in force again, as the node no longer defines a client class of that name
+```
+
+When a class taken away leaves a worker group or a `requests` rule with
+a class nothing defines, the answer has a warning that names the
+release:
+
+```text
+muru: warning: shop@r4: client class search-bot is named by group verified, but no [[client_class]] defines it, so the group takes no requests for it
+```
+
+`muructl daemon config check` gives the same notes and warnings before
+the file is loaded, comparing it with what the running daemon has in
+force, and `muructl apply --dry-run` gives them for an applied file.
+With no daemon running, `check` looks at the file alone.
+
+An apply does not remove a class that a worker group of another
+deployment names, unless the group's application defines the class
+itself; see [deployments](daemon.md#deployments).
 
 Classes and limits in applied files reach the edge when they are
 applied, and `muructl deployment export` writes them out. An applied class's

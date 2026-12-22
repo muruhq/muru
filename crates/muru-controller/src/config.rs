@@ -855,6 +855,7 @@ pub fn plan_declared_with(
 
     plan_clients(store, document, defined, prune.any(), &mut plan);
     let file_conditions = &defined.conditions;
+    let file_classes = &defined.client_classes;
 
     // What a prune reaches of the store, by its owner: what the
     // deployments the files name own, or with `all` everything. What it
@@ -1002,6 +1003,28 @@ pub fn plan_declared_with(
                  deployment key, or say --prune=default",
                 lost.join(", ")
             ));
+        }
+    }
+
+    // Section 4.14 (issues 1424 and 1425): what the classes the apply
+    // adds to the node and takes away do to the releases that take
+    // requests, whether or not the plan deploys them.
+
+    let node = crate::clients::node_change(
+        &crate::clients::taking_requests(store, &[]),
+        &crate::clients::node_names(file_classes, store, &[]),
+        &crate::clients::taking_requests(store, &plan.changes),
+        &crate::clients::node_names(file_classes, store, &plan.changes),
+    );
+
+    for (lines, said) in [
+        (&mut plan.notes, node.notes),
+        (&mut plan.warnings, node.warnings),
+    ] {
+        for line in said {
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
         }
     }
 

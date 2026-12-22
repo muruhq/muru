@@ -457,6 +457,9 @@ pub struct Reloaded {
     /// The settings read at start that differ from what the daemon
     /// started with, which a restart applies (issue 940).
     pub stale: Vec<String>,
+    /// What the change to the node's client classes did to the
+    /// applications (issue 1424).
+    pub classes: crate::clients::NodeChange,
 }
 
 /// The flag a daemon re-executes itself with for an upgrade, followed by
@@ -5604,7 +5607,23 @@ impl Daemon {
             .write()
             .expect("listener certificates poisoned") = self.listener_certificates.clone();
         self.client_rules = settings.client_rules;
+        let classes_were = self.node_class_names();
         self.clients = clients;
+
+        // Section 4.14 (issues 1424 and 1425): what that did to the
+        // applications, for the answer and the log.
+
+        let taking = crate::clients::taking_requests(&self.store, &[]);
+        let classes =
+            crate::clients::node_change(&taking, &classes_were, &taking, &self.node_class_names());
+
+        for note in &classes.notes {
+            tracing::info!("{note}");
+        }
+
+        for warning in &classes.warnings {
+            tracing::warn!("{warning}");
+        }
 
         if self.file_conditions != settings.conditions {
             self.file_conditions = settings.conditions;
@@ -5983,7 +6002,11 @@ impl Daemon {
             &report.message(),
         );
         let stale = report.waiting();
-        report.outcome().map(|message| Reloaded { message, stale })
+        report.outcome().map(|message| Reloaded {
+            message,
+            stale,
+            classes,
+        })
     }
 
     /// Section 4.2: read the certificates of the applied TLS hosts and of
@@ -7326,6 +7349,16 @@ impl Daemon {
         if let Err(error) = self.push_snapshot().await {
             tracing::error!(%error, "pushing the snapshot with the reloaded lists failed");
         }
+    }
+
+    /// The names of the node's client classes: the daemon's file's and
+    /// the applied files'.
+    fn node_class_names(&self) -> Vec<String> {
+        self.clients
+            .classes_message
+            .iter()
+            .map(|class| class.name.clone())
+            .collect()
     }
 
     /// Section 4.15: a rate limit that begins refusing or holding
@@ -11720,12 +11753,7 @@ impl Daemon {
     /// Classes whose list cannot be read stay as the last snapshot had
     /// them.
     fn scoped_classes(&mut self) -> HashMap<(String, String), Vec<pb::ClientClass>> {
-        let node: Vec<String> = self
-            .clients
-            .classes_message
-            .iter()
-            .map(|class| class.name.clone())
-            .collect();
+        let node = self.node_class_names();
         let mut messages = HashMap::new();
         let mut read = HashMap::new();
 
@@ -18672,7 +18700,7 @@ fn clock_event(
 /// Section 7.3: a diagnosis as words for an event or a status line.
 /// The applications a route sends requests to: the application, or a
 /// static route's fallback.
-fn route_apps(route: &muru_config::Route) -> Vec<&str> {
+pub(crate) fn route_apps(route: &muru_config::Route) -> Vec<&str> {
     let mut apps = Vec::new();
 
     if !route.app.is_empty() {

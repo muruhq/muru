@@ -215,6 +215,10 @@ service Admin {
   // running.
   rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigResponse);
 
+  // What a reload of a configuration file would do to the applications,
+  // from the names of what the file defines. Nothing is changed.
+  rpc PlanReload(PlanReloadRequest) returns (PlanReloadResponse);
+
   // Re-exec the daemon from the installed binary and replace the edge.
   // The daemon answers, then re-executes; the hosts and
   // the edge keep serving and the new image takes them over.
@@ -2717,4 +2721,15 @@ message ReloadConfigRequest {}
 message ReloadConfigResponse {
   string message = 1;               // what was reloaded
   repeated string stale = 2;        // settings read at start that differ from what the daemon started with
+  repeated string notes = 3;        // each application's own client class that the reload replaced with the node's, or put back in force
+  repeated string warnings = 4;     // each worker group and requests rule that names a client class nothing defines since the reload
+}
+
+message PlanReloadRequest {
+  repeated string client_classes = 1; // the names of the file's [[client_class]] rules
+}
+
+message PlanReloadResponse {
+  repeated string notes = 1;        // as a reload's
+  repeated string warnings = 2;     // as a reload's
 }

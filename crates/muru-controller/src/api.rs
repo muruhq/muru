@@ -3122,6 +3122,27 @@ impl Admin for Service {
         Ok(Response::new(pb::ReloadConfigResponse {
             message: reloaded.message,
             stale: reloaded.stale,
+            notes: reloaded.classes.notes,
+            warnings: reloaded.classes.warnings,
+        }))
+    }
+
+    async fn plan_reload(
+        &self,
+        request: Request<pb::PlanReloadRequest>,
+    ) -> Result<Response<pb::PlanReloadResponse>, Status> {
+        let store = &self.handle.store;
+        let taking = crate::clients::taking_requests(store, &[]);
+        let file = request.into_inner().client_classes;
+        let change = crate::clients::node_change(
+            &taking,
+            &self.node_classes(),
+            &taking,
+            &crate::clients::node_names(&file, store, &[]),
+        );
+        Ok(Response::new(pb::PlanReloadResponse {
+            notes: change.notes,
+            warnings: change.warnings,
         }))
     }
 
@@ -4876,22 +4897,9 @@ struct Placing {
 /// The names of the node's client classes (section 4.14): the daemon's
 /// file's and the applied files'.
 fn node_classes(handle: &Handle) -> Vec<String> {
-    let mut names = handle
-        .info
-        .defined
-        .read()
-        .expect("defined names poisoned")
-        .client_classes
-        .clone();
-    names.extend(
-        handle
-            .store
-            .client_classes()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, class)| class.name),
-    );
-    names
+    let defined = handle.info.defined.read().expect("defined names poisoned");
+
+    crate::clients::node_names(&defined.client_classes, &handle.store, &[])
 }
 
 /// The application's own client classes that apply to a release's
@@ -4903,18 +4911,15 @@ fn own_classes(release: &Release, handle: &Handle) -> Vec<String> {
         .app(&release.app)
         .map(|app| app.settings.client_classes)
         .unwrap_or_default();
+    let node = node_classes(handle);
+    let classed = crate::clients::Classed::new(&release.app, &release.id, &own, &release.spec);
 
-    crate::clients::of_app(
-        &release.app,
-        &own,
-        &release.spec.client_classes,
-        &release.spec.source,
-        &node_classes(handle),
-    )
-    .sources
-    .into_iter()
-    .map(|(name, by)| format!("{name} ({by})"))
-    .collect()
+    classed
+        .layered(&node)
+        .sources
+        .into_iter()
+        .map(|(name, by)| format!("{name} ({by})"))
+        .collect()
 }
 
 /// What a deploy says of its application's client classes (ADR 0123).
