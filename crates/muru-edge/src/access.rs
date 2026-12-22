@@ -1129,7 +1129,9 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.log.metrics.finish(&self.live.app, &self.live.release);
+        self.log
+            .metrics
+            .finish(self.live.app(), self.live.release());
         self.log.live[shard(self.id)]
             .lock()
             .expect("live requests poisoned")
@@ -1146,19 +1148,71 @@ fn shard(id: u64) -> usize {
 pub(crate) struct Live {
     started: Instant,
     started_at: SystemTime,
-    pub(crate) request_id: String,
     client: IpAddr,
-    pub(crate) app: String,
-    pub(crate) release: String,
-    pub(crate) group: String,
-    host: String,
-    pub(crate) virtual_host: String,
+    texts: Texts,
+    /// Whether the application's path is not the client's.
+    has_app_path: bool,
     names: Option<[Option<String>; 2]>,
-    client_class: String,
-    method: String,
-    target: String,
-    app_path: Option<String>,
     progress: Mutex<Progress>,
+}
+
+/// The texts of a request in flight, one after the other in a single
+/// allocation, since every request makes and frees them.
+struct Texts {
+    all: Box<str>,
+    /// Where each ends, by the number a [`Text`] has.
+    ends: [u32; 10],
+}
+
+/// A text of a request in flight, by its place among them.
+#[derive(Clone, Copy)]
+enum Text {
+    RequestId,
+    App,
+    Release,
+    Group,
+    Host,
+    VirtualHost,
+    ClientClass,
+    Method,
+    Target,
+    AppPath,
+}
+
+impl Texts {
+    fn of(record: &Record) -> Self {
+        // In the order of `Text`.
+
+        let texts: [&str; 10] = [
+            &record.request_id,
+            &record.app,
+            &record.release,
+            &record.group,
+            &record.host,
+            &record.virtual_host,
+            &record.client_class,
+            &record.method,
+            &record.target,
+            record.app_path.as_deref().unwrap_or(""),
+        ];
+        let mut all = String::with_capacity(texts.iter().map(|text| text.len()).sum());
+
+        let ends = texts.map(|text| {
+            all.push_str(text);
+            u32::try_from(all.len()).unwrap_or(u32::MAX)
+        });
+
+        Self {
+            all: all.into_boxed_str(),
+            ends,
+        }
+    }
+
+    fn get(&self, text: Text) -> &str {
+        let place = text as usize;
+        let from = place.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.all[from as usize..self.ends[place] as usize]
+    }
 }
 
 /// What the edge has learned of a request in flight since it arrived.
@@ -1237,6 +1291,36 @@ pub struct LiveRequest {
 }
 
 impl Live {
+    /// The request identifier.
+    pub(crate) fn request_id(&self) -> &str {
+        self.texts.get(Text::RequestId)
+    }
+
+    /// The application.
+    pub(crate) fn app(&self) -> &str {
+        self.texts.get(Text::App)
+    }
+
+    /// The release.
+    pub(crate) fn release(&self) -> &str {
+        self.texts.get(Text::Release)
+    }
+
+    /// The worker group.
+    pub(crate) fn group(&self) -> &str {
+        self.texts.get(Text::Group)
+    }
+
+    /// The configured name of the virtual host that took it.
+    pub(crate) fn virtual_host(&self) -> &str {
+        self.texts.get(Text::VirtualHost)
+    }
+
+    /// The path the release sees, when it is not the client's.
+    fn app_path(&self) -> Option<&str> {
+        self.has_app_path.then(|| self.texts.get(Text::AppPath))
+    }
+
     /// What the edge has learned of it so far.
     pub(crate) fn progress(&self) -> Progress {
         *self.progress.lock().expect("live request poisoned")
@@ -1250,17 +1334,21 @@ impl Live {
     /// What a request filter reads of it: its age in place of its time,
     /// and nothing of a response it does not have.
     pub(crate) fn facts(&self, age: Duration) -> muru_common::filters::Facts<'_> {
-        let client_path = path_of(&self.target);
+        let client_path = path_of(self.texts.get(Text::Target));
 
         muru_common::filters::Facts {
             client_path,
-            app_path: self.app_path.as_deref().unwrap_or(client_path),
-            method: &self.method,
-            hosts: hosts_of(&self.host, &self.virtual_host, self.names.as_ref()),
-            virtual_host: &self.virtual_host,
-            client_class: &self.client_class,
-            app: &self.app,
-            group: &self.group,
+            app_path: self.app_path().unwrap_or(client_path),
+            method: self.texts.get(Text::Method),
+            hosts: hosts_of(
+                self.texts.get(Text::Host),
+                self.texts.get(Text::VirtualHost),
+                self.names.as_ref(),
+            ),
+            virtual_host: self.texts.get(Text::VirtualHost),
+            client_class: self.texts.get(Text::ClientClass),
+            app: self.texts.get(Text::App),
+            group: self.texts.get(Text::Group),
             status: None,
             reason: None,
             total: Some(age),
@@ -1282,17 +1370,17 @@ impl Live {
         };
 
         LiveRequest {
-            request_id: self.request_id.clone(),
+            request_id: self.texts.get(Text::RequestId).to_owned(),
             client: self.client,
-            app: self.app.clone(),
-            release: self.release.clone(),
-            group: self.group.clone(),
-            host: self.host.clone(),
-            virtual_host: self.virtual_host.clone(),
-            client_class: self.client_class.clone(),
-            method: self.method.clone(),
-            target: query.apply(&self.target),
-            app_path: self.app_path.clone(),
+            app: self.texts.get(Text::App).to_owned(),
+            release: self.texts.get(Text::Release).to_owned(),
+            group: self.texts.get(Text::Group).to_owned(),
+            host: self.texts.get(Text::Host).to_owned(),
+            virtual_host: self.texts.get(Text::VirtualHost).to_owned(),
+            client_class: self.texts.get(Text::ClientClass).to_owned(),
+            method: self.texts.get(Text::Method).to_owned(),
+            target: query.apply(self.texts.get(Text::Target)),
+            app_path: self.app_path().map(str::to_owned),
             started: self.started_at,
             age,
             running: progress.running,
@@ -1418,18 +1506,10 @@ impl AccessLog {
         let live = Arc::new(Live {
             started: Instant::now(),
             started_at: record.started,
-            request_id: record.request_id.clone(),
             client: record.client,
-            app: record.app.clone(),
-            release: record.release.clone(),
-            group: record.group.clone(),
-            host: record.host.clone(),
-            virtual_host: record.virtual_host.clone(),
+            texts: Texts::of(record),
+            has_app_path: record.app_path.is_some(),
             names: record.names.clone(),
-            client_class: record.client_class.clone(),
-            method: record.method.clone(),
-            target: record.target.clone(),
-            app_path: record.app_path.clone(),
             progress: Mutex::new(Progress::default()),
         });
         self.live[shard(id)]
@@ -1452,7 +1532,7 @@ impl AccessLog {
             .live_since(now, Duration::ZERO)
             .iter()
             .map(|(_, live)| {
-                let query = in_force.query(&live.virtual_host);
+                let query = in_force.query(live.virtual_host());
                 live.listed(live.progress(), live.age(now), query)
             })
             .collect();
@@ -1552,13 +1632,16 @@ impl AccessLog {
             let _ = self.lines.send(json_line(&record));
         }
 
-        let mut ring = self.ring.lock().expect("access log ring poisoned");
+        // What the ring lets go of is freed once its lock is released,
+        // since every request that finishes takes it.
 
-        if ring.len() == RING_CAPACITY {
-            ring.pop_front();
-        }
-
-        ring.push_back(record);
+        let oldest = {
+            let mut ring = self.ring.lock().expect("access log ring poisoned");
+            let oldest = (ring.len() == RING_CAPACITY).then(|| ring.pop_front());
+            ring.push_back(record);
+            oldest
+        };
+        drop(oldest);
     }
 
     /// A WebSocket's handshake, already recorded as its request, was

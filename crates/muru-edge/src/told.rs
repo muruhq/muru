@@ -80,7 +80,7 @@ impl Told {
             // Of two that have one ID, as a request and one the edge made
             // for it, the later is the one that is told of.
 
-            let id = live.request_id.as_str();
+            let id = live.request_id();
             let Some(row) = passing.get(id).filter(|row| row.number == *number) else {
                 continue;
             };
@@ -97,7 +97,7 @@ impl Told {
             let mut listed = live.listed(
                 row.progress,
                 live.age(now),
-                log.query_of(&live.virtual_host),
+                log.query_of(live.virtual_host()),
             );
             listed.target = watch.query().apply(&listed.target);
             bytes += ENTRY_BYTES
@@ -139,7 +139,7 @@ impl Told {
         let mut left = Vec::with_capacity(gone.len());
 
         for (_, live) in log.live_since(now, std::time::Duration::ZERO) {
-            if let Some(request_id) = gone.take(live.request_id.as_str()) {
+            if let Some(request_id) = gone.take(live.request_id()) {
                 left.push(pb::InFlightLeft {
                     request_id,
                     finished: false,
@@ -167,11 +167,16 @@ fn passing<'a>(
     let mut passing = HashMap::with_capacity(live.len());
 
     for (number, live) in live {
-        if !watch.takes(&live.app, &live.release, &live.group, &live.virtual_host) {
+        if !watch.takes(
+            live.app(),
+            live.release(),
+            live.group(),
+            live.virtual_host(),
+        ) {
             continue;
         }
 
-        let set = defined.of(&live.app, &live.release);
+        let set = defined.of(live.app(), live.release());
         let mut tried = Tried::new(set, live.facts(live.age(now)));
 
         if let Some(marks) = lists.of(watch, set).marks(&mut tried) {
@@ -180,7 +185,7 @@ fn passing<'a>(
                 progress: live.progress(),
                 marks,
             };
-            passing.insert(live.request_id.as_str(), row);
+            passing.insert(live.request_id(), row);
         }
     }
 
