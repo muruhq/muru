@@ -1075,23 +1075,10 @@ impl Admin for Service {
         // releases from them. A deploy on it works, for an emergency,
         // and its caller is told what the files will do with the release.
 
-        let declared = !self
-            .handle
-            .store
-            .declared_releases(&request.app)
-            .unwrap_or_default()
-            .is_empty();
+        let declared = self.declared_in_files(&request.app);
         let noticed = |release: Release| {
             let notice = if declared {
-                format!(
-                    "{app} is declared in applied files, which do not have {app}@{id}: the next \
-                     apply moves traffic back when the files name the release that serves, and \
-                     an apply with --prune removes {id} once it neither serves nor is the \
-                     release a rollback restores. Add it to the files to keep it; muructl \
-                     deployment export writes it",
-                    app = release.app,
-                    id = release.id
-                )
+                undeclared_release(&release.app, &release.id)
             } else {
                 String::new()
             };
@@ -1337,6 +1324,13 @@ impl Admin for Service {
             placing
                 .notes
                 .extend(crate::app_settings::secret_lines(spec));
+        }
+
+        // ADR 0082: what applied files would do with the release, which
+        // the deploy's answer gives as its notice (issue 1426).
+
+        if self.declared_in_files(&request.app) {
+            placing.warnings.push(undeclared_release(&request.app, &id));
         }
 
         Ok(Response::new(pb::DeployPlan {
@@ -4926,6 +4920,17 @@ struct ClassReport {
     warnings: Vec<String>,
 }
 
+/// What applied files that declare the application, and do not have the
+/// release, would do with it (ADR 0082).
+fn undeclared_release(app: &str, id: &str) -> String {
+    format!(
+        "{app} is declared in applied files, which do not have {app}@{id}: the next apply moves \
+         traffic back when the files name the release that serves, and an apply with --prune \
+         removes {id} once it neither serves nor is the release a rollback restores. Add it to \
+         the files to keep it; muructl deployment export writes it"
+    )
+}
+
 /// A planned change as one line, as a deploy's dry run lists what its
 /// file would change.
 fn change_line(change: &config::Change) -> String {
@@ -5115,6 +5120,17 @@ impl Service {
             replaced: layered.replaced,
             warnings,
         }
+    }
+
+    /// Whether applied files declare releases of the application, so that
+    /// a deploy makes one they do not have (ADR 0082).
+    fn declared_in_files(&self, app: &str) -> bool {
+        !self
+            .handle
+            .store
+            .declared_releases(app)
+            .unwrap_or_default()
+            .is_empty()
     }
 
     /// The deployment a deploy puts its application in (ADR 0123, issue

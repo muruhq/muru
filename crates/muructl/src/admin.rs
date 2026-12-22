@@ -7438,6 +7438,17 @@ pub(crate) fn metadata_in_order(
         .collect()
 }
 
+/// What a deploy's plan warns of, which is what the deploy would: the
+/// daemon's own warnings, what a snapshot leaves out that the release
+/// names, and each limit it asks for that a cap would lower (section
+/// 4.6).
+fn deploy_plan_warnings(plan: &pb::DeployPlan) -> impl Iterator<Item = &String> {
+    plan.warnings
+        .iter()
+        .chain(&plan.source_notes)
+        .chain(&plan.lowered)
+}
+
 /// A deploy's plan as people read it: the release, each setting with
 /// the layer it would come from, and what happens around it.
 fn print_deploy_plan(plan: &pb::DeployPlan) {
@@ -7451,7 +7462,7 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
         return;
     }
 
-    for warning in &plan.warnings {
+    for warning in deploy_plan_warnings(plan) {
         eprintln!("muru: warning: {warning}");
     }
 
@@ -7508,10 +7519,6 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
             planned.digest
         );
         println!("    the release would run from {}", planned.path);
-
-        for note in &plan.source_notes {
-            println!("    {note}");
-        }
     }
 
     for (key, value) in metadata_in_order(&plan.metadata) {
@@ -7596,12 +7603,6 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
     // Issue 1054: the release's places and vars beside its variables.
 
     for line in named_lines(&plan.places, &plan.vars, &plan.named_error) {
-        println!("  {line}");
-    }
-
-    // Section 4.6: each limit the release asks for that a cap lowers.
-
-    for line in &plan.lowered {
         println!("  {line}");
     }
 
@@ -17614,6 +17615,27 @@ up 1 1700000000000
         assert_eq!(samples[0]["labels"]["path"], "a\"b\\c\nd");
         assert_eq!(samples[0]["labels"]["x"], "1");
         assert_eq!(samples[0]["value"], "NaN");
+    }
+
+    #[test]
+    fn a_deploys_plan_warns_of_all_the_deploy_would_and_not_of_its_notes() {
+        let plan = super::pb::DeployPlan {
+            warnings: vec!["a class nothing defines".to_owned()],
+            source_notes: vec!["a place left out of the snapshot".to_owned()],
+            lowered: vec!["a limit a cap lowers".to_owned()],
+            notes: vec!["the application moves".to_owned()],
+            ..Default::default()
+        };
+        let warnings: Vec<&String> = super::deploy_plan_warnings(&plan).collect();
+
+        assert_eq!(
+            warnings,
+            [
+                "a class nothing defines",
+                "a place left out of the snapshot",
+                "a limit a cap lowers"
+            ]
+        );
     }
 
     #[test]

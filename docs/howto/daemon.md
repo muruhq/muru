@@ -100,8 +100,9 @@ id already taken, an overlay that freezes the application's deploys, a
 setting that fails its check, a managed server's command that would be
 refused when its instances start, or a release the node's memory budget
 has no room for. An interpreter the node does not have is reported and not
-installed. The exit code is 0 when the deploy would go ahead and 1 when
-it would be refused, and `--json` prints the plan as JSON.
+installed. What the deploy would warn of, the dry run warns of too. The
+exit code is 0 when the deploy would go ahead and 1 when it would be
+refused, and `--json` prints the plan as JSON.
 
 ```
 muructl release list shop

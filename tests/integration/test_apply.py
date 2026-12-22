@@ -369,11 +369,14 @@ def test_files_and_commands_on_one_application(daemon: Daemon, tmp_path: Path) -
     assert "removes processes, env.STRIPE_KEY" in planned.stdout, planned.stdout
 
     # A deploy on an application the files declare works, and warns that
-    # the files do not have the release.
+    # the files do not have the release, as its dry run does.
 
-    hotfix = daemon.muructl(
-        "deploy", "shop", str(SHOP), "--python", sys.executable, "--release", "hotfix"
-    )
+    deploy = ["deploy", "shop", str(SHOP), "--python", sys.executable, "--release", "hotfix"]
+    planned = daemon.muructl(*deploy, "--dry-run")
+    assert (
+        "muru: warning: shop is declared in applied files, which do not have shop@hotfix: "
+    ) in planned.stderr, planned.stderr
+    hotfix = daemon.muructl(*deploy)
     assert "release shop@hotfix is ready and serving" in hotfix.stdout, hotfix.stdout
     assert (
         "muru: warning: shop is declared in applied files, which do not have shop@hotfix: "
