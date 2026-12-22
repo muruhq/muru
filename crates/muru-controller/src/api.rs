@@ -3088,9 +3088,16 @@ impl Admin for Service {
         let request = request.into_inner();
 
         // The edge would refuse it too, but only once it is asked, and
-        // the daemon asks it again after each replacement.
+        // the daemon asks it again after each replacement. A name that
+        // nothing defines is refused here alone, so that a stream which
+        // is running is never ended for one.
 
-        muru_edge::finished::Watch::parse(&request).map_err(Status::invalid_argument)?;
+        let watch =
+            muru_edge::finished::Watch::parse(&request).map_err(Status::invalid_argument)?;
+
+        watch
+            .refuse_strict(&muru_common::filters::Set::default())
+            .map_err(Status::failed_precondition)?;
         let (batches, received) = tokio::sync::mpsc::channel(4);
         self.handle
             .commands

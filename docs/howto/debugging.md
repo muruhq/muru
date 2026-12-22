@@ -180,6 +180,14 @@ The application is optional, and these options narrow what is printed:
 | `--one-in N` | One request of every N |
 | `--max-per-second N` | About N requests a second at most, chosen evenly from each quarter of a second |
 | `--query mask` or `--query drop` | Less of each query string than [the access log's setting](logging.md#the-query-string) keeps |
+| `--any-of FILTERS` | Only the requests that match at least one of these [request filters](#choosing-requests-with-filters) |
+| `--all-of FILTERS` | Only the requests that match every one of these request filters |
+| `--none-of FILTERS` | Only the requests that match none of these request filters |
+| `--for DURATION` | What finishes in this long, such as `15s` or `10m`; then the command ends |
+| `--count N` | N requests; then the command ends |
+
+With both `--for` and `--count`, the command ends at whichever comes
+first. It ends with status 0 either way.
 
 A query string is printed as the access log's setting keeps it, so
 `--query` can hide more and never show more.
@@ -208,13 +216,54 @@ The command works against the daemon, a development run and `muructl
 serve`. A request still in flight is not printed until it finishes;
 [`muructl requests`](#requests-in-flight) without `--follow` shows those.
 
+### Choosing requests with filters
+
+`--any-of`, `--all-of` and `--none-of` each take a list of request
+filters, separated by commas. A request is printed when it passes every
+list given and the other options.
+
+```console
+$ muructl requests --follow --any-of errors,slow:200ms --none-of path:/healthz
+$ muructl requests shop --follow --all-of errors,path:/api --for 10m
+```
+
+An entry of a list is one of these:
+
+| Entry | Matches |
+| --- | --- |
+| `http-errors` | A response with a 4xx or 5xx status |
+| `websocket-errors` | A WebSocket that closed in any way but `normal` or `going_away` |
+| `errors` | What `http-errors` or `websocket-errors` matches |
+| `slow` | A request that took a second or more |
+| `slow:DURATION` | A request that took at least this long, such as `slow:200ms` |
+| `path:PATTERN` | A path the pattern covers |
+| `all`, `none` | Every request, or none; alone, and in `--any-of` only |
+
+A path pattern covers a path and everything under it, on whole segments,
+and a `*` stands for one segment: `path:/sites/*/deploys` matches
+`/sites/a/deploys` and `/sites/a/deploys/3`. With an application named,
+the path compared is the one the application sees, without the mount it
+is served at. With none named, it is the path the client asked for.
+
+`slow` never matches the line of a WebSocket closing, whose time is how
+long it was open.
+
+The lists are applied on the server, before `--one-in` and
+`--max-per-second`. A sample of a busy server's errors is a sample of the
+errors alone, and every error is printed while there are fewer than the
+rate asked for. Each list takes 16 entries at most.
+
+A name that is not defined matches no request, and a warning on standard
+error says so. With `--strict` the command does not start instead.
+
 ### The stream in the admin API
 
 The command reads `WatchRequests`, a streaming call of the admin API,
 which a program can call directly with the definitions `muructl proto
 export` writes. Its request, `WatchRequestsRequest`, has `app`,
-`release`, `group`, `virtual_host`, `one_in`, `max_per_second` and
-`query`, as the options above. It answers with a `RequestBatch` about
+`release`, `group`, `virtual_host`, `one_in`, `max_per_second`,
+`query`, `any_of`, `all_of`, `none_of` and `strict`, as the options
+above. It answers with a `RequestBatch` about
 every quarter of a second, including one with no requests when none
 finished, so a reader can tell a quiet server from a stream that
 stopped. A batch has:
@@ -222,10 +271,12 @@ stopped. A batch has:
 | Field | Meaning |
 | --- | --- |
 | `requests` | The requests that finished in the interval and were kept, each a `FinishedRequest`, in the order they finished |
-| `matched` | How many requests passed the filters in the interval, before `one_in` and `max_per_second` |
+| `finished` | How many requests of the application, release, worker group and virtual host asked for finished in the interval, before the three lists |
+| `matched` | How many of those passed the lists, before `one_in` and `max_per_second` |
 | `missed` | How many records were passed over, before the filters, because the reader fell behind |
 | `from_unix_ms`, `until_unix_ms` | The interval the batch covers |
 | `one_in`, `max_per_second` | The sampling in force |
+| `unresolved` | The entries that name a filter which is not defined now, each with its `entry`, its `list` and the warning as `message` |
 
 To estimate totals from a sampled stream, multiply what is counted from
 a batch's `requests` by `matched` divided by the number of requests in

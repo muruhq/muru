@@ -2392,6 +2392,11 @@ impl Admin for Service {
 
         let watch = muru_edge::finished::Watch::parse(&request.into_inner())
             .map_err(Status::invalid_argument)?;
+
+        watch
+            .refuse_strict(&muru_common::filters::Set::default())
+            .map_err(Status::failed_precondition)?;
+
         let batches = muru_edge::finished::watch(&self.state.access_log, watch);
 
         Ok(Response::new(Box::pin(batches.map(Ok))))

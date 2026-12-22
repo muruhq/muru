@@ -1,14 +1,16 @@
 //! The requests as they finish, as the admin API's `WatchRequests`
 //! streams them (design specification section 11.12): each record the
 //! access log keeps, as a message with the fields of its JSON line, in a
-//! batch every quarter of a second, with filters and sampling. The edge
-//! sends each record to a bounded channel and never waits for a
-//! watcher, so one that is slow misses records and is told how many.
+//! batch every quarter of a second, with lists of request filters and
+//! sampling. The edge sends each record to a bounded channel and never
+//! waits for a watcher, so one that is slow misses records and is told
+//! how many.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::Stream;
+use muru_common::filters::{Entry, Kind, List, MAX_ENTRIES, PathOf, Reach, Set, Tried, parse_list};
 use muru_proto::admin::v1 as pb;
 use tokio::sync::broadcast;
 
@@ -27,6 +29,26 @@ pub struct Watch {
     one_in: u64,
     max_per_second: u32,
     query: Query,
+    any_of: Vec<Entry>,
+    all_of: Vec<Entry>,
+    none_of: Vec<Entry>,
+    strict: bool,
+}
+
+/// The lists of a watch with their names resolved.
+struct Lists {
+    any_of: List,
+    all_of: List,
+    none_of: List,
+}
+
+impl Lists {
+    /// Whether a request passes every list that is given.
+    fn pass(&self, tried: &mut Tried<'_>) -> bool {
+        (self.any_of.is_empty() || self.any_of.any(tried))
+            && self.all_of.all(tried)
+            && !self.none_of.any(tried)
+    }
 }
 
 impl Watch {
@@ -38,7 +60,22 @@ impl Watch {
                 .ok_or_else(|| format!("query = {word:?} is not keep, mask or drop"))?,
         };
 
+        let list = |name: &str, texts: &[String], kind| {
+            if texts.len() > MAX_ENTRIES {
+                return Err(format!(
+                    "{name} has {} entries; a list takes {MAX_ENTRIES} at most",
+                    texts.len()
+                ));
+            }
+
+            parse_list(texts, kind).map_err(|error| format!("{name}: {error}"))
+        };
+
         Ok(Self {
+            any_of: list("any_of", &request.any_of, Kind::Include)?,
+            all_of: list("all_of", &request.all_of, Kind::Other)?,
+            none_of: list("none_of", &request.none_of, Kind::Other)?,
+            strict: request.strict,
             app: request.app.clone(),
             release: request.release.clone(),
             group: request.group.clone(),
@@ -49,7 +86,76 @@ impl Watch {
         })
     }
 
-    /// Whether a record passes the filters.
+    /// What the lists may name and which path they compare. A watch of
+    /// one application may name its filters and compares the path its
+    /// releases see; one of the whole node, the node's and the client's.
+    fn scope(&self) -> (Reach, PathOf) {
+        if self.app.is_empty() {
+            (Reach::Operator, PathOf::Client)
+        } else {
+            (Reach::Every, PathOf::Application)
+        }
+    }
+
+    /// The lists with their names resolved in `set`.
+    fn lists(&self, set: &Set) -> Lists {
+        let (reach, path_of) = self.scope();
+
+        Lists {
+            any_of: set.list(&self.any_of, reach, path_of),
+            all_of: set.list(&self.all_of, reach, path_of),
+            none_of: set.list(&self.none_of, reach, path_of),
+        }
+    }
+
+    /// The entries that name a filter which `set` does not define, each
+    /// with its warning.
+    pub fn unresolved(&self, set: &Set) -> Vec<pb::UnresolvedFilter> {
+        let lists = self.lists(set);
+        let (reach, _) = self.scope();
+
+        [
+            ("any_of", &lists.any_of),
+            ("all_of", &lists.all_of),
+            ("none_of", &lists.none_of),
+        ]
+        .into_iter()
+        .flat_map(|(name, list)| list.missing.iter().map(move |missing| (name, missing)))
+        .map(|(list, missing)| pb::UnresolvedFilter {
+            entry: missing.entry.clone(),
+            list: list.to_owned(),
+            release: String::new(),
+            message: format!(
+                "{list} {}; the filters are {}",
+                missing.describe(),
+                set.names(reach).join(", ")
+            ),
+        })
+        .collect()
+    }
+
+    /// Why a watch that is `strict` is refused: the names that nothing
+    /// defines. Whatever answers the admin API asks this once, when the
+    /// stream starts. The edge does not, since the daemon asks an edge
+    /// again whenever it is replaced.
+    pub fn refuse_strict(&self, set: &Set) -> Result<(), String> {
+        if !self.strict {
+            return Ok(());
+        }
+
+        let unresolved = self.unresolved(set);
+
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+
+        let messages: Vec<String> = unresolved.into_iter().map(|entry| entry.message).collect();
+
+        Err(messages.join("\n"))
+    }
+
+    /// Whether a record passes the filters by application, release,
+    /// group and virtual host.
     fn takes(&self, record: &Record) -> bool {
         let passes = |wanted: &str, has: &str| wanted.is_empty() || wanted == has;
 
@@ -147,6 +253,7 @@ fn unix_ms(time: SystemTime) -> u64 {
 /// limit, each as likely to be kept as any other (a reservoir).
 struct Interval {
     from: SystemTime,
+    finished: u64,
     matched: u64,
     missed: u64,
     chosen: u64,
@@ -157,6 +264,7 @@ impl Interval {
     fn starting(from: SystemTime) -> Self {
         Self {
             from,
+            finished: 0,
             matched: 0,
             missed: 0,
             chosen: 0,
@@ -168,6 +276,10 @@ impl Interval {
 /// The state of one watcher's stream.
 struct Watching {
     watch: Watch,
+    /// The filters defined, and the watch's lists resolved in them.
+    set: Set,
+    lists: Lists,
+    unresolved: Vec<pb::UnresolvedFilter>,
     records: broadcast::Receiver<Arc<Record>>,
     ticks: tokio::time::Interval,
     /// The requests that passed the filters so far, for `one_in`.
@@ -190,6 +302,12 @@ impl Watching {
     /// Take a record into the interval, if it passes.
     fn consider(&mut self, record: Arc<Record>) {
         if !self.watch.takes(&record) {
+            return;
+        }
+
+        self.interval.finished += 1;
+
+        if !self.lists.pass(&mut Tried::new(&self.set, record.facts())) {
             return;
         }
 
@@ -251,6 +369,8 @@ impl Watching {
             until_unix_ms: unix_ms(now),
             one_in: self.watch.one_in as u32,
             max_per_second: self.watch.max_per_second,
+            finished: interval.finished,
+            unresolved: self.unresolved.clone(),
         }
     }
 }
@@ -262,7 +382,11 @@ pub fn watch(log: &AccessLog, watch: Watch) -> impl Stream<Item = pb::RequestBat
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let now = SystemTime::now();
 
+    let set = Set::default();
     let watching = Watching {
+        lists: watch.lists(&set),
+        unresolved: watch.unresolved(&set),
+        set,
         watch,
         records: log.watch(),
         ticks,
@@ -445,6 +569,123 @@ mod tests {
 
         let batch = batches.next().await.expect("a batch");
         assert_eq!((batch.matched, batch.requests.len()), (0, 0));
+    }
+
+    fn texts(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lists_choose_before_sampling() {
+        let log = log();
+
+        let mut batches = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                any_of: texts(&["errors", "slow:200ms"]),
+                none_of: texts(&["path:/healthz"]),
+                max_per_second: 8,
+                ..Default::default()
+            }),
+        ));
+
+        for _ in 0..50 {
+            log.record(quick("shop", "/"));
+        }
+
+        log.record(record("shop", 503, "/healthz/x", Duration::from_millis(10)));
+        log.record(record("shop", 503, "/failed", Duration::from_millis(10)));
+        log.record(record("shop", 200, "/slow", Duration::from_millis(200)));
+
+        // Both are in the batch, though two is all it has room for.
+
+        let batch = batches.next().await.expect("a batch");
+        let targets: Vec<&str> = batch.requests.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(targets, ["/failed", "/slow"]);
+        assert_eq!((batch.finished, batch.matched), (53, 2));
+        assert!(batch.unresolved.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_path_is_the_applications_when_the_watch_names_one() {
+        let log = log();
+
+        let asked = |app: &str| pb::WatchRequestsRequest {
+            app: app.to_owned(),
+            all_of: texts(&["path:/cart"]),
+            ..Default::default()
+        };
+
+        let mut node = Box::pin(watch(&log, asking(asked(""))));
+        let mut shop = Box::pin(watch(&log, asking(asked("shop"))));
+
+        log.record(Record {
+            app_path: Some("/cart".to_owned()),
+            ..quick("shop", "/shop/cart")
+        });
+
+        assert_eq!(node.next().await.expect("a batch").matched, 0);
+        assert_eq!(shop.next().await.expect("a batch").matched, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_that_nothing_defines_matches_nothing_and_is_told_of() {
+        let log = log();
+
+        let watching = asking(pb::WatchRequestsRequest {
+            any_of: texts(&["errors", "bots"]),
+            none_of: texts(&["probes"]),
+            ..Default::default()
+        });
+
+        let mut batches = Box::pin(watch(&log, watching.clone()));
+        log.record(record("shop", 500, "/", Duration::from_millis(10)));
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!(batch.matched, 1);
+
+        let told: Vec<(&str, &str)> = batch
+            .unresolved
+            .iter()
+            .map(|entry| (entry.list.as_str(), entry.entry.as_str()))
+            .collect();
+
+        assert_eq!(told, [("any_of", "bots"), ("none_of", "probes")]);
+
+        assert_eq!(
+            batch.unresolved[0].message,
+            "any_of names the request filter bots, which is not defined, so it matches no \
+             request; the filters are errors, http-errors, websocket-errors, slow"
+        );
+
+        // Only a strict watch is refused for it.
+
+        assert!(watching.refuse_strict(&Set::default()).is_ok());
+
+        let strict = asking(pb::WatchRequestsRequest {
+            all_of: texts(&["bots"]),
+            strict: true,
+            ..Default::default()
+        });
+
+        let refused = strict.refuse_strict(&Set::default()).expect_err("refused");
+        assert!(refused.contains("all_of names the request filter bots"));
+    }
+
+    #[test]
+    fn a_list_that_is_wrong_in_itself_is_refused() {
+        let refused = |request: pb::WatchRequestsRequest| Watch::parse(&request).expect_err("no");
+
+        let message = refused(pb::WatchRequestsRequest {
+            none_of: texts(&["all"]),
+            ..Default::default()
+        });
+        assert!(message.starts_with("none_of: "), "{message}");
+
+        let message = refused(pb::WatchRequestsRequest {
+            any_of: vec!["errors".to_owned(); 17],
+            ..Default::default()
+        });
+        assert_eq!(message, "any_of has 17 entries; a list takes 16 at most");
     }
 
     #[tokio::test(start_paused = true)]

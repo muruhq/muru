@@ -694,6 +694,10 @@ message WatchRequestsRequest {
   uint32 one_in = 5;                // send one of every this many of the requests that pass the filters; 0 or 1 for every one
   uint32 max_per_second = 6;        // send at most this many records a second, chosen evenly among those of each batch's interval; 0 for no limit
   string query = 7;                 // what the records keep of the query string, mask or drop, on top of what the access log's own setting kept: it can only ask for less; as the access log has it when empty or keep
+  repeated string any_of = 8;       // only the requests that match one of these entries at least, each a request filter's name, slow:DURATION or path:PATTERN, or all or none alone; every request when empty. A path is compared with the one the application sees when app is set, and else with the client's
+  repeated string all_of = 9;       // only those that match every one of these entries
+  repeated string none_of = 10;     // only those that match none of these entries
+  bool strict = 12;                 // refuse the stream when an entry names a filter that is not defined, when it starts and at no other time
 }
 
 // The requests that finished in one interval, a quarter of a second
@@ -708,6 +712,18 @@ message RequestBatch {
   uint64 until_unix_ms = 5;         // and when it ended
   uint32 one_in = 6;                // the sampling in force, as asked for
   uint32 max_per_second = 7;
+  uint64 finished = 8;              // the requests of the interval counted before any_of, all_of and none_of, which matched counts after
+  repeated UnresolvedFilter unresolved = 10; // the entries that name a filter which is not defined now
+}
+
+// An entry of a list that names a request filter which is not defined,
+// itself or through the filter it names. It matches no request until
+// the filter is.
+message UnresolvedFilter {
+  string entry = 1;                 // as it was written
+  string list = 2;                  // any_of, all_of or none_of
+  string release = 3;               // the release the filter is missing for, as APP@RELEASE; empty for a name of the whole node
+  string message = 4;               // the warning, whole
 }
 
 // One finished request, with the fields of the access log's JSON line.

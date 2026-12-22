@@ -4698,6 +4698,61 @@ pub struct RequestsArgs {
     #[arg(long, requires = "follow", value_name = "MODE")]
     pub query: Option<String>,
 
+    /// With --follow, only the requests that match at least one of
+    /// these request filters: a filter's name, slow:DURATION or
+    /// path:PATTERN, or all or none alone.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub any_of: Option<Vec<String>>,
+
+    /// With --follow, only the requests that match every one of these
+    /// request filters.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub all_of: Option<Vec<String>>,
+
+    /// With --follow, only the requests that match none of these
+    /// request filters.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub none_of: Option<Vec<String>>,
+
+    /// With --follow, refuse to start when a list names a request
+    /// filter that is not defined, instead of warning of it.
+    #[arg(long, requires = "follow")]
+    pub strict: bool,
+
+    /// With --follow, how long the command runs before it ends by
+    /// itself, such as 15s or 10m. It changes nothing on the server.
+    #[arg(
+        long = "for",
+        requires = "follow",
+        value_name = "DURATION",
+        value_parser = muru_config::parse_duration
+    )]
+    pub run_for: Option<Duration>,
+
+    /// With --follow, end by itself after printing this many requests.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub count: Option<u64>,
+
     #[command(flatten)]
     pub socket: SocketArgs,
 
@@ -4733,10 +4788,59 @@ fn finished_line(request: &pb::FinishedRequest) -> String {
     line
 }
 
+/// The entries of a list of request filters given as an option. One
+/// that is to choose requests and has nothing in it is refused: it reads
+/// as every request, and was likely meant as none.
+fn filter_list(
+    option: &str,
+    list: Option<Vec<String>>,
+    chooses: bool,
+) -> anyhow::Result<Vec<String>> {
+    let given = list.is_some();
+    let mut entries = list.unwrap_or_default();
+
+    if entries.iter().all(String::is_empty) {
+        entries.clear();
+    }
+
+    if given && chooses && entries.is_empty() {
+        anyhow::bail!("{option} has no request filter in it; leave it out for every request");
+    }
+
+    Ok(entries)
+}
+
+/// The batch that comes next, or none once `until` has passed. The
+/// batch a period ends in is still waited for, which is sent at most a
+/// quarter of a second later.
+async fn next_batch(
+    batches: &mut tonic::Streaming<pb::RequestBatch>,
+    until: Option<tokio::time::Instant>,
+) -> anyhow::Result<Option<pb::RequestBatch>> {
+    let Some(until) = until else {
+        return batches.message().await.map_err(explain);
+    };
+
+    if tokio::time::Instant::now() >= until {
+        return Ok(None);
+    }
+
+    let latest = until + 2 * muru_edge::finished::INTERVAL;
+
+    match tokio::time::timeout_at(latest, batches.message()).await {
+        Ok(batch) => batch.map_err(explain),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Print the requests as they finish (section 11.12), until the stream
-/// ends or the command is interrupted. What the stream passed over, and
-/// what sampling left out, is said on standard error.
+/// ends, `--for` or `--count` is reached, or the command is interrupted.
+/// What the stream passed over, what sampling left out and which filters
+/// are not defined is said on standard error.
 async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
+    let any_of = filter_list("--any-of", args.any_of, true)?;
+    let all_of = filter_list("--all-of", args.all_of, true)?;
+    let none_of = filter_list("--none-of", args.none_of, false)?;
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let mut batches = client
         .watch_requests(pb::WatchRequestsRequest {
@@ -4747,12 +4851,42 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             one_in: args.one_in.unwrap_or_default(),
             max_per_second: args.max_per_second.unwrap_or_default(),
             query: args.query.unwrap_or_default(),
+            any_of,
+            all_of,
+            none_of,
+            strict: args.strict,
         })
         .await
         .map_err(explain)?
         .into_inner();
 
-    while let Some(batch) = batches.message().await.map_err(explain)? {
+    let until = args
+        .run_for
+        .and_then(|period| tokio::time::Instant::now().checked_add(period));
+    let mut left = args.count;
+    let mut warned = std::collections::BTreeSet::new();
+
+    while let Some(batch) = next_batch(&mut batches, until).await? {
+        // Every batch has the entries that are not defined, and each is
+        // warned of once, by the name of the option it was given in.
+
+        for entry in &batch.unresolved {
+            if warned.insert((
+                entry.list.clone(),
+                entry.entry.clone(),
+                entry.release.clone(),
+            )) {
+                let option = format!("--{}", entry.list.replace('_', "-"));
+
+                let said = match entry.message.strip_prefix(&entry.list) {
+                    Some(rest) => format!("{option}{rest}"),
+                    None => entry.message.clone(),
+                };
+
+                eprintln!("muru: warning: {said}");
+            }
+        }
+
         if batch.missed > 0 {
             eprintln!(
                 "muructl: {} requests were passed over: the stream fell behind",
@@ -4765,6 +4899,14 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string(request)?);
             } else {
                 println!("{}", finished_line(request));
+            }
+
+            if let Some(left) = &mut left {
+                *left -= 1;
+
+                if *left == 0 {
+                    return Ok(());
+                }
             }
         }
 

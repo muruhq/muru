@@ -781,6 +781,10 @@ pub struct Record {
     pub method: String,
     /// The path with its query string.
     pub target: String,
+    /// The path the release sees, which its own rules are matched
+    /// against, when it is not the client's: a route strips part of it,
+    /// a rewrite rule gives another, or the request was sent on.
+    pub app_path: Option<String>,
     /// The HTTP version, for example HTTP/1.1.
     pub version: String,
     /// The name of the listener the request arrived on: its address,
@@ -1023,6 +1027,34 @@ impl Drop for WebSocket {
 impl Record {
     fn path(&self) -> &str {
         self.target.split('?').next().unwrap_or("")
+    }
+
+    /// What a request filter reads of the record.
+    pub fn facts(&self) -> muru_common::filters::Facts<'_> {
+        let client_path = self.path();
+
+        // The total of a WebSocket closing is how long it was open.
+
+        let total = self.websocket.is_none().then_some(self.total);
+
+        muru_common::filters::Facts {
+            client_path,
+            app_path: self.app_path.as_deref().unwrap_or(client_path),
+            method: &self.method,
+            hosts: [
+                Some(self.host.as_str()),
+                Some(self.virtual_host.as_str()).filter(|name| !name.is_empty()),
+                None,
+            ],
+            virtual_host: &self.virtual_host,
+            client_class: &self.client_class,
+            app: &self.app,
+            group: &self.group,
+            status: Some(self.status),
+            reason: Some(&self.reason),
+            total,
+            websocket_close: self.websocket.as_ref().map(|end| end.close),
+        }
     }
 
     /// What the request waited in all (section 11.1): for a worker, for
@@ -2634,6 +2666,7 @@ pub(crate) mod tests {
             snapshot: 0,
             method: "GET".to_owned(),
             target: target.to_owned(),
+            app_path: None,
             version: "HTTP/1.1".to_owned(),
             listener: "127.0.0.1:8080".to_owned(),
             status,

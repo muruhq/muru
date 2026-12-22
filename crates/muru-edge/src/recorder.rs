@@ -938,6 +938,7 @@ pub(crate) mod tests {
             snapshot: 0,
             method: "GET".to_owned(),
             target: "/orders/42".to_owned(),
+            app_path: None,
             version: "HTTP/1.1".to_owned(),
             listener: "127.0.0.1:8080".to_owned(),
             status: 200,

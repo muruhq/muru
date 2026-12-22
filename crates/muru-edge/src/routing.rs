@@ -395,6 +395,18 @@ pub struct Selection {
     pub rewrite: Option<crate::rewrite::Outcome>,
 }
 
+impl Selection {
+    /// The path the release sees of a request for `path`, which its own
+    /// rules were matched against: the one a rewrite rule of the release
+    /// gave it, else `path` after what the route strips.
+    pub fn path_seen<'a>(&'a self, path: &'a str) -> &'a str {
+        match &self.rewrite {
+            Some(outcome) if outcome.redirect.is_none() => &outcome.location,
+            _ => mount_path_of(path, &self.stripped),
+        }
+    }
+}
+
 /// Section 4.5: what is left of a path once a route's stripped part,
 /// `stripped`, is taken off. The request matched the route's path on
 /// segment boundaries, so its first segments are the stripped part's
@@ -3494,6 +3506,11 @@ mod tests {
                 path: "/api".to_owned(),
                 ..Default::default()
             }],
+            rewrite: vec![pb::RewriteRule {
+                from: "/old/{rest...}".to_owned(),
+                to: "/new/{rest...}".to_owned(),
+                ..Default::default()
+            }],
             ..Default::default()
         });
         let routing = tokio::runtime::Runtime::new()
@@ -3538,6 +3555,26 @@ mod tests {
         // An upstream's route strips the same.
 
         assert_eq!(served("/legacy/v1/orders").0, "/legacy");
+
+        // What the release sees, which its own rules and the filters of
+        // its requests compare, is after the strip and its rewrites.
+
+        let seen = |path: &str| match routing.select(
+            Some("shop.example.com"),
+            path,
+            "127.0.0.1:8080",
+            true,
+            &client(&headers, &ids),
+            None,
+        ) {
+            Decision::Serve { selection, .. } => selection.path_seen(path).to_owned(),
+            _ => panic!("{path} not served"),
+        };
+
+        assert_eq!(seen("/sub/path/api/users"), "/api/users");
+        assert_eq!(seen("/whole/"), "/");
+        assert_eq!(seen("/api/x"), "/api/x");
+        assert_eq!(seen("/whole/old/x"), "/new/x");
 
         // The split is after the part's segments: what is left keeps the
         // client's spelling, dot segments and encoded slashes included.
