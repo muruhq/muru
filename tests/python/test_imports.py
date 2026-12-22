@@ -5,7 +5,8 @@ from __future__ import annotations
 import importlib
 import sys
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -169,6 +170,40 @@ def test_the_runtime_times_the_outermost_loads_alone(
     assert noted[0] == 0.0 and noted[1] > 0.0
 
 
+def lock_waited_on(monkeypatch: pytest.MonkeyPatch, name: str) -> Callable[[], None]:
+    """Return a function that waits until request R2 is blocked on the lock of module `name`.
+
+    The lock is noted as the import system hands it to R2's thread, and
+    then watched until it has a waiter: before that the thread holding it
+    could still let it go, and R2 would wait for nothing (issue 1391).
+    """
+
+    bootstrap: Any = importlib._bootstrap
+    get_module_lock = bootstrap._get_module_lock
+    locks: list[Any] = []
+
+    def lock_for(module: str) -> Any:
+        lock = get_module_lock(module)
+
+        if module == name and _request_id.get() == "R2":
+            locks.append(lock)
+
+        return lock
+
+    monkeypatch.setattr(bootstrap, "_get_module_lock", lock_for)
+
+    def wait() -> None:
+        deadline = time.monotonic() + 10
+
+        # A count on Python 3.11, and a list with an item for each since.
+
+        while not any(lock.waiters for lock in locks):
+            assert time.monotonic() < deadline, f"nothing waits for {name}"
+            time.sleep(0.001)
+
+    return wait
+
+
 def test_a_request_waiting_on_another_threads_load_is_kept_with_who_loads_it(
     source: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -189,19 +224,9 @@ def test_a_request_waiting_on_another_threads_load_is_kept_with_who_loads_it(
     (source / "circle_b.py").write_text("import circle_a\n")
     import gate
 
-    # The module's lock, as the waiting thread is about to block on it,
-    # lets the load go.
+    # The load is let go once the second thread is blocked on its lock.
 
-    waiting = threading.Event()
-    get_module_lock = bootstrap._get_module_lock
-
-    def lock_for(module: str) -> Any:
-        if module == "slow" and _request_id.get() == "R2":
-            waiting.set()
-
-        return get_module_lock(module)
-
-    monkeypatch.setattr(bootstrap, "_get_module_lock", lock_for)
+    until_waiting = lock_waited_on(monkeypatch, "slow")
     waits: list[float] = []
     _imports._start("R1")
     _imports._start("R2", wait_tally=waits.append)
@@ -219,7 +244,7 @@ def test_a_request_waiting_on_another_threads_load_is_kept_with_who_loads_it(
     assert gate.started.wait(10)
     waiter = threading.Thread(target=request, args=("R2",))
     waiter.start()
-    assert waiting.wait(10)
+    until_waiting()
     gate.release.set()
     loading.join()
     waiter.join()
@@ -252,7 +277,6 @@ def test_a_wait_through_import_module_is_kept_once(
     # (issue 800), and on 3.15.1 and before then takes the lock again
     # through _lock_unlock_module, which must not count the wait twice.
 
-    bootstrap: Any = importlib._bootstrap
     monkeypatch.setattr(_imports, "WAIT_MIN_MS", 0.0)
 
     (source / "gate.py").write_text(
@@ -265,19 +289,9 @@ def test_a_wait_through_import_module_is_kept_once(
     (source / "pkg" / "slow_m.py").write_text(slow)
     import gate
 
-    # The module's lock, as the waiting thread is about to block on it,
-    # lets the load go.
+    # The load is let go once the second thread is blocked on its lock.
 
-    waiting = threading.Event()
-    get_module_lock = bootstrap._get_module_lock
-
-    def lock_for(module: str) -> Any:
-        if module == name and _request_id.get() == "R2":
-            waiting.set()
-
-        return get_module_lock(module)
-
-    monkeypatch.setattr(bootstrap, "_get_module_lock", lock_for)
+    until_waiting = lock_waited_on(monkeypatch, name)
     waits: list[float] = []
     _imports._start("R1")
     _imports._start("R2", wait_tally=waits.append)
@@ -295,7 +309,7 @@ def test_a_wait_through_import_module_is_kept_once(
     assert gate.started.wait(10)
     waiter = threading.Thread(target=request, args=("R2",))
     waiter.start()
-    assert waiting.wait(10)
+    until_waiting()
     gate.release.set()
     loading.join()
     waiter.join()
