@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import http.client
 import os
 import pwd
@@ -107,6 +108,17 @@ def short_dir(prefix: str) -> Path:
 
     directory = Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
     _short_dirs.append(directory)
+    return directory
+
+
+@functools.cache
+def fixtures_copy() -> Path:
+    """Return this session's own copy of the fixture applications, for an
+    instance that commands of another session must not find by its
+    project."""
+
+    directory = short_dir("muru-apps-").resolve() / "apps"
+    shutil.copytree(FIXTURES, directory, ignore=shutil.ignore_patterns("__pycache__"))
     return directory
 
 

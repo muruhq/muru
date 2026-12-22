@@ -91,7 +91,14 @@ def start(
     """Start muructl serve; `short` starts it as `muructl serve` alone, as a
     container's command line does, with every setting in its variable,
     `wrap` runs its command line through another, which execs it, and
-    `cwd` is the directory it is started in."""
+    `cwd` is the directory it is started in, the test's own when none is
+    given.
+
+    A command that names no instance reaches a serve of the project of
+    its directory, or one started from there, wherever the serve's run
+    directory is. So a serve is not of the fixtures' directory, nor
+    started from the checkout, where another run of the tests at the same
+    time would find it (issue 1430)."""
 
     muructl = support.muructl_path()
     if muructl is None:
@@ -107,7 +114,7 @@ def start(
     # The test's own flags stand in for these defaults.
 
     defaults = {
-        "--chdir": str(support.FIXTURES),
+        "--chdir": str(support.fixtures_copy()),
         "--listen": f"127.0.0.1:{port}",
         "--admin-listen": f"127.0.0.1:{admin_port}",
         "--run-dir": str(run_dir),
@@ -141,7 +148,7 @@ def start(
         stderr=subprocess.PIPE,
         text=True,
         env=variables,
-        cwd=cwd,
+        cwd=cwd or tmp_path,
     )
     serve = Serve(process, port, admin_port, run_dir)
 
