@@ -2,12 +2,14 @@
 //! log lines and the times on them, process titles, the names workers go
 //! by, files written whole for other processes to read, files opened
 //! beneath a root directory, what a listener does when accepting fails, the
-//! limit on open files, and the compiling and rendering of error page
-//! templates.
+//! limit on open files, the request filters, and the compiling and rendering
+//! of error page templates.
 
 pub mod accept;
 pub mod beneath;
+pub mod durations;
 pub mod files;
+pub mod filters;
 pub mod listen;
 #[cfg(feature = "log")]
 pub mod log;

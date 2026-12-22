@@ -41,6 +41,8 @@ pub enum Kind {
     Overlay,
     /// A client class.
     ClientClass,
+    /// A request filter.
+    RequestFilter,
     /// A rate limit.
     RateLimit,
     /// A condition.
@@ -49,7 +51,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::App,
         Kind::Host,
         Kind::Route,
@@ -57,6 +59,7 @@ impl Kind {
         Kind::Service,
         Kind::Overlay,
         Kind::ClientClass,
+        Kind::RequestFilter,
         Kind::RateLimit,
         Kind::Condition,
     ];
@@ -71,6 +74,7 @@ impl Kind {
             Kind::Service => "service",
             Kind::Overlay => "overlay",
             Kind::ClientClass => "client_class",
+            Kind::RequestFilter => "request_filter",
             Kind::RateLimit => "rate_limit",
             Kind::Condition => "condition",
         }
@@ -277,6 +281,12 @@ pub fn objects(document: &Document) -> Vec<(Kind, String)> {
     );
     found.extend(
         document
+            .request_filter
+            .iter()
+            .map(|filter| (Kind::RequestFilter, filter.name.clone())),
+    );
+    found.extend(
+        document
             .rate_limit
             .keys()
             .map(|name| (Kind::RateLimit, name.clone())),
@@ -398,6 +408,9 @@ pub fn keep(document: &mut Document, owners: &Owners, name: &str) {
         .client_class
         .retain(|class| ours(Kind::ClientClass, &class.name));
     document
+        .request_filter
+        .retain(|filter| ours(Kind::RequestFilter, &filter.name));
+    document
         .rate_limit
         .retain(|key, _| ours(Kind::RateLimit, key));
     document
@@ -457,6 +470,13 @@ pub fn stored_objects(store: &Store) -> BTreeSet<(Kind, String)> {
             .unwrap_or_default()
             .into_iter()
             .map(|(_, class)| (Kind::ClientClass, class.name)),
+    );
+    found.extend(
+        store
+            .request_filters()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|filter| (Kind::RequestFilter, filter.name)),
     );
     found.extend(
         store

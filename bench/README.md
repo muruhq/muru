@@ -21,7 +21,7 @@ Muru is run three ways:
 
 | Server | What it is |
 | --- | --- |
-| `muru` | `muructl run` with `--access-log off`, as the other servers log nothing per request |
+| `muru` | `muructl run` with `--access-log none`, as the other servers log nothing per request |
 | `muru-logged` | `muructl run` with its default access log to the terminal |
 | `muru-baseline` | an earlier build, given with `--baseline-muructl` and `--baseline-python` |
 

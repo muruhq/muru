@@ -2771,38 +2771,6 @@ pub enum LoggingCommand {
         #[command(flatten)]
         output: JsonArgs,
     },
-    /// Change which requests the access log writes, for a period, or list
-    /// the changes in force.
-    Access {
-        /// on, errors or off; left out, the changes in force are listed.
-        #[arg(value_name = "MODE", requires = "duration")]
-        mode: Option<String>,
-
-        /// One application's requests, instead of every application's.
-        #[arg(long, value_name = "APP")]
-        app: Option<String>,
-
-        /// Only requests whose path matches (`*` matches anything, `?` one
-        /// character), written even where the configuration leaves them
-        /// out. Repeatable.
-        #[arg(long = "path", value_name = "PATTERN")]
-        paths: Vec<String>,
-
-        /// How long the change lasts, for example 10m; it then reverts on
-        /// its own.
-        #[arg(long = "for", value_name = "DURATION", value_parser = muru_config::parse_duration)]
-        duration: Option<Duration>,
-
-        /// Put the changes back: every one, or those for --app.
-        #[arg(long, conflicts_with_all = ["mode", "paths", "duration"])]
-        reset: bool,
-
-        #[command(flatten)]
-        socket: SocketArgs,
-
-        #[command(flatten)]
-        output: JsonArgs,
-    },
 }
 
 /// Ask a release's workers something and print what came back.
@@ -3406,8 +3374,7 @@ fn print_exec(response: &pb::DebugResponse) {
     }
 }
 
-/// Change logger levels in a release's workers, or which requests the
-/// access log writes.
+/// Change logger levels in a release's workers.
 pub async fn logging(command: LoggingCommand) -> anyhow::Result<()> {
     let (target, mut levels, duration, reset, worker, socket, output) = match command {
         LoggingCommand::Level {
@@ -3419,26 +3386,6 @@ pub async fn logging(command: LoggingCommand) -> anyhow::Result<()> {
             socket,
             output,
         } => (target, levels, duration, reset, worker, socket, output),
-        LoggingCommand::Access {
-            mode,
-            app,
-            paths,
-            duration,
-            reset,
-            socket,
-            output,
-        } => {
-            return access_log(AccessChange {
-                mode,
-                app,
-                paths,
-                duration,
-                reset,
-                socket,
-                json: output.json,
-            })
-            .await;
-        }
     };
 
     // With the target left out, the first NAME=LEVEL arrives in its place.
@@ -3601,77 +3548,6 @@ pub async fn logging(command: LoggingCommand) -> anyhow::Result<()> {
 
     if output.json {
         return print_answer(&answers);
-    }
-
-    Ok(())
-}
-
-/// What `muructl logging access` asks for.
-struct AccessChange {
-    mode: Option<String>,
-    app: Option<String>,
-    paths: Vec<String>,
-    duration: Option<Duration>,
-    reset: bool,
-    socket: SocketArgs,
-    json: bool,
-}
-
-/// Change which requests the access log writes for a period, put the
-/// changes back, or list those in force (section 11.2).
-async fn access_log(change: AccessChange) -> anyhow::Result<()> {
-    let mut client = client::connect(&change.socket.endpoint()?).await?;
-    let answer = client
-        .override_access_log(pb::OverrideAccessLogRequest {
-            mode: change.mode.clone().unwrap_or_default(),
-            app: change.app.clone().unwrap_or_default(),
-            paths: change.paths.clone(),
-            duration_ms: change.duration.map_or(0, |duration| {
-                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-            }),
-            reset: change.reset,
-        })
-        .await
-        .map_err(explain)?
-        .into_inner();
-
-    if change.json {
-        return print_answer(&answer);
-    }
-
-    if change.reset {
-        println!(
-            "muru: put back {} change{} to the access log",
-            answer.reset,
-            if answer.reset == 1 { "" } else { "s" }
-        );
-    } else if let (Some(added), Some(duration)) = (answer.overrides.last(), change.duration)
-        && change.mode.is_some()
-    {
-        println!(
-            "muru: the access log writes {} for {}, then goes back on its own",
-            muru_edge::access::Override::from_admin_message(added).describe(),
-            muru_edge::access::format_lifetime(duration)
-        );
-    }
-
-    if answer.overrides.is_empty() {
-        println!("muru: the access log writes what the configuration says");
-        return Ok(());
-    }
-
-    // The newest decides where two cover a request, so it comes first.
-
-    println!("muru: changes in force, the newest first:");
-    let now = now_unix_ms();
-
-    for listed in answer.overrides.iter().rev() {
-        let left = Duration::from_millis(listed.until_unix_ms.saturating_sub(now));
-        println!(
-            "  {}, {} more",
-            muru_edge::access::Override::from_admin_message(listed).describe(),
-            muru_edge::access::format_lifetime(left)
-        );
     }
 
     Ok(())
@@ -4698,6 +4574,71 @@ pub struct RequestsArgs {
     #[arg(long, requires = "follow", value_name = "MODE")]
     pub query: Option<String>,
 
+    /// With --follow, only the requests that match at least one of
+    /// these request filters: a filter's name, slow:DURATION or
+    /// path:PATTERN, or all or none alone.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub any_of: Option<Vec<String>>,
+
+    /// With --follow, only the requests that match every one of these
+    /// request filters.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub all_of: Option<Vec<String>>,
+
+    /// With --follow, only the requests that match none of these
+    /// request filters.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub none_of: Option<Vec<String>>,
+
+    /// With --follow, say of each request which of these request filters
+    /// it matches. It leaves out no request.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub mark: Option<Vec<String>>,
+
+    /// With --follow, refuse to start when a list names a request
+    /// filter that is not defined, instead of warning of it.
+    #[arg(long, requires = "follow")]
+    pub strict: bool,
+
+    /// With --follow, how long the command runs before it ends by
+    /// itself, such as 15s or 10m. It changes nothing on the server.
+    #[arg(
+        long = "for",
+        requires = "follow",
+        value_name = "DURATION",
+        value_parser = muru_config::parse_duration
+    )]
+    pub run_for: Option<Duration>,
+
+    /// With --follow, end by itself after printing this many requests.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub count: Option<u64>,
+
     #[command(flatten)]
     pub socket: SocketArgs,
 
@@ -4730,13 +4671,168 @@ fn finished_line(request: &pb::FinishedRequest) -> String {
         line += &format!(" websocket={}:{}", end.by, end.code);
     }
 
+    if !request.marked.is_empty() {
+        line += &format!(" marked={}", request.marked.join(","));
+    }
+
     line
 }
 
+/// The entries of a list of request filters given as an option, none
+/// when it was given with nothing in it.
+pub fn entries(given: &[String]) -> Vec<String> {
+    if given.iter().all(String::is_empty) {
+        return Vec::new();
+    }
+
+    given.to_vec()
+}
+
+/// What `muructl filters` shows.
+#[derive(Args)]
+pub struct FiltersArgs {
+    /// Only the filters that a list for this application may name: its
+    /// own, its project's, the node's and Muru's.
+    pub app: Option<String>,
+
+    /// Show what names the filters, each with the ones it names, instead
+    /// of the filters.
+    #[arg(long)]
+    pub used: bool,
+
+    #[command(flatten)]
+    pub socket: SocketArgs,
+
+    #[command(flatten)]
+    pub output: JsonArgs,
+}
+
+/// Show the request filters that are defined, or with `--used` what
+/// names them. A name that nothing defines is said on standard error.
+pub async fn filters(args: FiltersArgs) -> anyhow::Result<()> {
+    let mut client = client::connect(&args.socket.endpoint()?).await?;
+    let answer = client
+        .list_request_filters(pb::ListRequestFiltersRequest {
+            app: args.app.unwrap_or_default(),
+        })
+        .await
+        .map_err(explain)?
+        .into_inner();
+
+    if args.output.json {
+        return print_answer(&answer);
+    }
+
+    let cells = |texts: &[&str]| texts.iter().map(|&text| text.to_owned()).collect();
+
+    if args.used {
+        if answer.lists.is_empty() {
+            println!("nothing names a request filter");
+            return Ok(());
+        }
+
+        let mut rows: Vec<Vec<String>> = vec![cells(&["WHAT", "FILTERS"])];
+
+        for list in &answer.lists {
+            rows.push(vec![list.what.clone(), list.entries.join(", ")]);
+        }
+
+        crate::instances::print_table(&rows);
+    } else {
+        let mut rows: Vec<Vec<String>> = vec![cells(&[
+            "NAME", "LEVEL", "FOR", "PATH", "MATCHES", "USED BY",
+        ])];
+
+        for filter in &answer.filters {
+            let or_dash = |text: String| {
+                if text.is_empty() {
+                    "-".to_owned()
+                } else {
+                    text
+                }
+            };
+
+            rows.push(vec![
+                filter.name.clone(),
+                filter.level.clone(),
+                if filter.releases.is_empty() {
+                    "every application".to_owned()
+                } else {
+                    filter.releases.join(", ")
+                },
+                filter.path.clone(),
+                if filter.circular {
+                    format!("{} (nothing: a circle of names)", filter.definition)
+                } else {
+                    filter.definition.clone()
+                },
+                or_dash(filter.used_by.join("; ")),
+            ]);
+        }
+
+        crate::instances::print_table(&rows);
+    }
+
+    let undefined: std::collections::BTreeSet<&String> = answer
+        .lists
+        .iter()
+        .flat_map(|list| &list.undefined)
+        .collect();
+
+    for warning in undefined {
+        eprintln!("muru: warning: {warning}");
+    }
+
+    Ok(())
+}
+
+/// The entries of an option that says which requests to take. With
+/// nothing in it, it is refused: it reads as every request, and was
+/// likely meant as none.
+pub fn chosen(option: &str, given: &[String]) -> anyhow::Result<Vec<String>> {
+    let entries = entries(given);
+
+    if entries.is_empty() {
+        anyhow::bail!(
+            "{option} has no request filter in it; all is every request and none is no request"
+        );
+    }
+
+    Ok(entries)
+}
+
+/// The batch that comes next, or none once `until` has passed. The
+/// batch a period ends in is still waited for, which is sent at most a
+/// quarter of a second later.
+async fn next_batch(
+    batches: &mut tonic::Streaming<pb::RequestBatch>,
+    until: Option<tokio::time::Instant>,
+) -> anyhow::Result<Option<pb::RequestBatch>> {
+    let Some(until) = until else {
+        return batches.message().await.map_err(explain);
+    };
+
+    if tokio::time::Instant::now() >= until {
+        return Ok(None);
+    }
+
+    let latest = until + 2 * muru_edge::finished::INTERVAL;
+
+    match tokio::time::timeout_at(latest, batches.message()).await {
+        Ok(batch) => batch.map_err(explain),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Print the requests as they finish (section 11.12), until the stream
-/// ends or the command is interrupted. What the stream passed over, and
-/// what sampling left out, is said on standard error.
+/// ends, `--for` or `--count` is reached, or the command is interrupted.
+/// What the stream passed over, what sampling left out and which filters
+/// are not defined is said on standard error.
 async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
+    let any_of = args.any_of.map(|list| chosen("--any-of", &list));
+    let any_of = any_of.transpose()?.unwrap_or_default();
+    let all_of = args.all_of.map(|list| chosen("--all-of", &list));
+    let all_of = all_of.transpose()?.unwrap_or_default();
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let mut batches = client
         .watch_requests(pb::WatchRequestsRequest {
@@ -4747,12 +4843,44 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             one_in: args.one_in.unwrap_or_default(),
             max_per_second: args.max_per_second.unwrap_or_default(),
             query: args.query.unwrap_or_default(),
+            any_of,
+            all_of,
+            none_of: entries(&args.none_of.unwrap_or_default()),
+            mark: entries(&args.mark.unwrap_or_default()),
+            strict: args.strict,
+            ..Default::default()
         })
         .await
         .map_err(explain)?
         .into_inner();
 
-    while let Some(batch) = batches.message().await.map_err(explain)? {
+    let until = args
+        .run_for
+        .and_then(|period| tokio::time::Instant::now().checked_add(period));
+    let mut left = args.count;
+    let mut warned = std::collections::BTreeSet::new();
+
+    while let Some(batch) = next_batch(&mut batches, until).await? {
+        // Every batch has the entries that are not defined, and each is
+        // warned of once, by the name of the option it was given in.
+
+        for entry in &batch.unresolved {
+            if warned.insert((
+                entry.list.clone(),
+                entry.entry.clone(),
+                entry.release.clone(),
+            )) {
+                let option = format!("--{}", entry.list.replace('_', "-"));
+
+                let said = match entry.message.strip_prefix(&entry.list) {
+                    Some(rest) => format!("{option}{rest}"),
+                    None => entry.message.clone(),
+                };
+
+                eprintln!("muru: warning: {said}");
+            }
+        }
+
         if batch.missed > 0 {
             eprintln!(
                 "muructl: {} requests were passed over: the stream fell behind",
@@ -4766,12 +4894,32 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             } else {
                 println!("{}", finished_line(request));
             }
+
+            if let Some(left) = &mut left {
+                *left -= 1;
+
+                if *left == 0 {
+                    return Ok(());
+                }
+            }
         }
 
         let shown = batch.requests.len() as u64;
 
         if batch.matched > shown && !args.output.json {
-            eprintln!("muructl: {shown} of {} requests shown", batch.matched);
+            // Sampling leaves out requests that --mark would have shown
+            // something of, so what it counted among them all is said.
+
+            let counts: String = batch
+                .marked
+                .iter()
+                .map(|count| format!(", {} {}", count.entry, count.requests))
+                .collect();
+
+            eprintln!(
+                "muructl: {shown} of {} requests shown{counts}",
+                batch.matched
+            );
         }
     }
 
@@ -7351,9 +7499,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
     // The deployment the application belongs to and how it was chosen,
     // with what the deploy did or warns of beside it.
 
-    for warning in &release.deploy_warnings {
-        eprintln!("muru: warning: {warning}");
-    }
+    print_warnings(&release);
 
     for note in &release.deploy_notes {
         eprintln!("muru: note: {note}");
@@ -8741,6 +8887,7 @@ pub async fn rollout(command: RolloutCommand) -> anyhow::Result<()> {
                 "muru: release {}@{} is {} and serving",
                 release.app, release.id, release.state
             );
+            print_warnings(&release);
             Ok(())
         }
         RolloutCommand::Status {
@@ -9155,6 +9302,8 @@ impl AppSetArgs {
                 })
                 .collect(),
             client_classes: Vec::new(),
+            request_filters: Vec::new(),
+            warnings: Vec::new(),
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
@@ -9447,6 +9596,10 @@ fn report_app_settings(app: &str, settings: &pb::AppSettings, json: bool) -> any
 
     if !settings.limits.is_empty() {
         println!("muru: {app}'s limits cap what its releases ask, those serving now included");
+    }
+
+    for warning in &settings.warnings {
+        eprintln!("muru: warning: {warning}");
     }
 
     if !settings.notice.is_empty() {
@@ -12127,6 +12280,14 @@ pub async fn release_wait(
     Ok(())
 }
 
+/// What a deploy, a rollback or a promotion warns of about the release
+/// it moved the traffic to.
+fn print_warnings(release: &pb::Release) {
+    for warning in &release.deploy_warnings {
+        eprintln!("muru: warning: {warning}");
+    }
+}
+
 /// Roll an application back to its previous release.
 pub async fn rollback(app: String, socket: SocketArgs, json: bool) -> anyhow::Result<()> {
     let mut client = client::connect(&socket.endpoint()?).await?;
@@ -12144,6 +12305,7 @@ pub async fn rollback(app: String, socket: SocketArgs, json: bool) -> anyhow::Re
         "muru: rolled back to {}@{} ({})",
         release.app, release.id, release.state
     );
+    print_warnings(&release);
     Ok(())
 }
 

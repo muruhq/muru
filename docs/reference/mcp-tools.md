@@ -42,6 +42,7 @@ it out.
 | `metrics` | reads | `muructl metrics`, the samples kept to those whose name starts with `prefix` | `prefix` |
 | `websockets` | reads | `muructl websockets` | `app`, `list` |
 | `requests` | reads | `muructl requests` | `app`, `list` |
+| `filters` | reads | `muructl filters` | `app` |
 | `overlay_preview` | reads | `muructl overlay preview` | `name` |
 | `detours` | reads | `muructl detour list` | `action` (list) |
 | `preview` | reads | `muructl preview --print`: a one-time entry link to the preview of a release, a detour or any release the daemon routes to, valid for a minute or for `valid_for`, for an address whose name reaches this machine, with the `Muru-Preview` header value, which holds the release's preview secret and is given when there is no link too, with why | `target` (`APP@RELEASE`, an application or a detour), `host`, `name`, `valid_for` |
@@ -64,7 +65,6 @@ it out.
 | `maintenance` | changes | `muructl maintenance on` or `off` | `app` or `host`, `on` |
 | `apply` | changes | `muructl apply` | `file`, `dry_run`, `hold`, `wait` (default true) |
 | `log_level` | changes | `muructl logging level` | `target`, `levels`, `for`, `reset` |
-| `access_log` | changes | `muructl logging access` | `mode`, `app`, `paths`, `for`, `reset` |
 | `reopen_logs` | changes | `muructl logs reopen` | `workers` |
 | `prune_releases` | changes | `muructl release prune`, refused unless `yes` is true or `dry_run` asked for | `app`, `keep`, `force`, `keep_logs`, `dry_run`, `yes` |
 | `remove_release` | changes | `muructl release remove`, refused unless `yes` is true or `dry_run` asked for | `release` (app@release), `keep_logs`, `force`, `dry_run`, `yes` |

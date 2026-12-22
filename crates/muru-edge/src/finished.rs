@@ -1,21 +1,41 @@
 //! The requests as they finish, as the admin API's `WatchRequests`
 //! streams them (design specification section 11.12): each record the
 //! access log keeps, as a message with the fields of its JSON line, in a
-//! batch every quarter of a second, with filters and sampling. The edge
-//! sends each record to a bounded channel and never waits for a
-//! watcher, so one that is slow misses records and is told how many.
+//! batch every quarter of a second, with lists of request filters and
+//! sampling, and beside them, for a watcher that asks, what changed in
+//! the requests in flight. The edge sends each record to a bounded
+//! channel and never waits for a watcher, so one that is slow misses
+//! records and is told how many.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::Stream;
+use muru_common::filters::{
+    Defined, Kind, List, Listed, MAX_ENTRIES, PathOf, Reach, Set, Tried, parse_list,
+};
 use muru_proto::admin::v1 as pb;
 use tokio::sync::broadcast;
 
-use crate::access::{AccessLog, Query, Record};
+use crate::access::{AccessLog, Finished, Query, Record};
+use crate::told::{Changes, Told};
 
 /// How often a batch is sent.
 pub const INTERVAL: Duration = Duration::from_millis(250);
+
+/// How much one batch holds of the requests that finished, in bytes or
+/// so. A gRPC client that sets no limit of its own, the daemon's to its
+/// edge among them, refuses a message over 4 MiB, and a batch has the
+/// requests in flight besides.
+const MOST_BYTES: usize = 2 * 1024 * 1024;
+
+/// How long a request is in flight before a watcher that names no age is
+/// told of it.
+const IN_FLIGHT_AGE: Duration = Duration::from_secs(1);
+
+/// The most requests in flight one batch tells of, whatever is asked
+/// for: what is over it is in the next.
+const IN_FLIGHT_MOST: usize = 1000;
 
 /// What a watcher asked for, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,18 +47,119 @@ pub struct Watch {
     one_in: u64,
     max_per_second: u32,
     query: Query,
+    any_of: Vec<Listed>,
+    all_of: Vec<Listed>,
+    none_of: Vec<Listed>,
+    mark: Vec<Listed>,
+    strict: bool,
+    /// What the lists may name.
+    reach: Reach,
+    /// The application whose filters they are, empty for the node's.
+    of: String,
+    /// The most requests in flight one batch tells of; 0 when the watcher
+    /// does not ask for them.
+    pub(crate) in_flight_limit: usize,
+    /// How long a request is in flight before it is told of.
+    pub(crate) in_flight_min_age: Duration,
+}
+
+/// The lists of a watch with their names resolved.
+pub(crate) struct Lists {
+    any_of: List,
+    all_of: List,
+    none_of: List,
+    mark: List,
+}
+
+impl Lists {
+    /// Whether a request passes every list that is given.
+    fn pass(&self, tried: &mut Tried<'_>) -> bool {
+        (self.any_of.is_empty() || self.any_of.any(tried))
+            && self.all_of.all(tried)
+            && !self.none_of.any(tried)
+    }
+
+    /// The entries of `mark` that a request matches, the first as the
+    /// lowest bit, or none when it does not pass the lists.
+    pub(crate) fn marks(&self, tried: &mut Tried<'_>) -> Option<u64> {
+        self.pass(tried).then(|| self.mark.matching(tried))
+    }
+}
+
+/// The lists of a watch resolved in each set of filters that a request
+/// was tried against, until the definitions change.
+#[derive(Default)]
+pub(crate) struct Resolved(Vec<(Arc<Set>, Lists)>);
+
+impl Resolved {
+    /// The lists of `watch` as `set` has their names.
+    pub(crate) fn of(&mut self, watch: &Watch, set: &Arc<Set>) -> &Lists {
+        let place = match self.0.iter().position(|(of, _)| Arc::ptr_eq(of, set)) {
+            Some(place) => place,
+            None => {
+                self.0.push((Arc::clone(set), watch.lists(set)));
+                self.0.len() - 1
+            }
+        };
+
+        &self.0[place].1
+    }
 }
 
 impl Watch {
     /// The watch a request asks for, or why it is refused.
     pub fn parse(request: &pb::WatchRequestsRequest) -> Result<Self, String> {
+        Self::parse_for(request, None)
+    }
+
+    /// The watch a request asks for where `only` is the one application
+    /// there is, whose filters its lists may name without naming it.
+    pub fn parse_for(
+        request: &pb::WatchRequestsRequest,
+        only: Option<&str>,
+    ) -> Result<Self, String> {
         let query = match request.query.as_str() {
             "" => Query::Keep,
             word => Query::parse(word)
                 .ok_or_else(|| format!("query = {word:?} is not keep, mask or drop"))?,
         };
 
+        // A watch of one application may name its filters and compares the
+        // path its releases see; one of the whole node, the node's and the
+        // client's.
+
+        let of = match only {
+            Some(only) if request.app.is_empty() => only,
+            _ => request.app.as_str(),
+        };
+
+        let (reach, path_of) = if of.is_empty() {
+            (Reach::Operator, PathOf::Client)
+        } else {
+            (Reach::Every, PathOf::Application)
+        };
+
+        let list = |name: &str, texts: &[String], kind| {
+            if texts.len() > MAX_ENTRIES {
+                return Err(format!(
+                    "{name} has {} entries; a list takes {MAX_ENTRIES} at most",
+                    texts.len()
+                ));
+            }
+
+            parse_list(texts, kind)
+                .map(|entries| Listed::all(entries, reach, path_of))
+                .map_err(|error| format!("{name}: {error}"))
+        };
+
         Ok(Self {
+            any_of: list("any_of", &request.any_of, Kind::Include)?,
+            all_of: list("all_of", &request.all_of, Kind::Other)?,
+            none_of: list("none_of", &request.none_of, Kind::Other)?,
+            mark: list("mark", &request.mark, Kind::Other)?,
+            strict: request.strict,
+            reach,
+            of: of.to_owned(),
             app: request.app.clone(),
             release: request.release.clone(),
             group: request.group.clone(),
@@ -46,17 +167,142 @@ impl Watch {
             one_in: u64::from(request.one_in.max(1)),
             max_per_second: request.max_per_second,
             query,
+            in_flight_limit: (request.in_flight_limit as usize).min(IN_FLIGHT_MOST),
+            in_flight_min_age: match request.in_flight_min_age_ms {
+                0 => IN_FLIGHT_AGE,
+                least => Duration::from_millis(u64::from(least)).max(INTERVAL),
+            },
         })
     }
 
-    /// Whether a record passes the filters.
-    fn takes(&self, record: &Record) -> bool {
+    /// What is kept of a query string, on top of the log's own choice.
+    pub(crate) fn query(&self) -> Query {
+        self.query
+    }
+
+    /// The entries of `mark` that `bits` has, the first as the lowest.
+    pub(crate) fn marked(&self, bits: u64) -> Vec<String> {
+        self.mark
+            .iter()
+            .enumerate()
+            .filter(|(place, _)| bits >> place & 1 == 1)
+            .map(|(_, listed)| listed.entry.text.clone())
+            .collect()
+    }
+
+    /// The lists with their names resolved in `set`.
+    fn lists(&self, set: &Set) -> Lists {
+        Lists {
+            any_of: set.list(&self.any_of),
+            all_of: set.list(&self.all_of),
+            none_of: set.list(&self.none_of),
+            mark: set.list(&self.mark),
+        }
+    }
+
+    /// The entries that name a filter which is not defined, each with
+    /// its warning: for a watch of one application, for each release of
+    /// it that is served and that the watch takes.
+    pub fn unresolved(&self, defined: &Defined) -> Vec<pb::UnresolvedFilter> {
+        let releases: Vec<(String, &Arc<Set>)> = defined
+            .releases(&self.of)
+            .filter(|(release, _)| self.release.is_empty() || self.release == *release)
+            .map(|(release, set)| (format!("{}@{release}", self.of), set))
+            .collect();
+
+        // One the edge serves no release of is judged by the node's.
+
+        if releases.is_empty() {
+            return self.unresolved_in(defined.of_node(), None);
+        }
+
+        releases
+            .iter()
+            .flat_map(|(release, set)| self.unresolved_in(set, Some(release)))
+            .collect()
+    }
+
+    /// The entries that name a filter which `set` does not define, the
+    /// set of the release `of`.
+    fn unresolved_in(&self, set: &Set, of: Option<&str>) -> Vec<pb::UnresolvedFilter> {
+        let lists = self.lists(set);
+
+        [
+            ("any_of", &lists.any_of),
+            ("all_of", &lists.all_of),
+            ("none_of", &lists.none_of),
+            ("mark", &lists.mark),
+        ]
+        .into_iter()
+        .flat_map(|(name, list)| list.missing.iter().map(move |missing| (name, missing)))
+        .map(|(list, missing)| pb::UnresolvedFilter {
+            entry: missing.entry.clone(),
+            list: list.to_owned(),
+            release: of.unwrap_or_default().to_owned(),
+            message: format!(
+                "{list} {}; the filters are {}",
+                missing.describe(of),
+                set.names(self.reach).join(", ")
+            ),
+        })
+        .collect()
+    }
+
+    /// Why a watch that is `strict` is refused: the names that nothing
+    /// defines. Whatever answers the admin API asks this once, when the
+    /// stream starts. The edge does not, since the daemon asks an edge
+    /// again whenever it is replaced.
+    pub fn refuse_strict(&self, defined: &Defined) -> Result<(), String> {
+        if !self.strict {
+            return Ok(());
+        }
+
+        let unresolved = self.unresolved(defined);
+
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+
+        let messages: Vec<String> = unresolved.into_iter().map(|entry| entry.message).collect();
+
+        Err(messages.join("\n"))
+    }
+
+    /// Whether a request passes the filters by application, release,
+    /// group and virtual host.
+    pub(crate) fn takes(&self, app: &str, release: &str, group: &str, virtual_host: &str) -> bool {
         let passes = |wanted: &str, has: &str| wanted.is_empty() || wanted == has;
 
-        passes(&self.app, &record.app)
-            && passes(&self.release, &record.release)
-            && passes(&self.group, &record.group)
-            && passes(&self.virtual_host, &record.virtual_host)
+        passes(&self.app, app)
+            && passes(&self.release, release)
+            && passes(&self.group, group)
+            && passes(&self.virtual_host, virtual_host)
+    }
+
+    /// What a record comes to in a message, or so: its texts, those of
+    /// every entry of `mark`, and room for its numbers.
+    fn size(&self, record: &Record) -> usize {
+        let marks: usize = self.mark.iter().map(|mark| mark.entry.text.len()).sum();
+        let sent_on: usize = record.redirects.iter().map(String::len).sum();
+        let rewrites: usize = record.rewrites.iter().map(String::len).sum();
+
+        let texts = [
+            &record.request_id,
+            &record.app,
+            &record.release,
+            &record.host,
+            &record.virtual_host,
+            &record.group,
+            &record.mount,
+            &record.method,
+            &record.target,
+            &record.listener,
+            &record.reason,
+            &record.client_class,
+            &record.connection,
+        ];
+
+        400 + marks + sent_on + rewrites + texts.iter().map(|text| text.len()).sum::<usize>()
     }
 
     /// The most records one batch holds: a batch's share of
@@ -70,8 +316,9 @@ impl Watch {
 }
 
 /// A record as the stream gives it, with what the watcher asked to be
-/// kept of its query string.
-pub fn message(record: &Record, query: Query) -> pb::FinishedRequest {
+/// kept of its query string and the entries of its `mark` that the
+/// request matches.
+fn message(record: &Record, query: Query, marked: Vec<String>) -> pb::FinishedRequest {
     let millis = |time: Option<Duration>| time.map(|time| time.as_secs_f64() * 1000.0);
     let phases = &record.phases;
 
@@ -134,6 +381,7 @@ pub fn message(record: &Record, query: Query) -> pb::FinishedRequest {
         loop_held_ms: millis(record.waits.loop_held),
         read_ms: millis(record.client_times.read),
         send_blocked_ms: millis(record.client_times.send_blocked),
+        marked,
     }
 }
 
@@ -142,33 +390,68 @@ fn unix_ms(time: SystemTime) -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
+/// A request kept for a batch.
+struct Kept {
+    /// Its place among those chosen.
+    order: u64,
+    finished: Arc<Finished>,
+    /// The entries of `mark` it matches, the first as the lowest bit.
+    marks: u64,
+}
+
 /// The requests of one interval that go in its batch: every `one_in`th
 /// of those that pass the filters, and of those at most the batch's
 /// limit, each as likely to be kept as any other (a reservoir).
 struct Interval {
     from: SystemTime,
+    finished: u64,
     matched: u64,
     missed: u64,
+    /// How many of those matched each entry of `mark` matches.
+    marked: Vec<u64>,
     chosen: u64,
-    kept: Vec<(u64, Arc<Record>)>,
+    kept: Vec<Kept>,
+    /// What those kept come to in a message, or so, while every one that
+    /// is chosen is kept.
+    bytes: usize,
 }
 
 impl Interval {
     fn starting(from: SystemTime) -> Self {
         Self {
             from,
+            finished: 0,
             matched: 0,
             missed: 0,
+            marked: Vec::new(),
             chosen: 0,
             kept: Vec::new(),
+            bytes: 0,
         }
+    }
+
+    /// Whether a batch has room for no more, so that it is sent before
+    /// its interval has ended.
+    fn is_full(&self) -> bool {
+        self.bytes >= MOST_BYTES
     }
 }
 
 /// The state of one watcher's stream.
 struct Watching {
     watch: Watch,
-    records: broadcast::Receiver<Arc<Record>>,
+    /// The log, which a stream does not keep.
+    log: Weak<AccessLog>,
+    /// The filters in force when the last batch was made, and the names
+    /// of the lists that they do not have.
+    defined: Arc<Defined>,
+    unresolved: Vec<pb::UnresolvedFilter>,
+    /// The lists resolved in each set of filters met since.
+    lists: Resolved,
+    /// The requests in flight the watcher has been told of, when it asks
+    /// for them.
+    told: Option<Told>,
+    records: broadcast::Receiver<Arc<Finished>>,
     ticks: tokio::time::Interval,
     /// The requests that passed the filters so far, for `one_in`.
     passed: u64,
@@ -188,12 +471,37 @@ impl Watching {
     }
 
     /// Take a record into the interval, if it passes.
-    fn consider(&mut self, record: Arc<Record>) {
-        if !self.watch.takes(&record) {
+    fn consider(&mut self, finished: Arc<Finished>) {
+        let record = &finished.record;
+
+        if !self.watch.takes(
+            &record.app,
+            &record.release,
+            &record.group,
+            &record.virtual_host,
+        ) {
             return;
         }
 
+        self.interval.finished += 1;
+
+        let set = &finished.set;
+        let lists = self.lists.of(&self.watch, set);
+        let mut tried = Tried::known(set, finished.record.facts(), &finished.answers);
+        let marks = lists.marks(&mut tried);
+        finished.answers.learn(&tried);
+
+        let Some(marks) = marks else {
+            return;
+        };
+
         self.interval.matched += 1;
+        self.interval.marked.resize(self.watch.mark.len(), 0);
+
+        for (place, count) in self.interval.marked.iter_mut().enumerate() {
+            *count += marks >> place & 1;
+        }
+
         self.passed += 1;
 
         if !(self.passed - 1).is_multiple_of(self.watch.one_in) {
@@ -201,27 +509,59 @@ impl Watching {
         }
 
         self.interval.chosen += 1;
-        let order = self.interval.chosen;
+
+        let kept = Kept {
+            order: self.interval.chosen,
+            finished,
+            marks,
+        };
 
         match self.watch.batch_limit() {
             Some(limit) if self.interval.kept.len() >= limit => {
                 // The batch is full: this one takes the place of one
                 // kept with the chance that leaves each as likely.
 
-                let place = (self.next_random() % order) as usize;
+                let place = (self.next_random() % kept.order) as usize;
 
                 if place < limit {
-                    self.interval.kept[place] = (order, record);
+                    self.interval.kept[place] = kept;
                 }
             }
-            _ => self.interval.kept.push((order, record)),
+            Some(_) => self.interval.kept.push(kept),
+            None => {
+                self.interval.bytes += self.watch.size(&kept.finished.record);
+                self.interval.kept.push(kept);
+            }
+        }
+    }
+
+    /// Leave out of those kept under `max_per_second` as many as a batch
+    /// has no room for, each as likely to be left out as any other.
+    fn fit(&mut self) {
+        if self.watch.batch_limit().is_none() {
+            return;
+        }
+
+        let size = |watch: &Watch, kept: &Kept| watch.size(&kept.finished.record);
+
+        let mut bytes: usize = self
+            .interval
+            .kept
+            .iter()
+            .map(|kept| size(&self.watch, kept))
+            .sum();
+
+        while bytes > MOST_BYTES && self.interval.kept.len() > 1 {
+            let place = (self.next_random() % self.interval.kept.len() as u64) as usize;
+            let kept = self.interval.kept.swap_remove(place);
+            bytes -= size(&self.watch, &kept);
         }
     }
 
     /// Take the records that wait in the channel, without waiting for
-    /// more.
+    /// more, until the batch is full.
     fn take_waiting(&mut self) {
-        loop {
+        while !self.interval.is_full() {
             match self.records.try_recv() {
                 Ok(record) => self.consider(record),
                 Err(broadcast::error::TryRecvError::Lagged(missed)) => {
@@ -235,15 +575,49 @@ impl Watching {
     /// The batch of the interval that has just ended, and the start of
     /// the next.
     fn batch(&mut self) -> pb::RequestBatch {
+        self.fit();
         let now = SystemTime::now();
         let mut interval = std::mem::replace(&mut self.interval, Interval::starting(now));
-        interval.kept.sort_by_key(|(order, _)| *order);
+        interval.kept.sort_by_key(|kept| kept.order);
+        let marks = Listed::texts(&self.watch.mark);
+
+        // What a name means follows the definitions: a reload, an apply
+        // or a deploy since the last batch changed them.
+
+        let log = self.log.upgrade();
+
+        if let Some(defined) = log.as_ref().map(|log| log.defined())
+            && !Arc::ptr_eq(&defined, &self.defined)
+        {
+            self.unresolved = self.watch.unresolved(&defined);
+            self.defined = defined;
+            self.lists = Resolved::default();
+        }
+
+        let in_flight = match (&mut self.told, &log) {
+            (Some(told), Some(log)) => told.changes(
+                std::time::Instant::now(),
+                log,
+                &self.watch,
+                &self.defined,
+                &mut self.lists,
+            ),
+            _ => Changes::default(),
+        };
 
         pb::RequestBatch {
+            in_flight: in_flight.entries,
+            in_flight_left: in_flight.left,
+            in_flight_waiting: in_flight.waiting,
+            in_flight_min_age_ms: in_flight.min_age_ms,
+            in_flight_reset: in_flight.reset,
             requests: interval
                 .kept
                 .iter()
-                .map(|(_, record)| message(record, self.watch.query))
+                .map(|kept| {
+                    let marked = self.watch.marked(kept.marks);
+                    message(&kept.finished.record, self.watch.query, marked)
+                })
                 .collect(),
             matched: interval.matched,
             missed: interval.missed,
@@ -251,18 +625,38 @@ impl Watching {
             until_unix_ms: unix_ms(now),
             one_in: self.watch.one_in as u32,
             max_per_second: self.watch.max_per_second,
+            finished: interval.finished,
+            marked: marks
+                .iter()
+                .enumerate()
+                .map(|(place, entry)| pb::MarkCount {
+                    entry: entry.clone(),
+                    requests: interval.marked.get(place).copied().unwrap_or(0),
+                })
+                .collect(),
+            unresolved: self.unresolved.clone(),
         }
     }
 }
 
 /// The batches of a watch, from now on, until the watcher drops the
 /// stream or the access log is gone.
-pub fn watch(log: &AccessLog, watch: Watch) -> impl Stream<Item = pb::RequestBatch> + Send + use<> {
+pub fn watch(
+    log: &Arc<AccessLog>,
+    watch: Watch,
+) -> impl Stream<Item = pb::RequestBatch> + Send + use<> {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let now = SystemTime::now();
 
+    let defined = log.defined();
+
     let watching = Watching {
+        lists: Resolved::default(),
+        told: (watch.in_flight_limit > 0).then(Told::default),
+        unresolved: watch.unresolved(&defined),
+        defined,
+        log: Arc::downgrade(log),
         watch,
         records: log.watch(),
         ticks,
@@ -286,7 +680,14 @@ pub fn watch(log: &AccessLog, watch: Watch) -> impl Stream<Item = pb::RequestBat
                     return Some((batch, watching));
                 }
                 record = watching.records.recv() => match record {
-                    Ok(record) => watching.consider(record),
+                    Ok(record) => {
+                        watching.consider(record);
+
+                        if watching.interval.is_full() {
+                            let batch = watching.batch();
+                            return Some((batch, watching));
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         watching.interval.missed += missed;
                     }
@@ -303,15 +704,12 @@ mod tests {
 
     use super::*;
     use crate::access::tests::record;
-    use crate::access::{Config, Filter, Filters, Mode, WebSocketEnd, json_line};
+    use crate::access::{Config, WebSocketEnd, json_line, tests::writing_nothing};
 
-    fn log() -> AccessLog {
-        let log = AccessLog::new(Config::default()).expect("no file to open");
+    fn log() -> Arc<AccessLog> {
+        let log = Arc::new(AccessLog::new(Config::default()).expect("no file to open"));
 
-        log.set_filters(Filters::node(Filter {
-            mode: Mode::Off,
-            ..Filter::default()
-        }));
+        log.set_choices(writing_nothing());
 
         log
     }
@@ -360,7 +758,7 @@ mod tests {
         });
 
         let line: serde_json::Value = serde_json::from_str(&json_line(&record)).expect("JSON");
-        let sent = serde_json::to_value(message(&record, Query::Keep)).expect("JSON");
+        let sent = serde_json::to_value(message(&record, Query::Keep, Vec::new())).expect("JSON");
 
         for (name, written) in line.as_object().expect("an object") {
             if name == "time" {
@@ -405,7 +803,7 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(message(&record, watch.query).target, "/cart");
+        assert_eq!(message(&record, watch.query, Vec::new()).target, "/cart");
 
         let refused = Watch::parse(&pb::WatchRequestsRequest {
             query: "all".to_owned(),
@@ -445,6 +843,210 @@ mod tests {
 
         let batch = batches.next().await.expect("a batch");
         assert_eq!((batch.matched, batch.requests.len()), (0, 0));
+    }
+
+    fn texts(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_requests_in_flight_are_told_of_when_they_are_asked_for() {
+        let log = log();
+        let live = log.begin(&quick("shop", "/"));
+
+        // Without a limit a batch says nothing of them, and with one the
+        // age in force, which is never under the time between batches.
+
+        let mut plain = Box::pin(watch(&log, asking(pb::WatchRequestsRequest::default())));
+        let batch = plain.next().await.expect("a batch");
+        assert_eq!(
+            (batch.in_flight_min_age_ms, batch.in_flight_reset),
+            (0, false)
+        );
+
+        for (asked, in_force) in [(0, 1000), (100, 250), (4000, 4000)] {
+            let mut batches = Box::pin(watch(
+                &log,
+                asking(pb::WatchRequestsRequest {
+                    in_flight_limit: 1_000_000,
+                    in_flight_min_age_ms: asked,
+                    ..Default::default()
+                }),
+            ));
+
+            let batch = batches.next().await.expect("a batch");
+            assert_eq!(batch.in_flight_min_age_ms, in_force);
+            assert!(batch.in_flight_reset && batch.in_flight.is_empty());
+            assert!(!batches.next().await.expect("a batch").in_flight_reset);
+        }
+
+        drop(live);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lists_choose_before_sampling() {
+        let log = log();
+
+        let mut batches = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                any_of: texts(&["errors", "slow:200ms"]),
+                none_of: texts(&["path:/healthz"]),
+                max_per_second: 8,
+                ..Default::default()
+            }),
+        ));
+
+        for _ in 0..50 {
+            log.record(quick("shop", "/"));
+        }
+
+        log.record(record("shop", 503, "/healthz/x", Duration::from_millis(10)));
+        log.record(record("shop", 503, "/failed", Duration::from_millis(10)));
+        log.record(record("shop", 200, "/slow", Duration::from_millis(200)));
+
+        // Both are in the batch, though two is all it has room for.
+
+        let batch = batches.next().await.expect("a batch");
+        let targets: Vec<&str> = batch.requests.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(targets, ["/failed", "/slow"]);
+        assert_eq!((batch.finished, batch.matched), (53, 2));
+        assert!(batch.unresolved.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_path_is_the_applications_when_the_watch_names_one() {
+        let log = log();
+
+        let asked = |app: &str| pb::WatchRequestsRequest {
+            app: app.to_owned(),
+            all_of: texts(&["path:/cart"]),
+            ..Default::default()
+        };
+
+        let mut node = Box::pin(watch(&log, asking(asked(""))));
+        let mut shop = Box::pin(watch(&log, asking(asked("shop"))));
+
+        log.record(Record {
+            app_path: Some("/cart".to_owned()),
+            ..quick("shop", "/shop/cart")
+        });
+
+        assert_eq!(node.next().await.expect("a batch").matched, 0);
+        assert_eq!(shop.next().await.expect("a batch").matched, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_that_nothing_defines_matches_nothing_and_is_told_of() {
+        let log = log();
+
+        let watching = asking(pb::WatchRequestsRequest {
+            any_of: texts(&["errors", "bots"]),
+            none_of: texts(&["probes"]),
+            ..Default::default()
+        });
+
+        let mut batches = Box::pin(watch(&log, watching.clone()));
+        log.record(record("shop", 500, "/", Duration::from_millis(10)));
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!(batch.matched, 1);
+
+        let told: Vec<(&str, &str)> = batch
+            .unresolved
+            .iter()
+            .map(|entry| (entry.list.as_str(), entry.entry.as_str()))
+            .collect();
+
+        assert_eq!(told, [("any_of", "bots"), ("none_of", "probes")]);
+
+        assert_eq!(
+            batch.unresolved[0].message,
+            "any_of names the request filter bots, which is not defined, so it matches no \
+             request; the filters are errors, http-errors, websocket-errors, slow"
+        );
+
+        // Only a strict watch is refused for it.
+
+        assert!(watching.refuse_strict(&Defined::default()).is_ok());
+
+        let strict = asking(pb::WatchRequestsRequest {
+            all_of: texts(&["bots"]),
+            strict: true,
+            ..Default::default()
+        });
+
+        let refused = strict
+            .refuse_strict(&Defined::default())
+            .expect_err("refused");
+        assert!(refused.contains("all_of names the request filter bots"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mark_chooses_nothing_and_is_counted_before_sampling() {
+        let log = log();
+
+        let mut batches = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                mark: texts(&["errors", "slow:200ms", "bots"]),
+                none_of: texts(&["path:/healthz"]),
+                one_in: 2,
+                ..Default::default()
+            }),
+        ));
+
+        for (status, target, millis) in [
+            (503, "/slow-error", 300),
+            (200, "/not-sampled", 300),
+            (200, "/plain", 10),
+            (503, "/healthz", 10),
+        ] {
+            log.record(record(
+                "shop",
+                status,
+                target,
+                Duration::from_millis(millis),
+            ));
+        }
+
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (4, 3));
+
+        let counts: Vec<(&str, u64)> = batch
+            .marked
+            .iter()
+            .map(|count| (count.entry.as_str(), count.requests))
+            .collect();
+
+        assert_eq!(counts, [("errors", 1), ("slow:200ms", 2), ("bots", 0)]);
+        assert_eq!(batch.unresolved[0].list, "mark");
+
+        assert_eq!(batch.requests.len(), 2);
+        assert_eq!(batch.requests[0].marked, ["errors", "slow:200ms"]);
+        assert!(batch.requests[1].marked.is_empty());
+
+        // The counts begin again with each batch.
+
+        let batch = batches.next().await.expect("a batch");
+        assert!(batch.marked.iter().all(|count| count.requests == 0));
+        assert_eq!(batch.marked.len(), 3);
+    }
+
+    #[test]
+    fn a_list_that_is_wrong_in_itself_is_refused() {
+        let refused = |request: pb::WatchRequestsRequest| Watch::parse(&request).expect_err("no");
+
+        let message = refused(pb::WatchRequestsRequest {
+            none_of: texts(&["all"]),
+            ..Default::default()
+        });
+        assert!(message.starts_with("none_of: "), "{message}");
+
+        let message = refused(pb::WatchRequestsRequest {
+            any_of: vec!["errors".to_owned(); 17],
+            ..Default::default()
+        });
+        assert_eq!(message, "any_of has 17 entries; a list takes 16 at most");
     }
 
     #[tokio::test(start_paused = true)]
@@ -490,6 +1092,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_batch_is_never_more_than_a_client_takes() {
+        use prost::Message as _;
+
+        let log = log();
+        let long = format!("/{}", "x".repeat(8000));
+        let mut every = Box::pin(watch(&log, asking(pb::WatchRequestsRequest::default())));
+
+        let mut sampled = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                max_per_second: 100_000,
+                ..Default::default()
+            }),
+        ));
+
+        for _ in 0..1000 {
+            log.record(quick("shop", &long));
+        }
+
+        // Every request is in a batch, though it takes several.
+
+        let mut sent = 0;
+
+        while sent < 1000 {
+            let batch = every.next().await.expect("a batch");
+            assert!(batch.encoded_len() < 3 * 1024 * 1024);
+            assert_eq!(batch.missed, 0);
+            assert_eq!(batch.matched, batch.requests.len() as u64);
+            assert!(!batch.requests.is_empty());
+            sent += batch.requests.len();
+        }
+
+        assert_eq!(sent, 1000);
+
+        // A sample is a smaller one, of all there were.
+
+        let batch = sampled.next().await.expect("a batch");
+        assert_eq!(batch.matched, 1000);
+        assert!((100..1000).contains(&batch.requests.len()));
+        assert!(batch.encoded_len() < 3 * 1024 * 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_watcher_that_falls_behind_is_told_how_many_it_missed() {
         let log = log();
         let mut batches = Box::pin(watch(&log, asking(pb::WatchRequestsRequest::default())));
@@ -501,13 +1146,69 @@ mod tests {
             log.record(quick("shop", "/"));
         }
 
-        let batch = batches.next().await.expect("a batch");
-        assert_eq!(batch.missed, 100);
-        assert_eq!(batch.matched, crate::access::FINISHED_CAPACITY as u64);
+        // They are more than one batch has room for.
+
+        let (mut missed, mut matched) = (0, 0);
+
+        while matched < crate::access::FINISHED_CAPACITY as u64 {
+            let batch = batches.next().await.expect("a batch");
+            missed += batch.missed;
+            matched += batch.matched;
+        }
+
+        assert_eq!(missed, 100);
+        assert_eq!(matched, crate::access::FINISHED_CAPACITY as u64);
 
         // With no watcher left, a record is sent to no one.
 
         drop(batches);
         assert!(!log.is_watched());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_follows_what_is_defined_while_a_stream_runs() {
+        use muru_common::filters::Filter;
+
+        let log = log();
+
+        let mut batches = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                any_of: vec!["missing-pages".to_owned()],
+                mark: vec!["errors".to_owned(), "missing-pages".to_owned()],
+                ..Default::default()
+            }),
+        ));
+
+        log.record(record("shop", 404, "/gone", Duration::from_millis(1)));
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (1, 0));
+        assert_eq!(batch.unresolved.len(), 2);
+
+        // The filter is defined, and the request that finishes after is
+        // judged by it, where the log's own list asks for it too.
+
+        let mut choices = writing_nothing();
+        choices.filters.node = vec![Filter {
+            name: "missing-pages".to_owned(),
+            status: vec![404..=404, 410..=410],
+            ..Filter::default()
+        }];
+        log.set_choices(choices);
+        log.record(record("shop", 404, "/gone", Duration::from_millis(1)));
+        log.record(record("shop", 500, "/", Duration::from_millis(1)));
+
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (2, 1));
+        assert!(batch.unresolved.is_empty());
+        assert_eq!(batch.requests[0].marked, ["errors", "missing-pages"]);
+
+        // And it is gone again.
+
+        log.set_choices(writing_nothing());
+        log.record(record("shop", 404, "/gone", Duration::from_millis(1)));
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (1, 0));
+        assert_eq!(batch.unresolved.len(), 2);
     }
 }

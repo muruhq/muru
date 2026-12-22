@@ -89,7 +89,7 @@ const SHOWN_SETTINGS: [&str; 44] = [
     "https_port",
     "reload",
     "access_log",
-    "slow",
+    "access_log_exclude",
     "dashboard",
     "compression",
     "timestamps",

@@ -262,7 +262,6 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
         ]
         daemon_file = found["config/daemon.toml"].decode()
         assert "[overlay_webhook]" in daemon_file and 'secret = "***"' in daemon_file
-        assert json.loads(found["config/access-log-overrides.json"]) == []
         assert json.loads(found["config/routing-snapshot.json"])["version"] >= 1
         setups = json.loads(found["config/logging-setup.json"])
         assert len(setups["shop@r1"]["workers"]) == 2
@@ -484,7 +483,6 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
     missing = {part["path"]: part["why"] for part in manifest["parts"] if not part["collected"]}
 
     for path in (
-        "config/access-log-overrides.json",
         "config/routing-snapshot.json",
         "live",
         "figures/metrics.txt",

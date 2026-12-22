@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use muru_common::filters::{PathOf, Reach};
 use muru_config::{FactoryPhase, Interface, Preload, ScalingMode, ServerBind, ServerProfile};
 use serde::{Deserialize, Serialize};
 
@@ -673,6 +674,10 @@ pub struct ReleaseSpec {
     /// file's path is relative to the release's source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_classes: Vec<muru_config::ClientClass>,
+    /// The project's own request filters (section 11.2), as its table
+    /// has them, checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filters: Vec<muru_config::RequestFilter>,
     /// Python logging defaults (section 11.4).
     #[serde(default)]
     pub logging: muru_config::PythonLogging,
@@ -2471,20 +2476,19 @@ impl App {
     }
 }
 
-/// An application's own access log choice (section 11.2), laid over the
-/// `[logs]` table's: each key it leaves out is the table's, and its
-/// paths are left out besides the table's.
+/// An application's own access log choice (section 11.2), laid over its
+/// virtual host's and the `[logs]` table's: its first list takes the
+/// place of theirs, and what its second matches is left out besides what
+/// theirs do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessLogSpec {
-    /// `on`, `errors` or `off`.
+    /// The request filters, one of which a request has to match to be
+    /// written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_log: Option<String>,
-    /// Paths whose requests are not written.
+    pub access_log: Option<muru_config::FilterNames>,
+    /// The request filters whose requests are not written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
-    /// How slow a request is to be written under `errors`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slow: Option<String>,
 }
 
 impl AccessLogSpec {
@@ -2493,7 +2497,6 @@ impl AccessLogSpec {
         Self {
             access_log: app.access_log.clone(),
             access_log_exclude: app.access_log_exclude.clone(),
-            slow: app.slow.clone(),
         }
     }
 
@@ -2502,55 +2505,40 @@ impl AccessLogSpec {
         *self == Self::default()
     }
 
-    /// The filter the application's records are written by, given the
-    /// node's.
-    pub fn over(&self, node: &muru_edge::access::Filter) -> muru_edge::access::Filter {
-        let mut exclude = node.exclude.clone();
-        exclude.extend(self.access_log_exclude.iter().cloned());
-
-        muru_edge::access::Filter {
-            mode: self
-                .access_log
-                .as_deref()
-                .and_then(muru_edge::access::Mode::parse)
-                .unwrap_or(node.mode),
-            slow: self
-                .slow
-                .as_deref()
-                .and_then(|slow| muru_config::parse_duration(slow).ok())
-                .unwrap_or(node.slow),
-            exclude,
-            format: node.format,
-            query: node.query,
-        }
-    }
-
     /// The keys of a `[host.NAME]` table.
     pub fn from_host(host: &muru_config::Host) -> Self {
         Self {
             access_log: host.access_log.clone(),
             access_log_exclude: host.access_log_exclude.clone(),
-            slow: host.slow.clone(),
         }
     }
 
     /// The choice as the edge lays it over the levels beneath: the keys
     /// given, and none for the rest.
-    pub fn choice(&self) -> muru_edge::access::Choice {
+    fn choice(&self, reach: Reach, path_of: PathOf) -> muru_edge::access::Choice {
+        let include = self
+            .access_log
+            .as_ref()
+            .map(muru_config::FilterNames::list)
+            .unwrap_or_default();
+
         muru_edge::access::Choice {
-            mode: self
-                .access_log
-                .as_deref()
-                .and_then(muru_edge::access::Mode::parse),
-            slow: self
-                .slow
-                .as_deref()
-                .and_then(|slow| muru_config::parse_duration(slow).ok()),
-            exclude: self.access_log_exclude.clone(),
-            format: None,
-            file: None,
-            query: None,
+            include: muru_edge::access::listed(include, reach, path_of),
+            exclude: muru_edge::access::listed(&self.access_log_exclude, reach, path_of),
+            ..muru_edge::access::Choice::default()
         }
+    }
+
+    /// The choice as an application's: it may name a filter of any
+    /// level, and compares the path the application sees.
+    pub fn of_app(&self) -> muru_edge::access::Choice {
+        self.choice(Reach::Every, PathOf::Application)
+    }
+
+    /// The choice as a virtual host's: it may name the node's filters,
+    /// and compares the path the client sent.
+    pub fn of_host(&self) -> muru_edge::access::Choice {
+        self.choice(Reach::Operator, PathOf::Client)
     }
 
     /// The choice as one phrase.
@@ -2561,14 +2549,11 @@ impl AccessLogSpec {
 
         let mut parts = vec![format!(
             "access log {}",
-            self.access_log
-                .as_deref()
-                .unwrap_or("as the [logs] table says")
+            self.access_log.as_ref().map_or_else(
+                || "as the [logs] table says".to_owned(),
+                |names| names.list().join(", ")
+            )
         )];
-
-        if let Some(slow) = &self.slow {
-            parts.push(format!("slow from {slow}"));
-        }
 
         if !self.access_log_exclude.is_empty() {
             parts.push(format!(

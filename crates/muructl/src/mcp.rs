@@ -1299,6 +1299,20 @@ fn specs() -> Vec<Spec> {
             },
         },
         Spec {
+            name: "filters",
+            description: "The request filters that are defined, which the access log's lists and the stream of finished requests choose requests by: what each matches, where it is defined, what names it, and the names that nothing defines.",
+            changes: false,
+            properties: json!({
+                "app": {"type": "string"},
+            }),
+            required: &[],
+            command: |arguments| {
+                let mut command = words(&["filters"]);
+                command.extend(text(arguments, "app"));
+                Ok(command)
+            },
+        },
+        Spec {
             name: "detours",
             description: "The daemon's detours, development runs it routes to as releases of an application while they run: list them. The preview tool gives a link to one's preview.",
             changes: false,
@@ -1840,42 +1854,6 @@ fn specs() -> Vec<Spec> {
 
                 if let Some(levels) = arguments.get("levels").and_then(Value::as_array) {
                     command.extend(levels.iter().filter_map(Value::as_str).map(str::to_owned));
-                }
-
-                command.extend(option(arguments, "for", "--for"));
-
-                if flag(arguments, "reset") {
-                    command.push("--reset".to_owned());
-                }
-
-                Ok(command)
-            },
-        },
-        Spec {
-            name: "access_log",
-            description: "Change which requests the access log writes (on, errors or off) for a duration, for one application and some paths or all, then it reverts on its own; without a mode, list the changes in force; reset puts them back.",
-            changes: true,
-            properties: json!({
-                "mode": {"type": "string", "enum": ["on", "errors", "off"]},
-                "app": {"type": "string", "description": "One application; every one when left out"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Path patterns such as [\"/api/*\"]; every path when left out"},
-                "for": {"type": "string", "description": "How long, such as 10m; needed with a mode"},
-                "reset": {"type": "boolean"},
-            }),
-            required: &[],
-            command: |arguments| {
-                let mut command = words(&["logging", "access"]);
-
-                if let Some(mode) = arguments.get("mode").and_then(Value::as_str) {
-                    command.push(mode.to_owned());
-                }
-
-                command.extend(option(arguments, "app", "--app"));
-
-                if let Some(paths) = arguments.get("paths").and_then(Value::as_array) {
-                    for path in paths.iter().filter_map(Value::as_str) {
-                        command.extend(["--path".to_owned(), path.to_owned()]);
-                    }
                 }
 
                 command.extend(option(arguments, "for", "--for"));

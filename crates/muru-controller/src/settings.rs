@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use muru_common::filters::{PathOf, Reach};
 use muru_config::listen::Address;
 use muru_proto::edge::v1 as pb;
 
@@ -114,9 +115,12 @@ pub struct NodeSettings {
     /// The Python logging defaults every release starts with, under its
     /// own (`[logging.python]`, section 11.4), taken when a host starts.
     pub python_logging: muru_config::PythonLogging,
-    /// Which records the access log writes (`[logs]` access_log,
-    /// access_log_exclude and slow, section 11.2), for every snapshot.
-    pub access_log: muru_edge::access::Filter,
+    /// Which records the access log writes and how (`[logs]` access_log,
+    /// access_log_exclude, access_log_format and access_log_query,
+    /// section 11.2), for every snapshot.
+    pub access_log: muru_edge::access::Node,
+    /// The file's request filters (section 11.2), for the node.
+    pub request_filters: Vec<muru_common::filters::Filter>,
     /// Whether the daemon's standard streams carry the time (`[logs]
     /// timestamps`, section 11.8).
     pub timestamps: bool,
@@ -423,6 +427,10 @@ impl NodeSettings {
             relay: relay_from(document)?,
             python_logging,
             access_log: access_log_from(document)?,
+            request_filters: muru_config::read_request_filters(
+                &document.request_filter,
+                muru_common::filters::Level::Operator,
+            )?,
             timestamps: document
                 .logs
                 .as_ref()
@@ -465,6 +473,16 @@ impl NodeSettings {
             conditions,
             warnings,
         })
+    }
+}
+
+impl NodeSettings {
+    /// What the file says of request filters.
+    pub fn filters(&self) -> crate::filters::File {
+        crate::filters::File {
+            filters: self.request_filters.clone(),
+            logs: self.access_log.clone(),
+        }
     }
 }
 
@@ -1136,26 +1154,24 @@ fn relay_from(document: &muru_config::Document) -> Result<crate::host::RelaySett
 
 /// Which records the access log writes, from the [logs] table, with the
 /// defaults for what it leaves out.
-fn access_log_from(document: &muru_config::Document) -> Result<muru_edge::access::Filter, String> {
-    let mut filter = muru_edge::access::Filter::default();
+fn access_log_from(document: &muru_config::Document) -> Result<muru_edge::access::Node, String> {
+    let mut node = muru_edge::access::Node::default();
     let Some(logs) = &document.logs else {
-        return Ok(filter);
+        return Ok(node);
     };
 
-    muru_config::check_access_log(logs.access_log.as_deref(), logs.slow.as_deref())
+    let include = logs.access_log.as_ref().map(muru_config::FilterNames::list);
+    muru_config::check_access_log(include, &logs.access_log_exclude)
         .map_err(|error| format!("[logs] {error}"))?;
 
-    if let Some(mode) = logs
-        .access_log
-        .as_deref()
-        .and_then(muru_edge::access::Mode::parse)
-    {
-        filter.mode = mode;
-    }
+    // The lists are for the whole node, so they name its filters alone,
+    // and compare the path the client sent.
 
-    if let Some(slow) = &logs.slow {
-        filter.slow = muru_config::parse_duration(slow)?;
-    }
+    let listed =
+        |texts: &[String]| muru_edge::access::listed(texts, Reach::Operator, PathOf::Client);
+
+    node.include = listed(include.unwrap_or_default());
+    node.exclude = listed(&logs.access_log_exclude);
 
     muru_config::check_access_log_format(logs.access_log_format.as_deref())
         .map_err(|error| format!("[logs] {error}"))?;
@@ -1165,7 +1181,7 @@ fn access_log_from(document: &muru_config::Document) -> Result<muru_edge::access
         .as_deref()
         .and_then(muru_edge::access::Format::parse)
     {
-        filter.format = format;
+        node.format = format;
     }
 
     muru_config::check_access_log_query(logs.access_log_query.as_deref())
@@ -1176,11 +1192,10 @@ fn access_log_from(document: &muru_config::Document) -> Result<muru_edge::access
         .as_deref()
         .and_then(muru_edge::access::Query::parse)
     {
-        filter.query = query;
+        node.query = query;
     }
 
-    filter.exclude = logs.access_log_exclude.clone();
-    Ok(filter)
+    Ok(node)
 }
 
 /// The daemon's own file's conditions, each of which must read, with
@@ -1655,7 +1670,7 @@ mod tests {
             vec![("127.0.0.1:9080".parse().unwrap(), false)]
         );
         assert_eq!(settings.limits.max_body_size, 10 * 1024 * 1024);
-        assert_eq!(settings.access_log, muru_edge::access::Filter::default());
+        assert_eq!(settings.access_log, muru_edge::access::Node::default());
         assert!(settings.sinks.is_empty());
         assert!(settings.secrets.is_empty());
         assert!(settings.metrics.is_none());
@@ -2054,16 +2069,23 @@ mod tests {
     #[test]
     fn the_logs_table_says_which_records_the_access_log_writes() {
         let settings = settings(
-            "[logs]\naccess_log = 'errors'\nslow = '500ms'\naccess_log_exclude = ['/healthz']\n\
+            "[logs]\naccess_log = ['errors', 'slow:500ms']\naccess_log_exclude = ['path:/healthz']\n\
              access_log_format = 'combined'\naccess_log_query = 'mask'\n",
         )
         .unwrap();
         assert_eq!(
             settings.access_log,
-            muru_edge::access::Filter {
-                mode: muru_edge::access::Mode::Errors,
-                slow: std::time::Duration::from_millis(500),
-                exclude: vec!["/healthz".to_owned()],
+            muru_edge::access::Node {
+                include: muru_edge::access::listed(
+                    &["errors".to_owned(), "slow:500ms".to_owned()],
+                    Reach::Operator,
+                    PathOf::Client
+                ),
+                exclude: muru_edge::access::listed(
+                    &["path:/healthz".to_owned()],
+                    Reach::Operator,
+                    PathOf::Client
+                ),
                 format: muru_edge::access::Format::Combined,
                 query: muru_edge::access::Query::Mask,
             }
@@ -2109,10 +2131,13 @@ mod tests {
         assert!(refused("[[listener]]\naddress = 'eighty'\n").contains("listener address"));
         assert!(refused("[limits]\nmax_connections = 0\n").contains("[limits] max_connections"));
         assert!(
-            refused("[logs]\naccess_log = 'some'\n")
-                .contains("[logs] access_log = \"some\" is not on, errors or off")
+            refused("[logs]\naccess_log = ['Some']\n")
+                .contains("[logs] access_log: \"Some\" is not a request filter's name")
         );
-        assert!(refused("[logs]\nslow = 'soon'\n").contains("[logs] slow"));
+        assert!(
+            refused("[logs]\naccess_log_exclude = ['slow:soon']\n")
+                .contains("[logs] access_log_exclude: slow:soon")
+        );
         assert!(refused("[dashboard]\nlisten = '0.0.0.0:8090'\n").contains("loopback"));
         assert!(
             refused("[[listener]]\naddress = '0.0.0.0:443'\ntls = true\nh2c = ['loopback']\n")

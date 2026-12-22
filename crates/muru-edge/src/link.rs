@@ -1854,6 +1854,9 @@ pub struct Context<'a> {
     /// The configured name of the virtual host the request is for, when
     /// one takes it.
     pub virtual_host: Option<Arc<str>>,
+    /// The name the request carried and that of the declared host its
+    /// virtual host is like, kept while a request filter asks for hosts.
+    pub names: Option<[Option<String>; 2]>,
     /// The application the request goes to, for the access log; empty
     /// before routing, or when nothing names it.
     pub app: String,
@@ -1905,6 +1908,9 @@ pub struct Context<'a> {
     /// The target the client asked for, on a redirect hop, so the one
     /// access log entry for the chain names it.
     pub client_target: Option<String>,
+    /// The path the release sees, for the request filters (section
+    /// 11.2), when it is not the client's.
+    pub app_path: Option<String>,
     /// The targets the request has been redirected to so far.
     pub hops: Vec<String>,
     /// The error pages and override in force (section 4.12).
@@ -1974,6 +1980,7 @@ impl<'a> Context<'a> {
             limits: Arc::clone(&self.limits),
             server_name: self.server_name.clone(),
             virtual_host: self.virtual_host.clone(),
+            names: self.names.clone(),
             app: String::new(),
             release: String::new(),
             group: String::new(),
@@ -1992,6 +1999,7 @@ impl<'a> Context<'a> {
             arrived: self.arrived,
             read: self.read,
             client_target: Some(target),
+            app_path: None,
             hops: self.hops.clone(),
             errors: errors::Chain::default(),
             handler: Some(budget),
@@ -2223,6 +2231,7 @@ impl Recording {
                 .as_deref()
                 .unwrap_or_default()
                 .to_owned(),
+            names: context.names.clone(),
             referer: agent
                 .then(|| header(parts, http::header::REFERER))
                 .flatten(),
@@ -2243,6 +2252,7 @@ impl Recording {
                     .path_and_query()
                     .map_or_else(|| parts.uri.path().to_owned(), |target| target.to_string())
             }),
+            app_path: context.app_path.clone(),
             version: format!("{:?}", parts.version),
             listener: context.listener.to_owned(),
             status: 0,

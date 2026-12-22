@@ -395,6 +395,18 @@ pub struct Selection {
     pub rewrite: Option<crate::rewrite::Outcome>,
 }
 
+impl Selection {
+    /// The path the release sees of a request for `path`, which its own
+    /// rules were matched against: the one a rewrite rule of the release
+    /// gave it, else `path` after what the route strips.
+    pub fn path_seen<'a>(&'a self, path: &'a str) -> &'a str {
+        match &self.rewrite {
+            Some(outcome) if outcome.redirect.is_none() => &outcome.location,
+            _ => mount_path_of(path, &self.stripped),
+        }
+    }
+}
+
 /// Section 4.5: what is left of a path once a route's stripped part,
 /// `stripped`, is taken off. The request matched the route's path on
 /// segment boundaries, so its first segments are the stripped part's
@@ -3226,13 +3238,30 @@ impl Routing {
     /// The configured name of the virtual host a request's host selects
     /// on a listener, as a redirect may name it too; none without one.
     pub fn host_name(&self, name: Option<&str>, listener: &str) -> Option<Arc<str>> {
+        self.host_named(name, listener)
+            .map(|host| Arc::clone(&host.label))
+    }
+
+    /// The names a list of hosts may give a request by beside its virtual
+    /// host's own (ADR 0033): the one it carried, and that of the
+    /// declared host an automatic host is like.
+    pub fn names_of(&self, name: Option<&str>, listener: &str) -> [Option<String>; 2] {
+        [
+            name.map(normalize),
+            self.host_named(name, listener)
+                .and_then(|host| host.like.clone()),
+        ]
+    }
+
+    /// The virtual host that takes a request that carried `name`.
+    fn host_named(&self, name: Option<&str>, listener: &str) -> Option<&Host> {
         if self.hosts.is_empty() {
             return None;
         }
 
         self.host_for(name, listener)
             .or_else(|| name.and_then(|name| self.hosts.iter().position(|host| host.name == name)))
-            .map(|index| Arc::clone(&self.hosts[index].label))
+            .map(|index| &self.hosts[index])
     }
 
     /// The host a name selects on a listener: exact, wildcard, default.
@@ -3372,6 +3401,7 @@ mod tests {
 
     fn snapshot() -> pb::Snapshot {
         pb::Snapshot {
+            request_filters: Vec::new(),
             version: 7,
             h2c: vec![pb::H2cPolicy {
                 listener: "0.0.0.0:8080".to_owned(),
@@ -3383,7 +3413,6 @@ mod tests {
             compression: None,
             limits: None,
             access_log: None,
-            access_log_overrides: Vec::new(),
             listener_limits: Vec::new(),
             listener_proxies: Vec::new(),
             worker_sockets: Vec::new(),
@@ -3494,6 +3523,11 @@ mod tests {
                 path: "/api".to_owned(),
                 ..Default::default()
             }],
+            rewrite: vec![pb::RewriteRule {
+                from: "/old/{rest...}".to_owned(),
+                to: "/new/{rest...}".to_owned(),
+                ..Default::default()
+            }],
             ..Default::default()
         });
         let routing = tokio::runtime::Runtime::new()
@@ -3538,6 +3572,26 @@ mod tests {
         // An upstream's route strips the same.
 
         assert_eq!(served("/legacy/v1/orders").0, "/legacy");
+
+        // What the release sees, which its own rules and the filters of
+        // its requests compare, is after the strip and its rewrites.
+
+        let seen = |path: &str| match routing.select(
+            Some("shop.example.com"),
+            path,
+            "127.0.0.1:8080",
+            true,
+            &client(&headers, &ids),
+            None,
+        ) {
+            Decision::Serve { selection, .. } => selection.path_seen(path).to_owned(),
+            _ => panic!("{path} not served"),
+        };
+
+        assert_eq!(seen("/sub/path/api/users"), "/api/users");
+        assert_eq!(seen("/whole/"), "/");
+        assert_eq!(seen("/api/x"), "/api/x");
+        assert_eq!(seen("/whole/old/x"), "/new/x");
 
         // The split is after the part's segments: what is left keeps the
         // client's spelling, dot segments and encoded slashes included.

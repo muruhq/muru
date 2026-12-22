@@ -85,10 +85,6 @@ service Admin {
   // replaced stay, and a replacement already started is finished.
   rpc CancelRestart(CancelRestartRequest) returns (RestartReleaseResponse);
 
-  // Change which requests the access log writes for a
-  // period, put the changes back, or list those in force.
-  rpc OverrideAccessLog(OverrideAccessLogRequest) returns (AccessLogOverrides);
-
   // A single-use link that signs a browser in to the
   // dashboard, which shows and never changes.
   rpc DashboardLogin(DashboardLoginRequest) returns (DashboardLoginLink);
@@ -210,6 +206,10 @@ service Admin {
   // passed over and counted. A daemon, a development run and muructl
   // serve all answer.
   rpc WatchRequests(WatchRequestsRequest) returns (stream RequestBatch);
+
+  // The request filters that are defined and the lists that name them,
+  // with the names that nothing defines.
+  rpc ListRequestFilters(ListRequestFiltersRequest) returns (ListRequestFiltersResponse);
 
   // Re-read the daemon's configuration file for what can change while
   // running.
@@ -694,12 +694,19 @@ message WatchRequestsRequest {
   uint32 one_in = 5;                // send one of every this many of the requests that pass the filters; 0 or 1 for every one
   uint32 max_per_second = 6;        // send at most this many records a second, chosen evenly among those of each batch's interval; 0 for no limit
   string query = 7;                 // what the records keep of the query string, mask or drop, on top of what the access log's own setting kept: it can only ask for less; as the access log has it when empty or keep
+  repeated string any_of = 8;       // only the requests that match one of these entries at least, each a request filter's name, slow:DURATION or path:PATTERN, or all or none alone; every request when empty. A path is compared with the one the application sees when app is set, and else with the client's
+  repeated string all_of = 9;       // only those that match every one of these entries
+  repeated string none_of = 10;     // only those that match none of these entries
+  repeated string mark = 11;        // entries as those of none_of, which choose nothing: each request says which of them it matches, and each batch counts them
+  bool strict = 12;                 // refuse the stream when an entry names a filter that is not defined, when it starts and at no other time
+  uint32 in_flight_limit = 13;      // tell of the requests in flight too, with at most this many entries in one batch, and never more than 1000; 0 for none
+  uint32 in_flight_min_age_ms = 14; // tell of a request once it has been in flight this long; a second when 0, and never less than the 250 ms between batches
 }
 
 // The requests that finished in one interval, a quarter of a second
-// unless the stream was held up. A batch is sent for an interval in
-// which nothing finished too, so a reader can tell no traffic from a
-// stream that has stopped.
+// unless the stream was held up or the batch was full before it was
+// over. A batch is sent for an interval in which nothing finished too,
+// so a reader can tell no traffic from a stream that has stopped.
 message RequestBatch {
   repeated FinishedRequest requests = 1;  // in the order they finished
   uint64 matched = 2;               // the requests that finished in the interval and passed the filters; requests holds a sample of them when it is shorter, and a count over it is scaled by matched over its length
@@ -708,6 +715,37 @@ message RequestBatch {
   uint64 until_unix_ms = 5;         // and when it ended
   uint32 one_in = 6;                // the sampling in force, as asked for
   uint32 max_per_second = 7;
+  uint64 finished = 8;              // the requests of the interval counted before any_of, all_of and none_of, which matched counts after
+  repeated MarkCount marked = 9;    // how many of the matched requests each entry of mark matches, in the order given
+  repeated UnresolvedFilter unresolved = 10; // the entries that name a filter which is not defined now
+  repeated InFlightRequest in_flight = 11; // with in_flight_limit set, the requests in flight that are new to the reader and those that changed since it was told of them, each whole, in the order they arrived. An age is not a change. A reader keeps them by request_id, and takes in_flight_left out before it puts these in
+  repeated InFlightLeft in_flight_left = 12; // those the reader was told of that are to be taken out
+  uint32 in_flight_waiting = 13;    // how many more there are to tell of, which later batches have
+  uint32 in_flight_min_age_ms = 14; // the age in force; 0 without in_flight_limit
+  bool in_flight_reset = 15;        // forget every request in flight told of before this batch: it is the first of a stream, or of the edge that took the place of the one before
+}
+
+// A request in flight that a reader was told of and that is to be taken
+// out of what it keeps.
+message InFlightLeft {
+  string request_id = 1;
+  bool finished = 2;                // it is in flight no longer; otherwise it no longer passes the filters, or was sent on inside the edge and is told of again
+}
+
+// How many requests an entry of mark matches.
+message MarkCount {
+  string entry = 1;                 // as it was written
+  uint64 requests = 2;              // before one_in and max_per_second
+}
+
+// An entry of a list that names a request filter which is not defined,
+// itself or through the filter it names. It matches no request until
+// the filter is.
+message UnresolvedFilter {
+  string entry = 1;                 // as it was written
+  string list = 2;                  // any_of, all_of, none_of or mark
+  string release = 3;               // the release the filter is missing for, as APP@RELEASE; empty for a name of the whole node
+  string message = 4;               // the warning, whole
 }
 
 // One finished request, with the fields of the access log's JSON line.
@@ -761,6 +799,7 @@ message FinishedRequest {
   optional double loop_held_ms = 45;
   optional double read_ms = 46;     // the client's part: the request arriving
   optional double send_blocked_ms = 47;  // and the client keeping the response from being sent
+  repeated string marked = 48;      // the entries of the call's mark that the request matches, as they were written
 }
 
 // How a WebSocket ended.
@@ -1034,6 +1073,11 @@ message InFlightRequest {
   int32 worker = 10;                // its index within its group; -1 when none has it
   uint64 started_unix_ms = 11;
   uint64 age_ms = 12;
+  string host = 13;                 // the name the request matched its virtual host with, else the host the client asked for
+  string virtual_host = 14;         // that host's name in the configuration; empty when none took the request
+  string client_class = 15;
+  string app_path = 16;             // the path the application sees, when it is not the one the client asked for; empty otherwise
+  repeated string marked = 17;      // from WatchRequests: the entries of mark it matches so far
 }
 
 message ListAppsRequest {}
@@ -1097,6 +1141,8 @@ message AppSettings {
   optional uint64 start_timeout_ms = 26;     // how long a start may take: the host loading the application, and each worker to its first report
   map<string, SecretRef> secrets = 29;      // where the secrets the application's project names are kept on this node, by the secret's name: a store and a key, never a value (issue 1244)
   repeated string client_classes = 30;       // the application's own client classes, in the order they are tried, each a JSON object with the keys of a [[client_class]] table; a list file's path is absolute. The classes given replace the ones set
+  repeated string request_filters = 31;      // the application's own request filters, each a JSON object with the keys of a [[request_filter]] table. The filters given replace the ones set
+  repeated string warnings = 32;             // from SetAppSettings: a warning for each name of a request filter that nothing defines since the change
   map<string, uint64> limits = 27;           // the operator's caps on what the application may ask for a request, by key: max_body_size in bytes, and queue_timeout, request_deadline, body_idle_timeout and response_idle_timeout in milliseconds; not a release setting, they apply to the releases that serve
 }
 
@@ -1167,7 +1213,7 @@ message SecretUse {
 // application's table names them: processes, timeouts.hard_timeout,
 // memory.soft_limit, env.NAME, or env for every variable, secrets.NAME
 // or secrets for every binding, client_class.NAME or client_class for
-// every class. A key both set and unset is refused.
+// every class, request_filter.NAME or request_filter for every filter. A key both set and unset is refused.
 message SetAppSettingsRequest {
   string app = 1;
   AppSettings set = 2;
@@ -1623,27 +1669,6 @@ message MaintenanceStatus {
   string host = 4;                  // the virtual host, or empty for an application
 }
 
-message OverrideAccessLogRequest {
-  string mode = 1;                  // on, errors or off; empty, with reset false, lists the changes in force
-  string app = 2;                   // one application; every application when empty
-  repeated string paths = 3;        // path patterns the change covers; every path when empty
-  uint64 duration_ms = 4;           // how long the change lasts; required with a mode
-  bool reset = 5;                   // put back the changes, those for app when one is given
-}
-
-message AccessLogOverrides {
-  repeated AccessLogOverride overrides = 1; // in force after the request, the newest last
-  uint32 reset = 2;                 // how many a reset put back
-}
-
-// A change in force.
-message AccessLogOverride {
-  string mode = 1;
-  string app = 2;                   // every application when empty
-  repeated string paths = 3;        // every path when empty
-  uint64 until_unix_ms = 4;         // when it ends
-}
-
 message GetScaleStatusRequest {
   string app = 1;
   string release = 2;               // the application's serving release when empty
@@ -1755,7 +1780,7 @@ message Release {
   string deployment = 54;           // from a deploy: the deployment the application belongs to (issue 1223)
   string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
   repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
-  repeated string deploy_warnings = 57; // from a deploy: what it warns of, a client class a group or a rule names that nothing defines
+  repeated string deploy_warnings = 57; // from a deploy, a rollback or a promotion: what it warns of, a request filter a list names or a client class a group or a rule names that nothing defines
   repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"; then each class its worker groups and requests rules name that nothing defines, as "NAME (not defined; named by WHAT)"
   repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
   string revision_note = 60;        // set when its templates name ${app:revision} and its metadata records no commit, so the reference is empty: what says so (issue 1246)
@@ -2097,7 +2122,7 @@ message Host {
   bool canonical_redirect = 10;       // other names are redirected to the canonical name
   string max_body_size = 11;          // the host's own body limit, as configured
   map<string, string> timeouts = 12;  // the host's own request timeouts, as configured
-  string access_log = 13;             // the host's own access log choice: on, errors or off
+  string access_log = 13;             // the request filters of the host's own access_log, separated by commas; empty when it has none
   string compression = 14;            // "off" when the host turns compression off, "set" when it has other settings of its own
   string request_headers = 15;        // what the host removes from and sets on requests, as one phrase
   string response_headers = 16;       // what the host removes from, sets on and adds to responses, as one phrase
@@ -2722,11 +2747,44 @@ message ReloadConfigResponse {
   string message = 1;               // what was reloaded
   repeated string stale = 2;        // settings read at start that differ from what the daemon started with
   repeated string notes = 3;        // each application's own client class that the reload replaced with the node's, or put back in force
-  repeated string warnings = 4;     // each worker group and requests rule that names a client class nothing defines since the reload
+  repeated string warnings = 4;     // each worker group and requests rule that names a client class nothing defines since the reload, and each list that names a request filter nothing defines
 }
 
 message PlanReloadRequest {
   repeated string client_classes = 1; // the names of the file's [[client_class]] rules
+  FileFilters filters = 2;          // what the file says of request filters; not looked at when absent
+}
+
+// What a daemon's configuration file says of request filters.
+message FileFilters {
+  repeated string filters = 1;      // each [[request_filter]] table, as TOML
+  repeated string access_log = 2;   // the [logs] table's lists
+  repeated string access_log_exclude = 3;
+}
+
+message ListRequestFiltersRequest {
+  string app = 1;                   // the filters a list for this application may name; every one defined when empty
+}
+
+message ListRequestFiltersResponse {
+  repeated RequestFilter filters = 1; // Muru's own among them
+  repeated RequestFilterList lists = 2; // what names filters: the access log's lists, and filters that name others
+}
+
+message RequestFilter {
+  string name = 1;
+  string level = 2;                 // muru, node, application or project
+  repeated string releases = 3;     // the releases whose requests it is for, each APP@RELEASE; empty for one that is for every application
+  string definition = 4;            // its keys, as they are written
+  string path = 5;                  // the path its patterns are compared with: client or application
+  repeated string used_by = 6;      // the lists and the filters that name it
+  bool circular = 7;                // it is one of a circle of names, so it matches nothing
+}
+
+message RequestFilterList {
+  string what = 1;                  // [logs] access_log, [app.shop] access_log_exclude, request filter noise
+  repeated string entries = 2;      // as they were written
+  repeated string undefined = 3;    // a warning for each name that nothing defines, whole, for each release that lacks it
 }
 
 message PlanReloadResponse {

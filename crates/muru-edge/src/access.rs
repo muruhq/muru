@@ -6,12 +6,11 @@
 //! response head arrived) and total, and the application, release, host,
 //! group and mount that served it. Records are kept in a bounded ring in
 //! memory for the dashboard and the CLI, and written to the terminal as
-//! compact lines or to a file as JSON lines. A filter says which are
-//! written: all of them, only errors and slow requests, or none, less the
-//! paths it leaves out. The node has one, an application may have its
-//! own, and both change while the edge runs, from the daemon's snapshots.
-//! An override changes what is written for a period, for one application
-//! or every one and some paths or all, and lapses on its own.
+//! compact lines or to a file as JSON lines. Two lists of request filters
+//! say which are written: those that match an entry of the one, less
+//! those that match an entry of the other. The node has them, a virtual
+//! host and an application may have their own, and all change while the
+//! edge runs, from the daemon's snapshots.
 //!
 //! Lines are written by a thread of their own, fed through a bounded
 //! queue, so a slow disk or a reader of standard error that has stopped
@@ -32,6 +31,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use muru_common::filters::{
+    Answers, Defined, Entry, Levels, List, Listed, Own, PathOf, Reach, Set, Tried,
+};
 
 use crate::metrics::{Metrics, SocketKey};
 
@@ -55,7 +58,7 @@ pub enum Destination {
     Terminal,
     /// JSON lines appended to a file.
     File(PathBuf),
-    /// Nowhere, whatever the filter says; records are still counted and
+    /// Nowhere, whatever the lists say; records are still counted and
     /// kept in memory.
     Off,
 }
@@ -134,87 +137,48 @@ impl Query {
     }
 }
 
-/// Which records are written.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Mode {
-    /// Every record.
-    #[default]
-    On,
-    /// 4xx and 5xx responses, requests at least as slow as the threshold,
-    /// and WebSockets that closed other than normally or going away.
-    Errors,
-    /// None; records are still counted and kept in memory.
-    Off,
-}
-
-impl Mode {
-    /// The mode a configuration names: `on`, `errors` or `off`.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "on" => Some(Self::On),
-            "errors" => Some(Self::Errors),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-
-    /// The mode's name, as the configuration writes it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::On => "on",
-            Self::Errors => "errors",
-            Self::Off => "off",
-        }
-    }
-}
-
-/// Which records are written: the mode, the threshold `errors` counts a
-/// request as slow from, and the paths never written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Filter {
-    /// Which records are written.
-    pub mode: Mode,
-    /// Requests at least this slow are written under `Mode::Errors`.
-    pub slow: Duration,
-    /// Path patterns whose requests are not written (`*` matches anything,
-    /// `?` one character); they are still kept in memory.
-    pub exclude: Vec<String>,
+/// The node's choice of which records are written and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Node {
+    /// The records written are those that match an entry of this list;
+    /// with none, every one.
+    pub include: Vec<Listed>,
+    /// Those that match an entry of this one are not.
+    pub exclude: Vec<Listed>,
     /// How records are written to a file.
     pub format: Format,
     /// What records keep of the query string.
     pub query: Query,
 }
 
-impl Default for Filter {
-    fn default() -> Self {
-        Self {
-            mode: Mode::On,
-            slow: Duration::from_secs(1),
-            exclude: Vec::new(),
-            format: Format::Json,
-            query: Query::Keep,
-        }
-    }
+/// The entries of a list that was checked where it was written, with
+/// what they may name and which path they compare. One that does not
+/// read, which a snapshot of a later version may have, is passed over.
+pub fn listed(texts: &[String], reach: Reach, path_of: PathOf) -> Vec<Listed> {
+    let entries = texts
+        .iter()
+        .filter_map(|text| Entry::parse(text).ok())
+        .collect();
+
+    Listed::all(entries, reach, path_of)
 }
 
-impl Filter {
-    /// The filter a snapshot carries.
+impl Node {
+    /// The choice a snapshot carries.
     pub fn from_message(message: &muru_proto::edge::v1::AccessLog) -> Self {
         Self {
-            mode: Mode::parse(&message.mode).unwrap_or_default(),
-            slow: Duration::from_millis(message.slow_ms),
-            exclude: message.exclude.clone(),
+            include: listed(&message.include, Reach::Operator, PathOf::Client),
+            exclude: listed(&message.exclude, Reach::Operator, PathOf::Client),
             format: Format::parse(&message.format).unwrap_or_default(),
             query: Query::parse(&message.query).unwrap_or_default(),
         }
     }
 
-    /// The filter as a snapshot carries it.
+    /// The choice as a snapshot carries it.
     pub fn to_message(&self) -> muru_proto::edge::v1::AccessLog {
         muru_proto::edge::v1::AccessLog {
-            mode: self.mode.as_str().to_owned(),
-            slow_ms: u64::try_from(self.slow.as_millis()).unwrap_or(u64::MAX),
-            exclude: self.exclude.clone(),
+            include: Listed::texts(&self.include),
+            exclude: Listed::texts(&self.exclude),
             format: self.format.as_str().to_owned(),
             query: self.query.as_str().to_owned(),
         }
@@ -222,18 +186,17 @@ impl Filter {
 }
 
 /// A virtual host's or an application's own choice of which records are
-/// written, laid over the node's filter: a key it leaves out is the
-/// level beneath's, and its paths are left out besides theirs.
+/// written, laid over the node's: a key it leaves out is the level
+/// beneath's, and what its second list matches is left out besides what
+/// theirs do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Choice {
-    /// Which records are written, when the level says.
-    pub mode: Option<Mode>,
-    /// Requests at least this slow are written under `Mode::Errors`,
-    /// when the level says.
-    pub slow: Option<Duration>,
-    /// Path patterns whose requests are not written, besides those of
+    /// The records written are those that match an entry of this list,
+    /// when the level gives one, in place of the list beneath.
+    pub include: Vec<Listed>,
+    /// Those that match an entry of this one are not, besides those of
     /// the levels beneath.
-    pub exclude: Vec<String>,
+    pub exclude: Vec<Listed>,
     /// How a virtual host's records are written, when the host says.
     pub format: Option<Format>,
     /// The file that takes a virtual host's records in place of the
@@ -245,12 +208,16 @@ pub struct Choice {
 }
 
 impl Choice {
-    /// The choice a snapshot carries.
-    pub fn from_message(message: &muru_proto::edge::v1::AccessLogChoice) -> Self {
+    /// The choice a snapshot carries, of a virtual host or an
+    /// application.
+    fn from_message(
+        message: &muru_proto::edge::v1::AccessLogChoice,
+        reach: Reach,
+        path_of: PathOf,
+    ) -> Self {
         Self {
-            mode: Mode::parse(&message.mode),
-            slow: message.slow_ms.map(Duration::from_millis),
-            exclude: message.exclude.clone(),
+            include: listed(&message.include, reach, path_of),
+            exclude: listed(&message.exclude, reach, path_of),
             format: Format::parse(&message.format),
             file: (!message.file.is_empty()).then(|| Arc::from(Path::new(&message.file))),
             query: Query::parse(&message.query),
@@ -260,11 +227,8 @@ impl Choice {
     /// The choice as a snapshot carries it.
     pub fn to_message(&self) -> muru_proto::edge::v1::AccessLogChoice {
         muru_proto::edge::v1::AccessLogChoice {
-            mode: self.mode.map_or("", Mode::as_str).to_owned(),
-            slow_ms: self
-                .slow
-                .map(|slow| u64::try_from(slow.as_millis()).unwrap_or(u64::MAX)),
-            exclude: self.exclude.clone(),
+            include: Listed::texts(&self.include),
+            exclude: Listed::texts(&self.exclude),
             format: self.format.map_or("", Format::as_str).to_owned(),
             file: self
                 .file
@@ -281,209 +245,76 @@ impl Choice {
     }
 }
 
-/// Whether a record is written under a mode, a slow threshold and the
-/// paths each level leaves out.
-fn writes(mode: Mode, slow: Duration, exclude: &[&[String]], record: &Record) -> bool {
-    // A WebSocket's close is shown with the errors when it ended other
-    // than in order; its lifetime is not a slow request.
-
-    match (mode, &record.websocket) {
-        (Mode::Off, _) => return false,
-        (Mode::Errors, Some(end)) if matches!(end.close, "normal" | "going_away") => {
-            return false;
-        }
-        (Mode::Errors, None) if record.status < 400 && record.total < slow => {
-            return false;
-        }
-        _ => {}
-    }
-
-    let path = record.path();
-    !exclude
-        .iter()
-        .flat_map(|level| level.iter())
-        .any(|pattern| glob_matches(pattern, path))
-}
-
-/// A change to which records are written, for a period, over the
-/// filters: for one application or every one, and for some paths or
-/// every path. A record it covers is written by its mode, with the slow
-/// threshold of the filter it replaces; one that names paths writes them
-/// even where the filter leaves them out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Override {
-    /// Which of the records it covers are written.
-    pub mode: Mode,
-    /// The application it covers, or every one when empty.
-    pub app: String,
-    /// The path patterns it covers, or every path when empty.
-    pub paths: Vec<String>,
-    /// When it ends.
-    pub until: SystemTime,
-}
-
-impl Override {
-    /// The override a request for one asks for, from now for `duration`:
-    /// the mode is on, errors or off, and the period more than nothing.
-    pub fn requested(
-        mode: &str,
-        app: &str,
-        paths: &[String],
-        duration: Duration,
-    ) -> Result<Self, String> {
-        let mode = Mode::parse(mode).ok_or_else(|| format!("{mode:?} is not on, errors or off"))?;
-
-        if duration.is_zero() {
-            return Err("a change to the access log lasts for a period: give --for".to_owned());
-        }
-
-        Ok(Self {
-            mode,
-            app: app.to_owned(),
-            paths: paths.to_vec(),
-            until: SystemTime::now() + duration,
-        })
-    }
-
-    /// What it writes, as a phrase: "only errors and slow requests of
-    /// shop to /api/*".
-    pub fn describe(&self) -> String {
-        let mut text = match self.mode {
-            Mode::On => "every request",
-            Mode::Errors => "only errors and slow requests",
-            Mode::Off => "no request",
-        }
-        .to_owned();
-
-        if !self.app.is_empty() {
-            text.push_str(&format!(" of {}", self.app));
-        }
-
-        if !self.paths.is_empty() {
-            text.push_str(&format!(" to {}", self.paths.join(", ")));
-        }
-
-        text
-    }
-
-    /// The override as the admin API reported it.
-    pub fn from_admin_message(message: &muru_proto::admin::v1::AccessLogOverride) -> Self {
-        Self {
-            mode: Mode::parse(&message.mode).unwrap_or_default(),
-            app: message.app.clone(),
-            paths: message.paths.clone(),
-            until: UNIX_EPOCH + Duration::from_millis(message.until_unix_ms),
-        }
-    }
-
-    /// The override as the admin API reports it.
-    pub fn to_admin_message(&self) -> muru_proto::admin::v1::AccessLogOverride {
-        muru_proto::admin::v1::AccessLogOverride {
-            mode: self.mode.as_str().to_owned(),
-            app: self.app.clone(),
-            paths: self.paths.clone(),
-            until_unix_ms: self.until_unix_ms(),
-        }
-    }
-
-    /// The override a message carries.
-    pub fn from_message(message: &muru_proto::edge::v1::AccessLogOverride) -> Self {
-        Self {
-            mode: Mode::parse(&message.mode).unwrap_or_default(),
-            app: message.app.clone(),
-            paths: message.paths.clone(),
-            until: UNIX_EPOCH + Duration::from_millis(message.until_unix_ms),
-        }
-    }
-
-    /// The override as a snapshot carries it.
-    pub fn to_message(&self) -> muru_proto::edge::v1::AccessLogOverride {
-        muru_proto::edge::v1::AccessLogOverride {
-            mode: self.mode.as_str().to_owned(),
-            app: self.app.clone(),
-            paths: self.paths.clone(),
-            until_unix_ms: self.until_unix_ms(),
-        }
-    }
-
-    /// When it ends, in Unix milliseconds.
-    pub fn until_unix_ms(&self) -> u64 {
-        self.until.duration_since(UNIX_EPOCH).map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-    }
-
-    /// Whether it is still in force at `now`.
-    pub fn in_force(&self, now: SystemTime) -> bool {
-        now < self.until
-    }
-
-    /// Whether it covers a record of `app` at `path`.
-    pub fn covers(&self, app: &str, path: &str) -> bool {
-        (self.app.is_empty() || self.app == app)
-            && (self.paths.is_empty()
-                || self.paths.iter().any(|pattern| glob_matches(pattern, path)))
-    }
-}
-
-/// The filters in force: the node's, and the choices of the virtual
-/// hosts and the applications that have their own, an application's
-/// over its host's over the node's.
+/// The choices in force: the node's, and those of the virtual hosts and
+/// the applications that have their own, an application's over its
+/// host's over the node's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Filters {
-    /// The filter for every request no host or application chooses for.
-    pub node: Filter,
+pub struct Choices {
+    /// The choice for every request no host or application chooses for.
+    pub node: Node,
     /// Virtual hosts' own choices, by configured name.
     pub hosts: BTreeMap<String, Choice>,
     /// Applications' own choices, by name.
     pub apps: BTreeMap<String, Choice>,
-    /// Changes for a period, the newest last; those past their end are
-    /// ignored.
-    pub overrides: Vec<Override>,
+    /// The request filters defined, which the lists name beside Muru's
+    /// own.
+    pub filters: Levels,
 }
 
-impl Filters {
-    /// The filters with one for the node and no host's or application's
-    /// own.
-    pub fn node(filter: Filter) -> Self {
+impl Choices {
+    /// The node's choice, and no host's or application's own.
+    pub fn node(node: Node) -> Self {
         Self {
-            node: filter,
-            hosts: BTreeMap::new(),
-            apps: BTreeMap::new(),
-            overrides: Vec::new(),
+            node,
+            ..Self::default()
         }
     }
 
-    /// The filters a snapshot carries, or none when it carries no
+    /// The choices a snapshot carries, or none when it carries no
     /// choice, which leaves the current ones in force.
     pub fn from_snapshot(snapshot: &muru_proto::edge::v1::Snapshot) -> Option<Self> {
         let node = snapshot.access_log.as_ref()?;
+
         let hosts = snapshot
             .hosts
             .iter()
             .filter_map(|entry| {
                 let choice = entry.access_log.as_ref()?;
-                Some((entry.name.clone(), Choice::from_message(choice)))
+                let choice = Choice::from_message(choice, Reach::Operator, PathOf::Client);
+                Some((entry.name.clone(), choice))
             })
             .collect();
+
         let apps = snapshot
             .apps
             .iter()
             .filter_map(|entry| {
                 let choice = entry.access_log.as_ref()?;
-                Some((entry.app.clone(), Choice::from_message(choice)))
+                let choice = Choice::from_message(choice, Reach::Every, PathOf::Application);
+                Some((entry.app.clone(), choice))
             })
             .collect();
 
+        let mut filters = Levels {
+            node: crate::filters::from_messages(&snapshot.request_filters),
+            ..Levels::default()
+        };
+
+        for entry in &snapshot.apps {
+            filters.apps.entry(entry.app.clone()).or_default().insert(
+                entry.release.clone(),
+                Own {
+                    application: crate::filters::from_messages(&entry.request_filters),
+                    project: crate::filters::from_messages(&entry.project_request_filters),
+                },
+            );
+        }
+
         Some(Self {
-            node: Filter::from_message(node),
+            node: Node::from_message(node),
             hosts,
             apps,
-            overrides: snapshot
-                .access_log_overrides
-                .iter()
-                .map(Override::from_message)
-                .collect(),
+            filters,
         })
     }
 
@@ -496,69 +327,137 @@ impl Filters {
                 .values()
                 .any(|choice| choice.format == Some(Format::Combined))
     }
+}
 
-    /// What a record keeps of the query string: its virtual host's
-    /// choice, else the node's.
-    fn query(&self, record: &Record) -> Query {
-        self.hosts
-            .get(&record.virtual_host)
+/// The two lists of one level with their names resolved.
+struct Lists {
+    include: List,
+    exclude: List,
+}
+
+impl Lists {
+    fn new(set: &Set, include: &[Listed], exclude: &[Listed]) -> Self {
+        Self {
+            include: set.list(include),
+            exclude: set.list(exclude),
+        }
+    }
+}
+
+/// The lists that choose among the requests of one set of filters: the
+/// node's and the virtual hosts', whose names mean the same in every set,
+/// and the applications' whose releases have this one.
+struct Scope {
+    set: Arc<Set>,
+    node: Lists,
+    hosts: HashMap<String, Lists>,
+    apps: HashMap<String, Lists>,
+}
+
+impl Scope {
+    /// The scope of `set`, with the lists of the one application `app`,
+    /// or of all of them.
+    fn new(set: &Arc<Set>, choices: &Choices, app: Option<&str>) -> Self {
+        let lists = |choice: &Choice| Lists::new(set, &choice.include, &choice.exclude);
+
+        Self {
+            node: Lists::new(set, &choices.node.include, &choices.node.exclude),
+            hosts: choices
+                .hosts
+                .iter()
+                .map(|(name, choice)| (name.clone(), lists(choice)))
+                .collect(),
+            apps: choices
+                .apps
+                .iter()
+                .filter(|(name, _)| app.is_none_or(|app| app == name.as_str()))
+                .map(|(name, choice)| (name.clone(), lists(choice)))
+                .collect(),
+            set: Arc::clone(set),
+        }
+    }
+
+    /// Whether a record is written: when it matches the list of its
+    /// application, else its host's, else the node's, and nothing that
+    /// any of the three leaves out.
+    fn shows(&self, record: &Record, tried: &mut Tried<'_>) -> bool {
+        let levels = [
+            self.apps.get(&record.app),
+            self.hosts.get(&record.virtual_host),
+            Some(&self.node),
+        ];
+        let given = || levels.iter().flatten();
+
+        given()
+            .find(|lists| !lists.include.is_empty())
+            .is_none_or(|lists| lists.include.any(tried))
+            && !given().any(|lists| lists.exclude.any(tried))
+    }
+}
+
+/// The choices in force with the filters their lists name.
+struct InForce {
+    choices: Choices,
+    defined: Arc<Defined>,
+    /// The scope of every request whose release has no filters of its
+    /// own.
+    node: Scope,
+    /// By application, those of its releases that have.
+    releases: HashMap<String, HashMap<String, Scope>>,
+}
+
+impl InForce {
+    fn new(choices: Choices) -> Self {
+        let defined = Defined::new(&choices.filters);
+        let mut releases: HashMap<String, HashMap<String, Scope>> = HashMap::new();
+
+        for (app, release, set) in defined.every() {
+            if Arc::ptr_eq(set, defined.of_node()) {
+                continue;
+            }
+
+            releases
+                .entry(app.to_owned())
+                .or_default()
+                .insert(release.to_owned(), Scope::new(set, &choices, Some(app)));
+        }
+
+        Self {
+            node: Scope::new(defined.of_node(), &choices, None),
+            releases,
+            defined: Arc::new(defined),
+            choices,
+        }
+    }
+
+    /// The scope a record is judged in.
+    fn scope(&self, record: &Record) -> &Scope {
+        self.releases
+            .get(&record.app)
+            .and_then(|releases| releases.get(&record.release))
+            .unwrap_or(&self.node)
+    }
+
+    /// What the record of a request that `virtual_host` took keeps of the
+    /// query string: that host's choice, else the node's.
+    fn query(&self, virtual_host: &str) -> Query {
+        self.choices
+            .hosts
+            .get(virtual_host)
             .and_then(|choice| choice.query)
-            .unwrap_or(self.node.query)
+            .unwrap_or(self.choices.node.query)
     }
 
     /// How a record is written to a file, and to which: its virtual
     /// host's format and file, else the node's.
     fn target(&self, record: &Record) -> (Format, Option<Arc<Path>>) {
-        let host = self.hosts.get(&record.virtual_host);
+        let host = self.choices.hosts.get(&record.virtual_host);
+
         (
             host.and_then(|choice| choice.format)
-                .unwrap_or(self.node.format),
+                .unwrap_or(self.choices.node.format),
             host.and_then(|choice| choice.file.clone()),
         )
-    }
-
-    /// Whether a record is written: by the newest override in force that
-    /// covers it, else by the filter of its application over its host's
-    /// over the node's.
-    fn shows(&self, record: &Record) -> bool {
-        let host = self.hosts.get(&record.virtual_host);
-        let app = self.apps.get(&record.app);
-        let levels = [app, host];
-        let mode = levels
-            .iter()
-            .find_map(|level| level.and_then(|choice| choice.mode))
-            .unwrap_or(self.node.mode);
-        let slow = levels
-            .iter()
-            .find_map(|level| level.and_then(|choice| choice.slow))
-            .unwrap_or(self.node.slow);
-        let exclude = [
-            &self.node.exclude[..],
-            host.map_or(&[][..], |choice| &choice.exclude),
-            app.map_or(&[][..], |choice| &choice.exclude),
-        ];
-
-        if !self.overrides.is_empty() {
-            let now = SystemTime::now();
-            let path = record.path();
-            let covering = self
-                .overrides
-                .iter()
-                .rev()
-                .find(|change| change.in_force(now) && change.covers(&record.app, path));
-
-            if let Some(change) = covering {
-                let exclude = if change.paths.is_empty() {
-                    &exclude[..]
-                } else {
-                    &[]
-                };
-
-                return writes(change.mode, slow, exclude, record);
-            }
-        }
-
-        writes(mode, slow, &exclude, record)
     }
 }
 
@@ -568,14 +467,14 @@ pub struct Config {
     /// Where lines go.
     pub destination: Destination,
     /// Which records are written until a snapshot says otherwise.
-    pub filter: Filter,
+    pub node: Node,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             destination: Destination::Terminal,
-            filter: Filter::default(),
+            node: Node::default(),
         }
     }
 }
@@ -766,6 +665,9 @@ pub struct Record {
     /// The configured name of the virtual host that took the request,
     /// which chooses its filter, format and file; empty without one.
     pub virtual_host: String,
+    /// The name the request carried and that of the declared host its
+    /// virtual host is like, kept while a request filter asks for hosts.
+    pub names: Option<[Option<String>; 2]>,
     /// The request's Referer header, kept only while some record is
     /// written in the combined format.
     pub referer: Option<String>,
@@ -781,6 +683,10 @@ pub struct Record {
     pub method: String,
     /// The path with its query string.
     pub target: String,
+    /// The path the release sees, which its own rules are matched
+    /// against, when it is not the client's: a route strips part of it,
+    /// a rewrite rule gives another, or the request was sent on.
+    pub app_path: Option<String>,
     /// The HTTP version, for example HTTP/1.1.
     pub version: String,
     /// The name of the listener the request arrived on: its address,
@@ -1020,9 +926,56 @@ impl Drop for WebSocket {
     }
 }
 
+/// A target without its query string.
+fn path_of(target: &str) -> &str {
+    target.split('?').next().unwrap_or("")
+}
+
+/// The names a filter's hosts may give a request by, `names` being the
+/// one it carried and that of the declared host its virtual host is like
+/// where they are kept.
+fn hosts_of<'a>(
+    host: &'a str,
+    virtual_host: &'a str,
+    names: Option<&'a [Option<String>; 2]>,
+) -> [Option<&'a str>; 3] {
+    [
+        match names {
+            Some(names) => names[0].as_deref(),
+            None => Some(host),
+        },
+        Some(virtual_host).filter(|name| !name.is_empty()),
+        names.and_then(|names| names[1].as_deref()),
+    ]
+}
+
 impl Record {
     fn path(&self) -> &str {
-        self.target.split('?').next().unwrap_or("")
+        path_of(&self.target)
+    }
+
+    /// What a request filter reads of the record.
+    pub fn facts(&self) -> muru_common::filters::Facts<'_> {
+        let client_path = self.path();
+
+        // The total of a WebSocket closing is how long it was open.
+
+        let total = self.websocket.is_none().then_some(self.total);
+
+        muru_common::filters::Facts {
+            client_path,
+            app_path: self.app_path.as_deref().unwrap_or(client_path),
+            method: &self.method,
+            hosts: hosts_of(&self.host, &self.virtual_host, self.names.as_ref()),
+            virtual_host: &self.virtual_host,
+            client_class: &self.client_class,
+            app: &self.app,
+            group: &self.group,
+            status: Some(self.status),
+            reason: Some(&self.reason),
+            total,
+            websocket_close: self.websocket.as_ref().map(|end| end.close),
+        }
     }
 
     /// What the request waited in all (section 11.1): for a worker, for
@@ -1069,11 +1022,14 @@ pub struct Minute {
 /// last minute, the request metrics, and the configured output.
 pub struct AccessLog {
     destination: Destination,
-    /// Which records are written, swapped whole by `set_filters`.
-    filters: RwLock<Filters>,
-    /// Whether the filters write any record in the combined format, kept
+    /// Which records are written, swapped whole by `set_choices`.
+    in_force: RwLock<Arc<InForce>>,
+    /// Whether the choices write any record in the combined format, kept
     /// beside them so a request asks without taking their lock.
     agent: AtomicBool,
+    /// Whether a filter in force asks for the host of a request, kept
+    /// likewise.
+    hosts: AtomicBool,
     ring: Mutex<VecDeque<Record>>,
     minute: Mutex<[Bucket; MINUTE]>,
     metrics: Metrics,
@@ -1094,7 +1050,18 @@ pub struct AccessLog {
     /// Each record as it is kept, for the watchers of finished requests
     /// (section 11.12). A watcher that is behind by more than the
     /// channel holds is told how many it missed.
-    finished: tokio::sync::broadcast::Sender<Arc<Record>>,
+    finished: tokio::sync::broadcast::Sender<Arc<Finished>>,
+}
+
+/// A record as the watchers of finished requests get it.
+#[derive(Debug)]
+pub struct Finished {
+    /// The record.
+    pub record: Record,
+    /// The filters it is tried against: those in force when it finished.
+    pub set: Arc<Set>,
+    /// What the log and the watchers have found of it so far.
+    pub answers: Answers,
 }
 
 /// How many finished requests a watcher of them may be behind.
@@ -1162,7 +1129,9 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.log.metrics.finish(&self.live.app, &self.live.release);
+        self.log
+            .metrics
+            .finish(self.live.app(), self.live.release());
         self.log.live[shard(self.id)]
             .lock()
             .expect("live requests poisoned")
@@ -1176,22 +1145,79 @@ fn shard(id: u64) -> usize {
 }
 
 /// A request in flight: what was known when it arrived, and its progress.
-struct Live {
+pub(crate) struct Live {
     started: Instant,
     started_at: SystemTime,
-    request_id: String,
     client: IpAddr,
-    app: String,
-    release: String,
-    group: String,
-    method: String,
-    target: String,
+    texts: Texts,
+    /// Whether the application's path is not the client's.
+    has_app_path: bool,
+    names: Option<[Option<String>; 2]>,
     progress: Mutex<Progress>,
 }
 
+/// The texts of a request in flight, one after the other in a single
+/// allocation, since every request makes and frees them.
+struct Texts {
+    all: Box<str>,
+    /// Where each ends, by the number a [`Text`] has.
+    ends: [u32; 10],
+}
+
+/// A text of a request in flight, by its place among them.
+#[derive(Clone, Copy)]
+enum Text {
+    RequestId,
+    App,
+    Release,
+    Group,
+    Host,
+    VirtualHost,
+    ClientClass,
+    Method,
+    Target,
+    AppPath,
+}
+
+impl Texts {
+    fn of(record: &Record) -> Self {
+        // In the order of `Text`.
+
+        let texts: [&str; 10] = [
+            &record.request_id,
+            &record.app,
+            &record.release,
+            &record.group,
+            &record.host,
+            &record.virtual_host,
+            &record.client_class,
+            &record.method,
+            &record.target,
+            record.app_path.as_deref().unwrap_or(""),
+        ];
+        let mut all = String::with_capacity(texts.iter().map(|text| text.len()).sum());
+
+        let ends = texts.map(|text| {
+            all.push_str(text);
+            u32::try_from(all.len()).unwrap_or(u32::MAX)
+        });
+
+        Self {
+            all: all.into_boxed_str(),
+            ends,
+        }
+    }
+
+    fn get(&self, text: Text) -> &str {
+        let place = text as usize;
+        let from = place.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.all[from as usize..self.ends[place] as usize]
+    }
+}
+
 /// What the edge has learned of a request in flight since it arrived.
-#[derive(Clone, Copy, Default)]
-struct Progress {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
     /// A worker or a managed server has it; until then it is queued.
     running: bool,
     worker: Option<usize>,
@@ -1237,10 +1263,18 @@ pub struct LiveRequest {
     pub release: String,
     /// The worker group.
     pub group: String,
+    /// The virtual host that matched, else the host the client asked for.
+    pub host: String,
+    /// The configured name of the virtual host that took the request.
+    pub virtual_host: String,
+    /// The client class.
+    pub client_class: String,
     /// The HTTP method.
     pub method: String,
-    /// The path with its query string.
+    /// The path with what its record will keep of its query string.
     pub target: String,
+    /// The path the release sees, when it is not the client's.
+    pub app_path: Option<String>,
     /// When it arrived.
     pub started: SystemTime,
     /// How long ago.
@@ -1257,9 +1291,73 @@ pub struct LiveRequest {
 }
 
 impl Live {
-    fn listed(&self, now: Instant) -> LiveRequest {
-        let progress = *self.progress.lock().expect("live request poisoned");
+    /// The request identifier.
+    pub(crate) fn request_id(&self) -> &str {
+        self.texts.get(Text::RequestId)
+    }
 
+    /// The application.
+    pub(crate) fn app(&self) -> &str {
+        self.texts.get(Text::App)
+    }
+
+    /// The release.
+    pub(crate) fn release(&self) -> &str {
+        self.texts.get(Text::Release)
+    }
+
+    /// The worker group.
+    pub(crate) fn group(&self) -> &str {
+        self.texts.get(Text::Group)
+    }
+
+    /// The configured name of the virtual host that took it.
+    pub(crate) fn virtual_host(&self) -> &str {
+        self.texts.get(Text::VirtualHost)
+    }
+
+    /// The path the release sees, when it is not the client's.
+    fn app_path(&self) -> Option<&str> {
+        self.has_app_path.then(|| self.texts.get(Text::AppPath))
+    }
+
+    /// What the edge has learned of it so far.
+    pub(crate) fn progress(&self) -> Progress {
+        *self.progress.lock().expect("live request poisoned")
+    }
+
+    /// How long it has been in flight.
+    pub(crate) fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
+    /// What a request filter reads of it: its age in place of its time,
+    /// and nothing of a response it does not have.
+    pub(crate) fn facts(&self, age: Duration) -> muru_common::filters::Facts<'_> {
+        let client_path = path_of(self.texts.get(Text::Target));
+
+        muru_common::filters::Facts {
+            client_path,
+            app_path: self.app_path().unwrap_or(client_path),
+            method: self.texts.get(Text::Method),
+            hosts: hosts_of(
+                self.texts.get(Text::Host),
+                self.texts.get(Text::VirtualHost),
+                self.names.as_ref(),
+            ),
+            virtual_host: self.texts.get(Text::VirtualHost),
+            client_class: self.texts.get(Text::ClientClass),
+            app: self.texts.get(Text::App),
+            group: self.texts.get(Text::Group),
+            status: None,
+            reason: None,
+            total: Some(age),
+            websocket_close: None,
+        }
+    }
+
+    /// It as a listing has it, with `query` of its query string.
+    pub(crate) fn listed(&self, progress: Progress, age: Duration, query: Query) -> LiveRequest {
         let kind = match (progress.kind, progress.streaming) {
             (Kind::Wsgi, false) => "wsgi",
             (Kind::Wsgi, true) => "wsgi streaming",
@@ -1272,15 +1370,19 @@ impl Live {
         };
 
         LiveRequest {
-            request_id: self.request_id.clone(),
+            request_id: self.texts.get(Text::RequestId).to_owned(),
             client: self.client,
-            app: self.app.clone(),
-            release: self.release.clone(),
-            group: self.group.clone(),
-            method: self.method.clone(),
-            target: self.target.clone(),
+            app: self.texts.get(Text::App).to_owned(),
+            release: self.texts.get(Text::Release).to_owned(),
+            group: self.texts.get(Text::Group).to_owned(),
+            host: self.texts.get(Text::Host).to_owned(),
+            virtual_host: self.texts.get(Text::VirtualHost).to_owned(),
+            client_class: self.texts.get(Text::ClientClass).to_owned(),
+            method: self.texts.get(Text::Method).to_owned(),
+            target: query.apply(self.texts.get(Text::Target)),
+            app_path: self.app_path().map(str::to_owned),
             started: self.started_at,
-            age: now.saturating_duration_since(self.started),
+            age,
             running: progress.running,
             kind: kind.to_owned(),
             worker: progress.worker,
@@ -1328,8 +1430,9 @@ impl AccessLog {
 
         Ok(Self {
             destination: config.destination,
-            agent: AtomicBool::new(config.filter.format == Format::Combined),
-            filters: RwLock::new(Filters::node(config.filter)),
+            agent: AtomicBool::new(config.node.format == Format::Combined),
+            hosts: AtomicBool::new(false),
+            in_force: RwLock::new(Arc::new(InForce::new(Choices::node(config.node)))),
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             minute: Mutex::new([Bucket::default(); MINUTE]),
             metrics,
@@ -1346,28 +1449,41 @@ impl AccessLog {
         })
     }
 
-    /// The filters in force.
-    pub fn filters(&self) -> Filters {
-        self.filters
-            .read()
-            .expect("access log filters poisoned")
-            .clone()
+    fn in_force(&self) -> Arc<InForce> {
+        Arc::clone(&self.in_force.read().expect("access log choices poisoned"))
     }
 
-    /// Put new filters in force: every record completed from now on is
+    /// The choices in force.
+    pub fn choices(&self) -> Choices {
+        self.in_force().choices.clone()
+    }
+
+    /// Put new choices in force: every record completed from now on is
     /// written by them.
-    pub fn set_filters(&self, filters: Filters) {
-        self.agent.store(filters.wants_agent(), Ordering::Relaxed);
-        *self.filters.write().expect("access log filters poisoned") = filters;
+    pub fn set_choices(&self, choices: Choices) {
+        // Every snapshot carries them, and most change something else.
+
+        if self.in_force().choices == choices {
+            return;
+        }
+
+        self.agent.store(choices.wants_agent(), Ordering::Relaxed);
+        let in_force = Arc::new(InForce::new(choices));
+        self.hosts
+            .store(in_force.defined.asks_hosts(), Ordering::Relaxed);
+        *self.in_force.write().expect("access log choices poisoned") = in_force;
     }
 
-    /// Change the filters in force in place, as one step, and return
-    /// what `change` does.
-    pub fn update_filters<T>(&self, change: impl FnOnce(&mut Filters) -> T) -> T {
-        let mut filters = self.filters.write().expect("access log filters poisoned");
-        let answer = change(&mut filters);
-        self.agent.store(filters.wants_agent(), Ordering::Relaxed);
-        answer
+    /// The request filters in force. Another value is another set of
+    /// definitions, or of releases that are served.
+    pub fn defined(&self) -> Arc<Defined> {
+        Arc::clone(&self.in_force().defined)
+    }
+
+    /// Whether the names a request may be asked for by are kept for its
+    /// record: only while a filter in force asks for hosts.
+    pub fn wants_hosts(&self) -> bool {
+        self.hosts.load(Ordering::Relaxed)
     }
 
     /// Whether a request's referrer and user agent are kept for its
@@ -1390,13 +1506,10 @@ impl AccessLog {
         let live = Arc::new(Live {
             started: Instant::now(),
             started_at: record.started,
-            request_id: record.request_id.clone(),
             client: record.client,
-            app: record.app.clone(),
-            release: record.release.clone(),
-            group: record.group.clone(),
-            method: record.method.clone(),
-            target: record.target.clone(),
+            texts: Texts::of(record),
+            has_app_path: record.app_path.is_some(),
+            names: record.names.clone(),
             progress: Mutex::new(Progress::default()),
         });
         self.live[shard(id)]
@@ -1410,23 +1523,48 @@ impl AccessLog {
         }
     }
 
-    /// The requests in flight now, the oldest first (section 11.7).
+    /// The requests in flight now, the oldest first (section 11.7), each
+    /// with what its record will keep of its query string.
     pub fn requests(&self) -> Vec<LiveRequest> {
         let now = Instant::now();
+        let in_force = self.in_force();
         let mut requests: Vec<LiveRequest> = self
-            .live
+            .live_since(now, Duration::ZERO)
             .iter()
-            .flat_map(|shard| {
-                shard
-                    .lock()
-                    .expect("live requests poisoned")
-                    .values()
-                    .map(|live| live.listed(now))
-                    .collect::<Vec<_>>()
+            .map(|(_, live)| {
+                let query = in_force.query(live.virtual_host());
+                live.listed(live.progress(), live.age(now), query)
             })
             .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.age));
         requests
+    }
+
+    /// The requests that have been in flight for `least` by `now`, each
+    /// with its number, in the order they arrived. A map is held for no
+    /// longer than it takes to test the ages of what it has.
+    pub(crate) fn live_since(&self, now: Instant, least: Duration) -> Vec<(u64, Arc<Live>)> {
+        let mut found = Vec::new();
+
+        for shard in &self.live {
+            found.extend(
+                shard
+                    .lock()
+                    .expect("live requests poisoned")
+                    .iter()
+                    .filter(|(_, live)| live.age(now) >= least)
+                    .map(|(id, live)| (*id, Arc::clone(live))),
+            );
+        }
+
+        found.sort_unstable_by_key(|(id, _)| *id);
+        found
+    }
+
+    /// What the record of a request that `virtual_host` took will keep
+    /// of its query string, as the log is set now.
+    pub(crate) fn query_of(&self, virtual_host: &str) -> Query {
+        self.in_force().query(virtual_host)
     }
 
     /// Count a redirect hop (section 4.10) in the metrics of the
@@ -1450,11 +1588,8 @@ impl AccessLog {
         // the record itself, so what is written, followed and kept in
         // memory are alike.
 
-        let query = self
-            .filters
-            .read()
-            .expect("access log filters poisoned")
-            .query(&record);
+        let in_force = self.in_force();
+        let query = in_force.query(&record.virtual_host);
 
         if query != Query::Keep {
             record.target = query.apply(&record.target);
@@ -1468,12 +1603,26 @@ impl AccessLog {
         // record, whatever the log itself shows; with none, this is one
         // check and nothing is sent.
 
+        // They begin with what the log found of the request, so that a
+        // filter both ask for is tried once.
+
+        let scope = in_force.scope(&record);
+        let mut tried = Tried::new(&scope.set, record.facts());
+        let shows = self.destination != Destination::Off && scope.shows(&record, &mut tried);
+
         if self.is_watched() {
-            let _ = self.finished.send(Arc::new(record.clone()));
+            let answers = Answers::default();
+            answers.learn(&tried);
+
+            let _ = self.finished.send(Arc::new(Finished {
+                record: record.clone(),
+                set: Arc::clone(&scope.set),
+                answers,
+            }));
         }
 
-        if self.shows(&record) {
-            self.write(&record);
+        if shows {
+            self.write(&record, &in_force);
         }
 
         // A follower that is behind by more than the channel holds skips
@@ -1483,13 +1632,16 @@ impl AccessLog {
             let _ = self.lines.send(json_line(&record));
         }
 
-        let mut ring = self.ring.lock().expect("access log ring poisoned");
+        // What the ring lets go of is freed once its lock is released,
+        // since every request that finishes takes it.
 
-        if ring.len() == RING_CAPACITY {
-            ring.pop_front();
-        }
-
-        ring.push_back(record);
+        let oldest = {
+            let mut ring = self.ring.lock().expect("access log ring poisoned");
+            let oldest = (ring.len() == RING_CAPACITY).then(|| ring.pop_front());
+            ring.push_back(record);
+            oldest
+        };
+        drop(oldest);
     }
 
     /// A WebSocket's handshake, already recorded as its request, was
@@ -1665,7 +1817,7 @@ impl AccessLog {
     /// Every record from now on as it is kept, a request's when it
     /// finishes and a WebSocket's second when it closes, with what the access
     /// log's setting keeps of its query string (section 11.12).
-    pub fn watch(&self) -> tokio::sync::broadcast::Receiver<Arc<Record>> {
+    pub fn watch(&self) -> tokio::sync::broadcast::Receiver<Arc<Finished>> {
         self.finished.subscribe()
     }
 
@@ -1680,20 +1832,9 @@ impl AccessLog {
         ring.iter().rev().take(limit).rev().cloned().collect()
     }
 
-    fn shows(&self, record: &Record) -> bool {
-        if self.destination == Destination::Off {
-            return false;
-        }
-
-        self.filters
-            .read()
-            .expect("access log filters poisoned")
-            .shows(record)
-    }
-
     /// Queue a record's line for the writer, or drop and count it when
     /// the writer is too far behind (section 11.2).
-    fn write(&self, record: &Record) {
+    fn write(&self, record: &Record, in_force: &InForce) {
         let Some(writer) = &self.writer else {
             return;
         };
@@ -1709,11 +1850,7 @@ impl AccessLog {
                 // one line a request, so a WebSocket's closing record
                 // is left to its handshake's line.
 
-                let (format, file) = self
-                    .filters
-                    .read()
-                    .expect("access log filters poisoned")
-                    .target(record);
+                let (format, file) = in_force.target(record);
 
                 match format {
                     Format::Json => (json_line(record), file),
@@ -1900,22 +2037,6 @@ fn write_others(others: &mut HashMap<Arc<Path>, Other>) {
 
         other.batch.clear();
     }
-}
-
-/// Whether a path matches a pattern where `*` matches any run of characters
-/// and `?` exactly one.
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    fn step(pattern: &[char], path: &[char]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some(('*', rest)) => (0..=path.len()).any(|skip| step(rest, &path[skip..])),
-            Some(('?', rest)) => !path.is_empty() && step(rest, &path[1..]),
-            Some((literal, rest)) => path.first() == Some(literal) && step(rest, &path[1..]),
-        }
-    }
-    let pattern: Vec<char> = pattern.chars().collect();
-    let path: Vec<char> = path.chars().collect();
-    step(&pattern, &path)
 }
 
 /// The group and mount name left out of the compact form.
@@ -2587,18 +2708,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn globs() {
-        assert!(glob_matches("/static/*", "/static/app.css"));
-        assert!(glob_matches("/static/*", "/static/"));
-        assert!(!glob_matches("/static/*", "/other"));
-        assert!(glob_matches("*.png", "/images/logo.png"));
-        assert!(glob_matches("/healthz", "/healthz"));
-        assert!(!glob_matches("/healthz", "/healthz/x"));
-        assert!(glob_matches("/item/?", "/item/7"));
-        assert!(!glob_matches("/item/?", "/item/77"));
-    }
-
-    #[test]
     fn dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_000), (2022, 1, 8));
@@ -2627,6 +2736,7 @@ pub(crate) mod tests {
             release: String::new(),
             host: String::new(),
             virtual_host: String::new(),
+            names: None,
             referer: None,
             user_agent: None,
             group: DEFAULT.to_owned(),
@@ -2634,6 +2744,7 @@ pub(crate) mod tests {
             snapshot: 0,
             method: "GET".to_owned(),
             target: target.to_owned(),
+            app_path: None,
             version: "HTTP/1.1".to_owned(),
             listener: "127.0.0.1:8080".to_owned(),
             status,
@@ -2659,111 +2770,223 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn errors_mode_shows_failures_and_slow_requests() {
-        let log = AccessLog::new(Config {
-            destination: Destination::Terminal,
-            filter: Filter {
-                mode: Mode::Errors,
-                slow: Duration::from_millis(500),
-                exclude: vec!["/health*".to_owned()],
-                format: Format::Json,
-                query: Query::Keep,
-            },
+    /// A list of the node or a virtual host, or of an application.
+    fn node_list(texts: &[&str]) -> Vec<Listed> {
+        let texts: Vec<String> = texts.iter().map(|&text| text.to_owned()).collect();
+        listed(&texts, Reach::Operator, PathOf::Client)
+    }
+
+    fn app_list(texts: &[&str]) -> Vec<Listed> {
+        let texts: Vec<String> = texts.iter().map(|&text| text.to_owned()).collect();
+        listed(&texts, Reach::Every, PathOf::Application)
+    }
+
+    pub(crate) fn writing_nothing() -> Choices {
+        Choices::node(Node {
+            include: node_list(&["none"]),
+            ..Node::default()
         })
-        .expect("no file to open");
-        let quick = Duration::from_millis(10);
-        let slow = Duration::from_millis(900);
-        assert!(!log.shows(&record("", 200, "/", quick)));
-        assert!(log.shows(&record("", 500, "/", quick)));
-        assert!(log.shows(&record("", 200, "/", slow)));
-        assert!(!log.shows(&record("", 500, "/healthz?x=1", slow)));
+    }
+
+    fn shows(choices: &Choices, record: &Record) -> bool {
+        let in_force = InForce::new(choices.clone());
+        let scope = in_force.scope(record);
+        scope.shows(record, &mut Tried::new(&scope.set, record.facts()))
     }
 
     #[test]
-    fn filters_are_swapped_whole_and_an_application_may_have_its_own() {
+    fn errors_and_slow_requests_are_written_together_or_apart() {
+        let quick = Duration::from_millis(10);
+        let slow = Duration::from_millis(900);
+
+        let choice = |include: &[&str]| {
+            Choices::node(Node {
+                include: node_list(include),
+                exclude: node_list(&["path:/healthz"]),
+                ..Node::default()
+            })
+        };
+
+        let closed = |close: &'static str| Record {
+            websocket: Some(WebSocketEnd {
+                by: "client",
+                code: 1000,
+                close,
+                received: 0,
+                sent: 0,
+                received_bytes: 0,
+            }),
+            ..record("", 101, "/", slow)
+        };
+
+        let both = choice(&["errors", "slow:500ms"]);
+        assert!(!shows(&both, &record("", 200, "/", quick)));
+        assert!(shows(&both, &record("", 500, "/", quick)));
+        assert!(shows(&both, &record("", 404, "/", quick)));
+        assert!(shows(&both, &record("", 200, "/", slow)));
+        assert!(!shows(&both, &record("", 500, "/healthz?x=1", slow)));
+        assert!(!shows(&both, &record("", 500, "/healthz/deep", slow)));
+        assert!(shows(&both, &record("", 500, "/healthzz", slow)));
+        assert!(!shows(&both, &closed("normal")));
+        assert!(!shows(&both, &closed("going_away")));
+        assert!(shows(&both, &closed("abnormal")));
+
+        assert!(!shows(&choice(&["errors"]), &record("", 200, "/", slow)));
+        assert!(!shows(
+            &choice(&["slow:500ms"]),
+            &record("", 500, "/", quick)
+        ));
+        assert!(!shows(&choice(&["bots"]), &record("", 500, "/", slow)));
+        assert!(shows(&choice(&["all"]), &record("", 200, "/", quick)));
+        assert!(shows(&choice(&[]), &record("", 200, "/", quick)));
+        assert!(!shows(&choice(&["none"]), &record("", 500, "/", slow)));
+    }
+
+    #[test]
+    fn a_list_names_the_filters_that_are_defined() {
+        use muru_common::filters::Filter;
+
+        let quick = Duration::from_millis(10);
+        let mut choices = Choices::node(Node::default());
+        choices.node.exclude = node_list(&["probes", "ours"]);
+
+        choices.filters.node = vec![
+            Filter {
+                name: "probes".to_owned(),
+                paths: vec![muru_common::patterns::Pattern::parse("/healthz").expect("a pattern")],
+                ..Filter::default()
+            },
+            Filter {
+                name: "ours".to_owned(),
+                hosts: vec!["intranet.example.com".to_owned()],
+                ..Filter::default()
+            },
+        ];
+
+        assert!(!shows(&choices, &record("", 200, "/healthz/db", quick)));
+        assert!(shows(&choices, &record("", 200, "/health", quick)));
+
+        // A host is the one the request carried, its virtual host's name
+        // or that of the host its virtual host is like.
+
+        let from = |carried: &str, like: Option<&str>| Record {
+            host: "shown.example.com".to_owned(),
+            virtual_host: "main".to_owned(),
+            names: Some([Some(carried.to_owned()), like.map(str::to_owned)]),
+            ..record("", 200, "/", quick)
+        };
+        assert!(!shows(&choices, &from("intranet.example.com", None)));
+        assert!(!shows(
+            &choices,
+            &from("shop.localhost", Some("intranet.example.com"))
+        ));
+        assert!(shows(&choices, &from("shown.example.com", None)));
+
+        // What a request carried is kept only while a filter asks for it.
+
+        let log = AccessLog::new(Config::default()).expect("no file to open");
+        assert!(!log.wants_hosts());
+        log.set_choices(choices);
+        assert!(log.wants_hosts());
+        log.set_choices(Choices::node(Node::default()));
+        assert!(!log.wants_hosts());
+    }
+
+    #[test]
+    fn choices_are_swapped_whole_and_an_application_may_have_its_own() {
         let log = AccessLog::new(Config::default()).expect("no file to open");
         let quick = Duration::from_millis(10);
-        assert!(log.shows(&record("shop", 200, "/", quick)));
+        assert!(shows(&log.choices(), &record("shop", 200, "/", quick)));
 
-        // The node's filter turns lines off, and one application keeps
-        // its errors.
+        // The node writes nothing, and one application keeps its errors.
 
         let errors = Choice {
-            mode: Some(Mode::Errors),
+            include: app_list(&["errors"]),
             ..Choice::default()
         };
-        let mut filters = Filters::node(Filter {
-            mode: Mode::Off,
-            ..Filter::default()
-        });
-        filters.apps.insert("shop".to_owned(), errors.clone());
-        log.set_filters(filters.clone());
-        assert_eq!(log.filters(), filters);
-        assert!(!log.shows(&record("blog", 500, "/", quick)));
-        assert!(!log.shows(&record("shop", 200, "/", quick)));
-        assert!(log.shows(&record("shop", 500, "/", quick)));
+        let mut choices = writing_nothing();
+        choices.apps.insert("shop".to_owned(), errors.clone());
+        log.set_choices(choices.clone());
+        assert_eq!(log.choices(), choices);
+        assert!(!shows(&choices, &record("blog", 500, "/", quick)));
+        assert!(!shows(&choices, &record("shop", 200, "/", quick)));
+        assert!(shows(&choices, &record("shop", 500, "/", quick)));
 
-        // A virtual host chooses for its requests, key by key over the
-        // node's, and an application's own choice is laid over its
-        // host's. The paths each level leaves out add up.
+        // A virtual host's list takes the place of the node's, and an
+        // application's that of its host's. What each leaves out adds up,
+        // an application's paths being the ones it sees.
 
         let on = |host: &str, app: &str, status: u16, target: &str, total: Duration| Record {
             virtual_host: host.to_owned(),
+            app_path: target.strip_prefix("/mounted").map(str::to_owned),
             ..record(app, status, target, total)
         };
         let three = Duration::from_secs(3);
-        let mut layered = Filters::node(Filter {
-            exclude: vec!["/healthz".to_owned()],
-            ..Filter::default()
+        let mut layered = Choices::node(Node {
+            exclude: node_list(&["path:/healthz"]),
+            ..Node::default()
         });
         layered.hosts.insert(
             "intranet".to_owned(),
             Choice {
-                mode: Some(Mode::Errors),
-                slow: Some(Duration::from_secs(2)),
-                exclude: vec!["/static/*".to_owned()],
+                include: node_list(&["errors", "slow:2s"]),
+                exclude: node_list(&["path:/static"]),
                 ..Choice::default()
             },
         );
         layered.apps.insert(
             "reports".to_owned(),
             Choice {
-                slow: Some(Duration::from_secs(5)),
-                exclude: vec!["/poll".to_owned()],
+                exclude: app_list(&["path:/poll"]),
                 ..Choice::default()
             },
         );
         layered.apps.insert(
             "wiki".to_owned(),
             Choice {
-                mode: Some(Mode::On),
+                include: app_list(&["all"]),
                 ..Choice::default()
             },
         );
-        log.set_filters(layered.clone());
-        assert!(log.shows(&on("shop", "shop", 200, "/", quick)));
-        assert!(!log.shows(&on("intranet", "home", 200, "/", quick)));
-        assert!(log.shows(&on("intranet", "home", 500, "/", quick)));
-        assert!(log.shows(&on("intranet", "home", 200, "/", three)));
-        assert!(!log.shows(&on("intranet", "reports", 200, "/", three)));
-        assert!(log.shows(&on("intranet", "wiki", 200, "/", quick)));
-        assert!(!log.shows(&on("intranet", "home", 500, "/static/a.css", quick)));
-        assert!(!log.shows(&on("intranet", "reports", 500, "/poll", quick)));
-        assert!(!log.shows(&on("intranet", "wiki", 200, "/healthz", quick)));
-        assert!(log.shows(&on("shop", "shop", 200, "/static/a.css", quick)));
-        log.set_filters(filters.clone());
+        let shown = |record: Record| shows(&layered, &record);
+        assert!(shown(on("shop", "shop", 200, "/", quick)));
+        assert!(!shown(on("intranet", "home", 200, "/", quick)));
+        assert!(shown(on("intranet", "home", 500, "/", quick)));
+        assert!(shown(on("intranet", "home", 200, "/", three)));
+        assert!(shown(on("intranet", "reports", 200, "/", three)));
+        assert!(shown(on("intranet", "wiki", 200, "/", quick)));
+        assert!(!shown(on("intranet", "home", 500, "/static/a.css", quick)));
+        assert!(!shown(on("intranet", "reports", 500, "/poll", quick)));
+        assert!(!shown(on(
+            "intranet",
+            "reports",
+            500,
+            "/mounted/poll",
+            quick
+        )));
+        assert!(shown(on("intranet", "home", 500, "/mounted/static", quick)));
+        assert!(!shown(on("intranet", "wiki", 200, "/healthz", quick)));
+        assert!(shown(on("shop", "shop", 200, "/static/a.css", quick)));
 
         // A snapshot carries the same, and one without a choice changes
         // nothing.
 
+        choices.filters.node = vec![muru_common::filters::Filter {
+            name: "missing-pages".to_owned(),
+            status: vec![404..=404, 410..=410],
+            ..Default::default()
+        }];
+
         let snapshot = muru_proto::edge::v1::Snapshot {
-            access_log: Some(filters.node.to_message()),
+            access_log: Some(choices.node.to_message()),
             apps: vec![muru_proto::edge::v1::AppWorkers {
                 app: "shop".to_owned(),
                 access_log: Some(errors.to_message()),
+                request_filters: crate::filters::to_messages(&choices.filters.node),
+                project_request_filters: crate::filters::to_messages(&choices.filters.node),
                 ..Default::default()
             }],
+            request_filters: crate::filters::to_messages(&choices.filters.node),
             hosts: vec![muru_proto::edge::v1::Host {
                 name: "intranet".to_owned(),
                 access_log: Some(layered.hosts["intranet"].to_message()),
@@ -2771,12 +2994,24 @@ pub(crate) mod tests {
             }],
             ..Default::default()
         };
-        filters
+        choices
             .hosts
             .insert("intranet".to_owned(), layered.hosts["intranet"].clone());
-        assert_eq!(Filters::from_snapshot(&snapshot), Some(filters));
+
+        // A release is known by its workers' entry, which has the filters
+        // for its requests alone.
+
+        let own = Own {
+            application: choices.filters.node.clone(),
+            project: choices.filters.node.clone(),
+        };
+        choices
+            .filters
+            .apps
+            .insert("shop".to_owned(), [(String::new(), own)].into());
+        assert_eq!(Choices::from_snapshot(&snapshot), Some(choices));
         assert_eq!(
-            Filters::from_snapshot(&muru_proto::edge::v1::Snapshot::default()),
+            Choices::from_snapshot(&muru_proto::edge::v1::Snapshot::default()),
             None
         );
     }
@@ -2818,16 +3053,16 @@ pub(crate) mod tests {
         let node = directory.join("access.log");
         let log = AccessLog::new(Config {
             destination: Destination::File(node.clone()),
-            filter: Filter::default(),
+            node: Node::default(),
         })
         .expect("log");
 
         // The node masks; each host that says otherwise replaces it, in
         // the format it writes.
 
-        let mut filters = Filters::node(Filter {
+        let mut choices = Choices::node(Node {
             query: Query::Mask,
-            ..Filter::default()
+            ..Node::default()
         });
 
         for (host, format, query) in [
@@ -2837,7 +3072,7 @@ pub(crate) mod tests {
             ("combined-masked", Format::Combined, None),
             ("combined-dropped", Format::Combined, Some(Query::Drop)),
         ] {
-            filters.hosts.insert(
+            choices.hosts.insert(
                 host.to_owned(),
                 Choice {
                     format: Some(format),
@@ -2847,7 +3082,7 @@ pub(crate) mod tests {
             );
         }
 
-        log.set_filters(filters);
+        log.set_choices(choices);
 
         let target = "/books?token=abc&page=2";
         let on = |host: &str| Record {
@@ -2934,13 +3169,13 @@ pub(crate) mod tests {
         let shop = directory.join("shop.log");
         let log = AccessLog::new(Config {
             destination: Destination::File(node.clone()),
-            filter: Filter::default(),
+            node: Node::default(),
         })
         .expect("log");
         assert!(!log.wants_agent());
 
-        let mut filters = Filters::node(Filter::default());
-        filters.hosts.insert(
+        let mut choices = Choices::node(Node::default());
+        choices.hosts.insert(
             "shop".to_owned(),
             Choice {
                 format: Some(Format::Combined),
@@ -2948,14 +3183,14 @@ pub(crate) mod tests {
                 ..Choice::default()
             },
         );
-        filters.hosts.insert(
+        choices.hosts.insert(
             "blog".to_owned(),
             Choice {
                 format: Some(Format::Combined),
                 ..Choice::default()
             },
         );
-        log.set_filters(filters);
+        log.set_choices(choices);
         assert!(log.wants_agent());
 
         let on = |host: &str, target: &str| Record {
@@ -3015,7 +3250,7 @@ pub(crate) mod tests {
         };
         let config = Config {
             destination: Destination::File(path.clone()),
-            filter: Filter::default(),
+            node: Node::default(),
         };
         let log = AccessLog::with_output(config, Some(held)).expect("log");
 
@@ -3046,75 +3281,5 @@ pub(crate) mod tests {
         let written = std::fs::read_to_string(&path).expect("log").lines().count();
         assert_eq!(written + dropped, total);
         let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn the_newest_override_in_force_that_covers_a_record_decides() {
-        let log = AccessLog::new(Config {
-            destination: Destination::Terminal,
-            filter: Filter {
-                mode: Mode::Errors,
-                exclude: vec!["/api/health".to_owned()],
-                ..Filter::default()
-            },
-        })
-        .expect("no file to open");
-        let quick = Duration::from_millis(10);
-        let later = SystemTime::now() + Duration::from_secs(60);
-        let mut filters = log.filters();
-
-        // Every request of shop's API, the excluded probe among them,
-        // and nothing at all of blog's for a while; then a change that
-        // has already ended, which is ignored.
-
-        filters.overrides = vec![
-            Override {
-                mode: Mode::On,
-                app: "shop".to_owned(),
-                paths: vec!["/api/*".to_owned()],
-                until: later,
-            },
-            Override {
-                mode: Mode::Off,
-                app: "blog".to_owned(),
-                paths: Vec::new(),
-                until: later,
-            },
-            Override {
-                mode: Mode::Off,
-                app: String::new(),
-                paths: Vec::new(),
-                until: SystemTime::now() - Duration::from_secs(1),
-            },
-        ];
-        log.set_filters(filters.clone());
-        assert!(log.shows(&record("shop", 200, "/api/items", quick)));
-        assert!(log.shows(&record("shop", 200, "/api/health", quick)));
-        assert!(!log.shows(&record("shop", 200, "/home", quick)));
-        assert!(log.shows(&record("shop", 500, "/home", quick)));
-        assert!(!log.shows(&record("blog", 500, "/", quick)));
-
-        // The newest decides where two cover a record.
-
-        filters.overrides.push(Override {
-            mode: Mode::Errors,
-            app: String::new(),
-            paths: vec!["/api/*".to_owned()],
-            until: later,
-        });
-        log.set_filters(filters.clone());
-        assert!(!log.shows(&record("shop", 200, "/api/items", quick)));
-
-        assert_eq!(
-            filters.overrides[0].describe(),
-            "every request of shop to /api/*"
-        );
-        assert!(Override::requested("loud", "", &[], Duration::from_secs(1)).is_err());
-        assert!(Override::requested("on", "", &[], Duration::ZERO).is_err());
-
-        let message = filters.overrides[0].to_message();
-        assert_eq!(message.mode, "on");
-        let back = Override::from_message(&message);
-        assert_eq!(back.until_unix_ms(), filters.overrides[0].until_unix_ms());
     }
 }

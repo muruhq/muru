@@ -9,7 +9,9 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use muru_config::{ClientClass, Host as VirtualHost, Overlay, RateLimit, Route, Service, Upstream};
+use muru_config::{
+    ClientClass, Host as VirtualHost, Overlay, RateLimit, RequestFilter, Route, Service, Upstream,
+};
 
 use crate::model::{
     App, CommandRun, Event, OverlayState, Release, ReleaseSpec, ReleaseState, Rollout, RunRecord,
@@ -157,6 +159,11 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     spec TEXT NOT NULL,
     resource_version INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS request_filters (
+    name TEXT PRIMARY KEY,
+    spec TEXT NOT NULL,
+    resource_version INTEGER NOT NULL DEFAULT 1
+);
 DROP TABLE IF EXISTS command_runs;
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,7 +279,7 @@ impl Default for EventRetention {
 }
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop the oldest beyond `max_count`, which is at least 1,
@@ -384,7 +391,8 @@ impl Store {
         // here. Version 30 has what the node remembers of itself by name
         // (issue 1202), the version of the daemon that last ran first,
         // and what the lock of each build on a uv cache named (issue
-        // 1257).
+        // 1257), and version 31 the request filters of applied files
+        // (issue 1422).
 
         let version: Option<i64> = connection
             .query_row("SELECT version FROM schema LIMIT 1", [], |row| row.get(0))
@@ -1587,6 +1595,32 @@ impl Store {
     /// Remove a client class.
     pub fn delete_client_class(&self, name: &str) -> Result<(), StoreError> {
         self.with(|connection| Writes { connection }.delete_client_class(name))
+    }
+
+    /// The request filters of applied files, by name (section 11.2).
+    pub fn request_filters(&self) -> Result<Vec<RequestFilter>, StoreError> {
+        self.with(|connection| {
+            let mut statement =
+                connection.prepare("SELECT spec FROM request_filters ORDER BY name")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            let mut filters = Vec::new();
+
+            for row in rows {
+                filters.push(decode(&row?)?);
+            }
+
+            Ok(filters)
+        })
+    }
+
+    /// Create or replace a request filter.
+    pub fn put_request_filter(&self, filter: &RequestFilter) -> Result<(), StoreError> {
+        self.with(|connection| Writes { connection }.put_request_filter(filter))
+    }
+
+    /// Remove a request filter.
+    pub fn delete_request_filter(&self, name: &str) -> Result<(), StoreError> {
+        self.with(|connection| Writes { connection }.delete_request_filter(name))
     }
 
     /// The rate limits of applied files, by name (section 4.15).
@@ -3131,6 +3165,26 @@ impl Writes<'_> {
         Ok(())
     }
 
+    /// Create or replace a request filter.
+    pub fn put_request_filter(&self, filter: &RequestFilter) -> Result<(), StoreError> {
+        let encoded =
+            toml::to_string(filter).map_err(|error| StoreError::Decode(error.to_string()))?;
+        self.connection.execute(
+            "INSERT INTO request_filters (name, spec) VALUES (?1, ?2) \
+                 ON CONFLICT(name) DO UPDATE SET spec = excluded.spec, \
+                 resource_version = resource_version + 1",
+            params![filter.name, encoded],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a request filter.
+    pub fn delete_request_filter(&self, name: &str) -> Result<(), StoreError> {
+        self.connection
+            .execute("DELETE FROM request_filters WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
     /// Create or replace a rate limit.
     pub fn put_rate_limit(&self, name: &str, limit: &RateLimit) -> Result<(), StoreError> {
         let encoded =
@@ -3300,6 +3354,7 @@ pub(crate) mod tests {
             requests: Vec::new(),
             rewrite: Vec::new(),
             client_classes: Vec::new(),
+            request_filters: Vec::new(),
             logging: Default::default(),
             max_requests: None,
             max_lifetime_ms: None,

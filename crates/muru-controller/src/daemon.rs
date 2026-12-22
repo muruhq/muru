@@ -458,8 +458,12 @@ pub struct Reloaded {
     /// started with, which a restart applies (issue 940).
     pub stale: Vec<String>,
     /// What the change to the node's client classes did to the
-    /// applications (issue 1424).
+    /// applications (issue 1424), with the notes about its request
+    /// filters.
     pub classes: crate::clients::NodeChange,
+    /// The request filters that something names and nothing defines, in
+    /// the file or since the reload.
+    pub filters: Vec<String>,
 }
 
 /// The flag a daemon re-executes itself with for an upgrade, followed by
@@ -659,18 +663,6 @@ pub enum Command {
         id: String,
         /// Where the groups' states go.
         done: oneshot::Sender<Result<Vec<(String, ScaleStatus)>, String>>,
-    },
-    /// Section 11.2: change which requests the access log writes for a
-    /// period, put the changes back, or list those in force.
-    OverrideAccessLog {
-        /// The change asked for, checked; none to list or reset.
-        change: Option<muru_edge::access::Override>,
-        /// Put back the changes, those for this application when it is
-        /// not empty.
-        reset: Option<String>,
-        /// Answered with the changes in force after it and how many a
-        /// reset put back.
-        done: oneshot::Sender<Result<(Vec<muru_edge::access::Override>, usize), String>>,
     },
     /// Section 4.6: send the edge a snapshot, after a change to what an
     /// application's requests may have that changes no release: the
@@ -2557,6 +2549,9 @@ struct Daemon {
     /// 1425), and whether something may have changed them: a snapshot
     /// was made since the last look.
     undefined_classes: crate::clients::UndefinedWatch,
+    /// The request filters that lists name and nothing defines, as they
+    /// were when last looked at.
+    undefined_filters: crate::filters::Watch,
     classes_due: bool,
     /// The applications in maintenance mode (section 4.12), with when
     /// each was put there.
@@ -2633,10 +2628,9 @@ struct Daemon {
     limits: muru_edge::Limits,
     /// Which records the access log writes, from the `[logs]` table
     /// (section 11.2), for every snapshot.
-    access_log: muru_edge::access::Filter,
-    /// Changes to it for a period, the newest last (section 11.2): kept
-    /// only in memory, so a daemon that starts again has none.
-    access_overrides: Vec<muru_edge::access::Override>,
+    access_log: muru_edge::access::Node,
+    /// The daemon file's request filters (section 11.2).
+    request_filters: Vec<muru_common::filters::Filter>,
     /// The command line's settings, laid over the file on every reload.
     overrides: crate::settings::Overrides,
     /// The settings read only at start, as this daemon started with
@@ -2962,6 +2956,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         tracing::warn!("{refusal}; the limit applies to no request for that class");
     }
 
+    // Section 11.2: a name of a request filter that nothing defines stops
+    // no start, and is said.
+
+    let filters = crate::filters::Filters::on_node(&settings.filters(), &store, &[]);
+
+    for warning in filters.warnings(&crate::filters::Filters::default(), true) {
+        tracing::warn!("{warning}");
+    }
+
     store.set_event_max_count(settings.events.max_count);
     let events = Events::new(Arc::clone(&store));
 
@@ -3043,6 +3046,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         },
         limits: settings.limits.clone(),
         conditions: settings.conditions.clone(),
+        filters: settings.filters(),
         services: settings.services,
         places: crate::places::shared_named(&settings.places),
         vars: settings.vars.keys().cloned().collect(),
@@ -3389,6 +3393,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         app_clients: HashMap::new(),
         enforcement: crate::clients::Enforcement::default(),
         undefined_classes: crate::clients::UndefinedWatch::default(),
+        undefined_filters: crate::filters::Watch::default(),
         classes_due: true,
         maintenance: HashMap::new(),
         host_maintenance: HashMap::new(),
@@ -3421,7 +3426,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         listener_proxies: settings.listener_proxies.clone(),
         limits: settings.limits.clone(),
         access_log: settings.access_log.clone(),
-        access_overrides: Vec::new(),
+        request_filters: settings.request_filters.clone(),
         overrides: config.overrides,
         read_at_start,
         sinks,
@@ -3738,7 +3743,6 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.prune_logs();
                 daemon.watch_renames();
                 daemon.remove_old_events();
-                daemon.expire_access_overrides().await;
 
                 let samples = match daemon.edge_samples().await {
                     Ok(samples) => Some(samples),
@@ -4554,16 +4558,6 @@ fn exec_daemon(executable: &Path, arguments: &[std::ffi::OsString]) -> std::io::
     std::process::Command::new(executable)
         .args(arguments)
         .exec()
-}
-
-/// The subject of an event about a change to the access log: its
-/// application, or the logs when it covers every one.
-fn access_subject(change: &muru_edge::access::Override) -> &str {
-    if change.app.is_empty() {
-        "logs"
-    } else {
-        &change.app
-    }
 }
 
 /// The [proxy] table as the snapshot carries it, with the defaults of
@@ -5530,6 +5524,20 @@ impl Daemon {
             return Err(refusal);
         }
 
+        // Section 11.2: what the lists of the node and of what it serves
+        // name, before the reload and after it.
+
+        let filters_were =
+            crate::filters::Filters::on_node(&self.filters_of_file(), &self.store, &[]);
+        let filters = crate::filters::Filters::on_node(&settings.filters(), &self.store, &[]);
+
+        if let Some(circle) = filters.node_circle() {
+            return Err(circle);
+        }
+
+        let filter_notes = filters.notes(&filters_were);
+        let filters = filters.warnings(&filters_were, true);
+
         check_listener_certificates(
             &settings.listener_certificates,
             &self.certs,
@@ -5588,6 +5596,10 @@ impl Daemon {
                 settings.listener_certificates != self.listener_certificates,
             ),
             ("[logs] access_log", settings.access_log != self.access_log),
+            (
+                "[[request_filter]]",
+                settings.request_filters != self.request_filters,
+            ),
         ] {
             if changed {
                 report.changed(table, "the edge has it");
@@ -5605,6 +5617,7 @@ impl Daemon {
         *self.info.limits.write().expect("limits poisoned") = self.limits.clone();
         *self.info.caps_stated.write().expect("caps poisoned") = settings.caps_stated;
         self.access_log = settings.access_log;
+        self.request_filters = settings.request_filters;
         self.h2c = settings.h2c;
         self.listener_limits = settings.listener_limits;
         self.listener_proxies = settings.listener_proxies;
@@ -5623,11 +5636,16 @@ impl Daemon {
         // the log as the events of the releases they are about.
 
         let taking = crate::clients::taking_requests(&self.store, &[]);
-        let classes =
+        let mut classes =
             crate::clients::node_change(&taking, &classes_were, &taking, &self.node_class_names());
+        classes.notes.extend(filter_notes);
 
         for note in &classes.notes {
             tracing::info!("{note}");
+        }
+
+        for warning in &filters {
+            tracing::warn!("{warning}");
         }
 
         if self.file_conditions != settings.conditions {
@@ -5651,6 +5669,7 @@ impl Daemon {
         }
 
         let mut defined = self.client_rules.defined();
+        defined.filters = self.filters_of_file();
         defined.budget = self.budget_view(self.budget_usage());
         defined.limits = self.limits.clone();
         defined.conditions = self.file_conditions.clone();
@@ -6008,6 +6027,7 @@ impl Daemon {
         );
         let stale = report.waiting();
         report.outcome().map(|message| Reloaded {
+            filters,
             message,
             stale,
             classes,
@@ -7380,6 +7400,24 @@ impl Daemon {
         for event in self.undefined_classes.observe(&self.store, &node) {
             self.events
                 .emit(event.kind, &event.subject, event.level, &event.message);
+        }
+
+        // Section 11.2: and so is a list that names a request filter
+        // nothing defines.
+
+        let filters = crate::filters::Filters::on_node(&self.filters_of_file(), &self.store, &[]);
+
+        for event in self.undefined_filters.observe(&self.store, &filters) {
+            self.events
+                .emit(event.kind, &event.subject, event.level, &event.message);
+        }
+    }
+
+    /// What the daemon's file says of request filters.
+    fn filters_of_file(&self) -> crate::filters::File {
+        crate::filters::File {
+            filters: self.request_filters.clone(),
+            logs: self.access_log.clone(),
         }
     }
 
@@ -9424,13 +9462,6 @@ impl Daemon {
             }
             Command::SetHostMaintenance { host, on, done } => {
                 let _ = done.send(self.set_host_maintenance(&host, on).await);
-            }
-            Command::OverrideAccessLog {
-                change,
-                reset,
-                done,
-            } => {
-                let _ = done.send(self.override_access_log(change, reset).await);
             }
             Command::Drain { app, id, done } => {
                 // Issue 699: a drain is answered once the release's stop has
@@ -11920,7 +11951,7 @@ impl Daemon {
                     .app(name)
                     .ok()
                     .filter(|app| !app.access_log.is_empty())
-                    .map(|app| app.access_log.choice().to_message());
+                    .map(|app| app.access_log.of_app().to_message());
 
                 // Section 4.6: the limits the release and its rules set
                 // on the requests it serves, and its groups' queues.
@@ -11944,7 +11975,25 @@ impl Daemon {
                     .and_then(|spec| crate::requests::messages(&spec.requests).ok())
                     .unwrap_or_default();
 
+                // Section 11.2: the request filters for its requests
+                // alone, by the level that defines them.
+
+                use muru_common::filters::Level;
+
+                let own = |filters: &[muru_config::RequestFilter], level| {
+                    muru_edge::filters::to_messages(&crate::filters::read(filters, level))
+                };
+
                 apps.push(pb::AppWorkers {
+                    request_filters: self
+                        .store
+                        .app(name)
+                        .map(|app| own(&app.settings.request_filters, Level::Application))
+                        .unwrap_or_default(),
+                    project_request_filters: spec
+                        .as_ref()
+                        .map(|spec| own(&spec.request_filters, Level::Project))
+                        .unwrap_or_default(),
                     preview_secret: secrets
                         .get(&(name.clone(), id.clone()))
                         .cloned()
@@ -12135,7 +12184,7 @@ impl Daemon {
             let limits = muru_config::check_request_caps(host.limits.as_ref())
                 .ok()
                 .and_then(|limits| request_limits_message(&limits));
-            let mut choice = AccessLogSpec::from_host(&host).choice();
+            let mut choice = AccessLogSpec::from_host(&host).of_host();
             choice.format = host
                 .access_log_format
                 .as_deref()
@@ -12325,11 +12374,11 @@ impl Daemon {
             listener_proxies: self.listener_proxies.clone(),
             limits: Some(self.limits.to_message()),
             access_log: Some(self.access_log.to_message()),
-            access_log_overrides: self
-                .access_overrides
-                .iter()
-                .map(muru_edge::access::Override::to_message)
-                .collect(),
+            request_filters: muru_edge::filters::to_messages(&crate::filters::of_node(
+                &self.request_filters,
+                &self.store,
+                &[],
+            )),
             previews: true,
             listener_certificates: self
                 .listener_pairs
@@ -16098,88 +16147,6 @@ impl Daemon {
 
         self.push_snapshot().await?;
         Ok(self.host_maintenance.get(host).copied())
-    }
-
-    /// Section 11.2: put a change to the access log in force, or put the
-    /// changes back (every one, or those for one application), and send
-    /// the edge the result; with neither, only say what is in force.
-    async fn override_access_log(
-        &mut self,
-        change: Option<muru_edge::access::Override>,
-        reset: Option<String>,
-    ) -> Result<(Vec<muru_edge::access::Override>, usize), String> {
-        self.expire_access_overrides().await;
-        let now = std::time::SystemTime::now();
-        let mut reset_count = 0;
-
-        if let Some(app) = reset {
-            let (put_back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.access_overrides)
-                .into_iter()
-                .partition(|change| app.is_empty() || change.app == app);
-            self.access_overrides = kept;
-            reset_count = put_back.len();
-
-            for change in &put_back {
-                self.events.emit(
-                    "access_log.reverted",
-                    access_subject(change),
-                    "notice",
-                    &format!("the change to write {} was put back", change.describe()),
-                );
-            }
-        }
-
-        if let Some(change) = change {
-            let left = change.until.duration_since(now).unwrap_or_default();
-            self.events.emit(
-                "access_log.changed",
-                access_subject(&change),
-                "notice",
-                &format!(
-                    "the access log writes {} for {}",
-                    change.describe(),
-                    muru_edge::access::format_lifetime(left)
-                ),
-            );
-            self.access_overrides.push(change);
-        } else if reset_count == 0 {
-            return Ok((self.access_overrides.clone(), 0));
-        }
-
-        self.push_snapshot().await?;
-        Ok((self.access_overrides.clone(), reset_count))
-    }
-
-    /// Section 11.2: drop the changes to the access log whose period has
-    /// ended, saying so, and send the edge the rest.
-    async fn expire_access_overrides(&mut self) {
-        let now = std::time::SystemTime::now();
-
-        if self
-            .access_overrides
-            .iter()
-            .all(|change| change.in_force(now))
-        {
-            return;
-        }
-
-        let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.access_overrides)
-            .into_iter()
-            .partition(|change| change.in_force(now));
-        self.access_overrides = kept;
-
-        for change in &ended {
-            self.events.emit(
-                "access_log.reverted",
-                access_subject(change),
-                "notice",
-                &format!("the change to write {} ended", change.describe()),
-            );
-        }
-
-        if let Err(error) = self.push_snapshot().await {
-            tracing::warn!(%error, "the edge did not take the access log back");
-        }
     }
 
     /// The autoscaler's state for each group of a running release.

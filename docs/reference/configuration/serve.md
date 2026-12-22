@@ -18,6 +18,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `instrumentation` | array of tables, {ref}`[[instrumentation]] <config-serve-instrumentation>` |  | Instrumentation modules for this deployment, before the project's own. |
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt in this deployment, in place of the project's `lazy_imports`. |
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-serve-places-name>` |  | Where the project's named places are in this deployment, by name, over `[tool.muru.serve.places]`: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`. |
+| `request_filter` | array of tables, {ref}`[[request_filter]] <config-serve-request-filter>` |  | Request filters in this deployment: names for some requests, which `access_log` and `access_log_exclude` and the lists of `muructl requests --follow` choose them by. One in the file `--config` names takes the place of one of its name in muru.serve.toml. |
 | `secrets` | table of tables, {ref}`[secrets.NAME] <config-serve-secrets-name>` |  | Where the secrets the project names come from in this deployment, by the secret's name: `{ env = "VARIABLE" }` for another variable's value, or `{ file = "PATH" }` for a file's contents. A secret with no entry is the container's variable of its own name. |
 | `serve` | table, {ref}`[serve] <config-serve-serve>` |  | How `muructl serve` runs the application in this deployment, over `[tool.muru.serve]`. |
 | `static` | array of tables, {ref}`[[static]] <config-serve-static>` |  | Directories of files the edge serves in this deployment, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
@@ -65,6 +66,39 @@ The table form of a place's binding.
 | `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
 | `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
 
+(config-serve-request-filter)=
+## `[[request_filter]]`
+
+A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `all_of` | string or array of strings |  | Request filters that all have to match. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `slow:DURATION` and `path:PATTERN`. |
+| `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `group` | string or array of strings |  | The worker group that served the request, or a list of them. |
+| `match` | table, {ref}`[request_filter.match] <config-serve-request-filter-match>` |  | The client classes, hosts and methods of the requests, each list any of its entries. |
+| `name` | string | required | The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names. |
+| `none_of` | string or array of strings |  | Request filters none of which may match. |
+| `paths` | array of strings |  | Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees. |
+| `reason` | string or array of strings |  | Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them. |
+| `slower_than` | string |  | The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open. |
+| `status` | integer or string or array of integers or strings |  | The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these. |
+| `virtual_host` | string or array of strings |  | The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone. |
+| `websocket_close` | string or array of strings |  | How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them. |
+
+(config-serve-request-filter-match)=
+## `[request_filter.match]`
+
+The requests a worker group takes for its paths: every list given must name the request's class, host or method.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `client_class` | array of strings |  | Client classes. |
+| `host` | array of strings |  | Hosts: a virtual host's name or a name it answers to, or under `muructl run` the name the request carries. |
+| `method` | array of strings |  | Methods, compared in upper case. |
+
 (config-serve-secrets-name)=
 ## `[secrets.NAME]`
 
@@ -84,8 +118,8 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | `"on"` | The access log: `on` (the default), `errors` or `off`. |
-| `access_log_exclude` | array of strings |  | Paths left out of the access log. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`. |
+| `access_log_exclude` | array of strings |  | The requests left out of the access log, by request filter. |
 | `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep`, `mask` or `drop`. |
 | `admin_listen` | string | `"0.0.0.0:9090"` | Where the probes and metrics are served, IP:PORT or `off`. |
 | `admin_status` | boolean | `false` | Whether `/status` is served on the admin port. |
@@ -118,7 +152,6 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `services` | array of strings | `all`: those that start automatically | Which of the project's services run in the container: `all`, `none`, or their names. |
 | `shutdown_budget` | string | `"8s"` | How long the whole stop may take, the delay included. |
 | `shutdown_delay` | string | `"0s"` | How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response. |
-| `slow` | string | `"1s"` | How slow a request is to count as an error for `access_log = "errors"`. |
 | `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |

@@ -24,6 +24,7 @@ pub mod schema;
 pub mod templates;
 pub mod vars;
 
+pub use muru_common::durations::{format_duration, parse_duration};
 pub use muru_common::listen;
 
 /// The interface an entrypoint speaks.
@@ -468,51 +469,6 @@ pub fn format_size_approx(bytes: u64) -> String {
     }
 
     bytes.to_string()
-}
-
-/// Parse a duration such as 250ms, 1.5s, 2m, 1h or 2 (seconds), as the
-/// configuration and the command line write them.
-pub fn parse_duration(text: &str) -> Result<std::time::Duration, String> {
-    let text = text.trim();
-
-    let (number, scale) = if let Some(number) = text.strip_suffix("ms") {
-        (number, 0.001)
-    } else if let Some(number) = text.strip_suffix('y') {
-        (number, 365.0 * 86400.0)
-    } else if let Some(number) = text.strip_suffix('d') {
-        (number, 86400.0)
-    } else if let Some(number) = text.strip_suffix('h') {
-        (number, 3600.0)
-    } else if let Some(number) = text.strip_suffix('m') {
-        (number, 60.0)
-    } else if let Some(number) = text.strip_suffix('s') {
-        (number, 1.0)
-    } else {
-        (text, 1.0)
-    };
-
-    let value: f64 = number
-        .trim()
-        .parse()
-        .map_err(|_| format!("{text:?} is not a duration, for example 250ms, 1.5s or 2m"))?;
-
-    if value < 0.0 || !value.is_finite() {
-        return Err(format!("{text:?} is not a duration"));
-    }
-
-    Ok(std::time::Duration::from_secs_f64(value * scale))
-}
-
-/// Write a duration the way the configuration accepts it: whole seconds
-/// as `5s`, otherwise milliseconds as `250ms`.
-pub fn format_duration(duration: Duration) -> String {
-    let millis = duration.as_millis();
-
-    if millis != 0 && millis.is_multiple_of(1000) {
-        format!("{}s", millis / 1000)
-    } else {
-        format!("{millis}ms")
-    }
 }
 
 /// A mount, the `[app.NAME.release.ID.mounts.NAME]` or
@@ -2643,22 +2599,20 @@ pub struct Logs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub timestamps: Option<bool>,
-    /// Which requests the access log writes: `on` (the default), `errors`
-    /// (4xx and 5xx responses, requests at least `slow`, and WebSockets
-    /// that closed other than normally or going away) or `off`. Requests
-    /// not written are still counted in the metrics and shown on the
-    /// dashboard.
+    /// Which requests the access log writes: those that match one of
+    /// these request filters at least, as one name or a list. `errors`
+    /// is 4xx and 5xx responses and WebSockets that closed badly, `slow`
+    /// a request of a second or more, `slow:500ms` one of at least that
+    /// time and `path:/api` a path and what is under it; `all` (the
+    /// default) and `none` stand alone. Requests not written are still
+    /// counted in the metrics and shown on the dashboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "on"))]
-    pub access_log: Option<String>,
-    /// Paths whose requests the access log leaves out: `*` matches any
-    /// run of characters and `?` one, for example `/static/*`.
+    #[schemars(extend("default" = "all"))]
+    pub access_log: Option<FilterNames>,
+    /// The requests the access log leaves out: those that match one of
+    /// these request filters, for example `path:/healthz`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
-    /// How slow a request is to be written under `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "1s"))]
-    pub slow: Option<String>,
     /// How the access log's records are written: `json` (the default),
     /// one object a line, or `combined`, the combined log format of
     /// Apache and nginx.
@@ -2719,18 +2673,368 @@ pub fn check_access_log_file(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check the access log keys a table shares (section 11.2): the mode is
-/// `on`, `errors` or `off`, and `slow` is a duration.
-pub fn check_access_log(access_log: Option<&str>, slow: Option<&str>) -> Result<(), String> {
-    if let Some(mode) = access_log
-        && !matches!(mode, "on" | "errors" | "off")
-    {
-        return Err(format!("access_log = {mode:?} is not on, errors or off"));
+/// A list of request filters (section 11.2), of which one alone may be
+/// written as a string.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FilterNames {
+    /// One entry.
+    One(String),
+    /// Entries, any of which a request may match.
+    Many(Vec<String>),
+}
+
+impl FilterNames {
+    /// The entries.
+    pub fn list(&self) -> &[String] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
+/// Two are equal when they ask for the same, however each is written.
+impl PartialEq for FilterNames {
+    fn eq(&self, other: &Self) -> bool {
+        self.list() == other.list()
+    }
+}
+
+impl Eq for FilterNames {}
+
+impl From<Vec<String>> for FilterNames {
+    fn from(entries: Vec<String>) -> Self {
+        match <[String; 1]>::try_from(entries) {
+            Ok([entry]) => Self::One(entry),
+            Err(entries) => Self::Many(entries),
+        }
+    }
+}
+
+/// A status a request filter matches: a number, a range such as
+/// `500-503` or a class such as `4xx`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FilterStatus {
+    /// One status.
+    Number(u16),
+    /// A range or a class of them, or one written as text.
+    Text(String),
+}
+
+/// The statuses a request filter matches, of which one alone may be
+/// written without a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FilterStatuses {
+    /// One status, range or class.
+    One(FilterStatus),
+    /// Several, any of which a response may have.
+    Many(Vec<FilterStatus>),
+}
+
+impl FilterStatuses {
+    fn list(&self) -> &[FilterStatus] {
+        match self {
+            Self::One(status) => std::slice::from_ref(status),
+            Self::Many(statuses) => statuses,
+        }
+    }
+}
+
+/// A `[[request_filter]]` table (section 11.2, ADR 0148): a name for
+/// some requests, which the access log's lists, the lists of
+/// `muructl requests --follow` and other filters choose them by. A
+/// request matches when every key given holds, and a key with several
+/// entries holds when any of them does, except `all_of` and `none_of`.
+/// A filter only says which requests are seen, and changes nothing for
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestFilter {
+    /// The filter's name: lowercase letters, digits and hyphens, up to
+    /// 63 characters. `errors`, `http-errors`, `websocket-errors` and
+    /// `slow` are Muru's own filters, and `all`, `none` and `path` are
+    /// entries of a list, so no filter may have one of these names.
+    pub name: String,
+    /// Path patterns, one of which covers the request's path: each a
+    /// prefix on segment boundaries, in which `*` stands for exactly one
+    /// segment, so `/healthz` covers `/healthz` and every path under it.
+    /// A filter for every application compares the path the client sent;
+    /// one that names an application, or that an application or a
+    /// project defines, the path the application sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Whether each of `paths` covers that path alone, and not the paths
+    /// under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub exact: Option<bool>,
+    /// The client classes (section 4.14), hosts and methods of the
+    /// requests, each list any of its entries.
+    #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<GroupMatch>,
+    /// The application the request is for, or a list of them. A key of a
+    /// filter for the whole node alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<FilterNames>,
+    /// The virtual host that took the request, by its name in the
+    /// configuration, or a list of them. A key of a filter for the whole
+    /// node alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_host: Option<FilterNames>,
+    /// The worker group that served the request, or a list of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<FilterNames>,
+    /// The response's status: a number such as 404, a range such as
+    /// `500-503`, a class such as `4xx`, or a list of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<FilterStatuses>,
+    /// The least total time, for example 500ms. The record of a
+    /// WebSocket closing never matches, since its time is how long the
+    /// socket was open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slower_than: Option<String>,
+    /// Muru's reason for a response it made itself, such as
+    /// `queue_timeout`, or a list of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FilterNames>,
+    /// How a WebSocket closed, on the record of it closing: `normal`,
+    /// `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`,
+    /// `protocol_error`, `server_error` or `other`, or a list of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_close: Option<FilterNames>,
+    /// Request filters, at least one of which has to match: names,
+    /// `slow:DURATION` and `path:PATTERN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any_of: Option<FilterNames>,
+    /// Request filters that all have to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_of: Option<FilterNames>,
+    /// Request filters none of which may match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none_of: Option<FilterNames>,
+}
+
+/// Read a `[[request_filter]]` table defined at `level`: what is wrong in
+/// it itself. A name in it that nothing defines is no mistake.
+pub fn read_request_filter(
+    filter: &RequestFilter,
+    level: muru_common::filters::Level,
+) -> Result<muru_common::filters::Filter, String> {
+    use muru_common::filters::{CLOSES, Entry, Kind, Level, check_name, parse_list, parse_status};
+
+    check_name(&filter.name).map_err(|error| format!("request_filter: {error}"))?;
+
+    let fail = |error: String| format!("request_filter {}: {error}", filter.name);
+
+    // The names a key gives, each of the form `is` takes.
+
+    let names = |key: &str,
+                 given: &Option<FilterNames>,
+                 is: &dyn Fn(&str) -> bool,
+                 what: &str|
+     -> Result<Vec<String>, String> {
+        let Some(given) = given else {
+            return Ok(Vec::new());
+        };
+
+        if given.list().is_empty() {
+            return Err(fail(format!("{key} has nothing in it")));
+        }
+
+        match given.list().iter().find(|name| !is(name)) {
+            Some(name) => Err(fail(format!("{key}: {name:?} is not {what}"))),
+            None => Ok(given.list().to_vec()),
+        }
+    };
+
+    let entries =
+        |key: &str, given: &Option<FilterNames>, kind: Kind| -> Result<Vec<Entry>, String> {
+            let Some(given) = given else {
+                return Ok(Vec::new());
+            };
+
+            if given.list().is_empty() {
+                return Err(fail(format!("{key} has nothing in it")));
+            }
+
+            parse_list(given.list(), kind).map_err(|error| fail(format!("{key}: {error}")))
+        };
+
+    if level != Level::Operator {
+        for (key, given) in [
+            ("app", filter.app.is_some()),
+            ("virtual_host", filter.virtual_host.is_some()),
+        ] {
+            if given {
+                return Err(fail(format!(
+                    "{key} is for a filter of the whole node; this one matches the requests of \
+                     its own application alone"
+                )));
+            }
+        }
     }
 
-    if let Some(slow) = slow {
-        parse_duration(slow).map_err(|error| format!("slow: {error}"))?;
+    check_group_match(filter.matches.as_ref()).map_err(fail)?;
+
+    if filter.exact == Some(true) && filter.paths.is_empty() {
+        return Err(fail("exact needs paths".to_owned()));
     }
+
+    let paths = filter
+        .paths
+        .iter()
+        .map(|path| {
+            muru_common::paths::check_text(path)?;
+            muru_common::patterns::Pattern::parse(&muru_common::paths::of_text(path))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|error| fail(format!("paths: {error}")))?;
+
+    let statuses = filter.status.as_ref().map(FilterStatuses::list);
+
+    if statuses.is_some_and(<[FilterStatus]>::is_empty) {
+        return Err(fail("status has nothing in it".to_owned()));
+    }
+
+    let status = statuses
+        .unwrap_or_default()
+        .iter()
+        .map(|status| match status {
+            FilterStatus::Number(number) => parse_status(&number.to_string()),
+            FilterStatus::Text(text) => parse_status(text),
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|error| fail(format!("status: {error}")))?;
+
+    let slower_than = filter
+        .slower_than
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .map_err(|error| fail(format!("slower_than: {error}")))?;
+
+    let is_reason = |reason: &str| {
+        !reason.is_empty()
+            && reason
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    };
+
+    let matches = filter.matches.clone().unwrap_or_default();
+
+    let read = muru_common::filters::Filter {
+        name: filter.name.clone(),
+        paths,
+        exact: filter.exact.unwrap_or(false),
+        methods: matches
+            .method
+            .iter()
+            .map(|method| method.to_ascii_uppercase())
+            .collect(),
+        hosts: matches
+            .host
+            .iter()
+            .map(|host| host.to_ascii_lowercase())
+            .collect(),
+        client_classes: matches.client_class,
+        apps: names("app", &filter.app, &valid_name, "an application's name")?,
+        virtual_hosts: names(
+            "virtual_host",
+            &filter.virtual_host,
+            &|name| !name.is_empty(),
+            "a virtual host's name",
+        )?,
+        groups: names(
+            "group",
+            &filter.group,
+            &|name| !name.is_empty(),
+            "a worker group's name",
+        )?,
+        status,
+        slower_than,
+        reasons: names(
+            "reason",
+            &filter.reason,
+            &is_reason,
+            "a reason such as queue_timeout",
+        )?,
+        websocket_close: names(
+            "websocket_close",
+            &filter.websocket_close,
+            &|name| CLOSES.contains(&name),
+            &format!("one of {}", CLOSES.join(", ")),
+        )?,
+        any_of: entries("any_of", &filter.any_of, Kind::Include)?,
+        all_of: entries("all_of", &filter.all_of, Kind::Other)?,
+        none_of: entries("none_of", &filter.none_of, Kind::Other)?,
+    };
+
+    let says_nothing = muru_common::filters::Filter {
+        name: read.name.clone(),
+        ..Default::default()
+    };
+
+    if read == says_nothing {
+        return Err(fail(
+            "it says nothing of the requests it matches".to_owned(),
+        ));
+    }
+
+    Ok(read)
+}
+
+/// Read the `[[request_filter]]` tables one file gives at `level`: each
+/// name once, and no circle of names among them.
+pub fn read_request_filters(
+    filters: &[RequestFilter],
+    level: muru_common::filters::Level,
+) -> Result<Vec<muru_common::filters::Filter>, String> {
+    let mut read: Vec<muru_common::filters::Filter> = Vec::new();
+
+    for filter in filters {
+        let filter = read_request_filter(filter, level)?;
+
+        if read.iter().any(|earlier| earlier.name == filter.name) {
+            return Err(format!("request_filter {} is declared twice", filter.name));
+        }
+
+        read.push(filter);
+    }
+
+    let set = muru_common::filters::Set::new(&[(level, &read)]);
+
+    match set.circular().as_slice() {
+        [] => Ok(read),
+        [one] => Err(format!("request_filter {one} names itself")),
+        several => Err(format!(
+            "the request filters {} name each other in a circle",
+            several.join(", ")
+        )),
+    }
+}
+
+/// Check the two lists that say what the access log writes (section
+/// 11.2), which a table gives as `access_log` and `access_log_exclude`:
+/// what is wrong in an entry itself. A name that nothing defines is no
+/// mistake here.
+pub fn check_access_log(include: Option<&[String]>, exclude: &[String]) -> Result<(), String> {
+    use muru_common::filters::{Kind, parse_list};
+
+    if let Some(include) = include {
+        if include.is_empty() {
+            return Err(
+                "access_log has nothing in it; 'all' is every request and 'none' is no request"
+                    .to_owned(),
+            );
+        }
+
+        parse_list(include, Kind::Include).map_err(|error| format!("access_log: {error}"))?;
+    }
+
+    parse_list(exclude, Kind::Other).map_err(|error| format!("access_log_exclude: {error}"))?;
 
     Ok(())
 }
@@ -3847,18 +4151,14 @@ pub struct Host {
     /// in their place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RequestCaps>,
-    /// Which of the host's requests the access log writes: `on`,
-    /// `errors` or `off`, replacing the `[logs]` table's (section 11.2).
-    /// An application's own replaces it.
+    /// Which of the host's requests the access log writes: those that
+    /// match one of these request filters, in place of the `[logs]`
+    /// table's (section 11.2). An application's own replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`access_log` in `[logs]`"))]
-    pub access_log: Option<String>,
-    /// How slow a request is to be written under `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`slow` in `[logs]`"))]
-    pub slow: Option<String>,
-    /// Paths whose requests the access log leaves out, besides those the
-    /// `[logs]` table leaves out.
+    pub access_log: Option<FilterNames>,
+    /// The requests the access log leaves out, by request filter, besides
+    /// those the `[logs]` table leaves out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
     /// How the host's records are written: `json` or `combined`.
@@ -8282,20 +8582,18 @@ pub struct App {
     /// no new release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RequestCaps>,
-    /// Which of the application's requests the access log writes, over
-    /// the `[logs]` table's choice: `on`, `errors` or `off`.
+    /// Which of the application's requests the access log writes: those
+    /// that match one of these request filters, in place of its virtual
+    /// host's and the `[logs]` table's. A `path:` entry is compared with
+    /// the path the application sees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the `[logs]` table's"))]
-    pub access_log: Option<String>,
-    /// Paths whose requests to the application the access log leaves
-    /// out, besides those the `[logs]` table names.
+    #[schemars(extend("x-default" = "its virtual host's, or the `[logs]` table's"))]
+    pub access_log: Option<FilterNames>,
+    /// The application's requests the access log leaves out, by request
+    /// filter, besides those its virtual host and the `[logs]` table
+    /// leave out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
-    /// How slow one of the application's requests is to be written under
-    /// `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the `[logs]` table's"))]
-    pub slow: Option<String>,
     /// The application's data directory, shared by every release, an
     /// absolute path; its media and uploads parts are made in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8396,6 +8694,13 @@ pub struct App {
     /// file's directory and read again when it changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_class: Vec<ClientClass>,
+    /// Request filters for this application alone: names for some of its
+    /// requests, which its `access_log` and `access_log_exclude` and the
+    /// lists of `muructl requests APP --follow` choose them by. One here
+    /// takes the place of the project's filter of its name, and one the
+    /// node defines the place of both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filter: Vec<RequestFilter>,
     /// Where the secrets the application's project names are kept on
     /// this node, by the secret's name: a store of the daemon's file and
     /// a key in it. Every release deployed after this is applied takes
@@ -8554,7 +8859,6 @@ impl App {
             limits,
             access_log,
             access_log_exclude,
-            slow,
             data_dir,
             media_dir,
             uploads_dir,
@@ -8574,6 +8878,7 @@ impl App {
             memory,
             service,
             client_class,
+            request_filter,
             secrets,
         } = self;
 
@@ -8585,7 +8890,6 @@ impl App {
             || limits.is_some()
             || access_log.is_some()
             || !access_log_exclude.is_empty()
-            || slow.is_some()
             || data_dir.is_some()
             || media_dir.is_some()
             || uploads_dir.is_some()
@@ -8605,6 +8909,7 @@ impl App {
             || memory.is_some()
             || !service.is_empty()
             || !client_class.is_empty()
+            || !request_filter.is_empty()
             || !secrets.is_empty()
     }
 
@@ -8622,7 +8927,6 @@ impl App {
             limits,
             access_log,
             access_log_exclude,
-            slow,
             data_dir,
             media_dir,
             uploads_dir,
@@ -8642,6 +8946,7 @@ impl App {
             memory,
             service,
             client_class,
+            request_filter,
             secrets,
         } = other;
 
@@ -8653,7 +8958,6 @@ impl App {
         self.limits = limits;
         self.access_log = access_log;
         self.access_log_exclude = access_log_exclude;
-        self.slow = slow;
         self.data_dir = data_dir;
         self.media_dir = media_dir;
         self.uploads_dir = uploads_dir;
@@ -8673,6 +8977,7 @@ impl App {
         self.memory = memory;
         self.service = service;
         self.client_class = client_class;
+        self.request_filter = request_filter;
         self.secrets = secrets;
 
         (release, schedule)
@@ -8832,6 +9137,14 @@ pub struct Document {
     /// daemon's own file or an applied one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_class: Vec<ClientClass>,
+    /// Request filters (section 11.2): names for some requests, which
+    /// `access_log`, `access_log_exclude` and the lists of `muructl
+    /// requests --follow` choose them by, from the daemon's own file or
+    /// an applied one. A filter here is for every application, and takes
+    /// the place of one of its name that an application or its project
+    /// defines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filter: Vec<RequestFilter>,
     /// Rate limits by name (section 4.15), from the daemon's own file or
     /// an applied one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -8901,6 +9214,7 @@ impl Document {
             overlay_webhook,
             host: _,
             client_class: _,
+            request_filter: _,
             rate_limit: _,
             overlay: _,
             condition: _,
@@ -8983,6 +9297,7 @@ impl Document {
         self.listener.extend(other.listener);
         self.route.extend(other.route);
         self.client_class.extend(other.client_class);
+        self.request_filter.extend(other.request_filter);
 
         for (name, limit) in other.rate_limit {
             if self.rate_limit.contains_key(&name) {
@@ -9292,6 +9607,9 @@ pub struct LocalFile {
     /// machine's runs, tried before the project's own, each in place of
     /// the project's class of the same name.
     pub client_class: Vec<ClientClass>,
+    /// The `[[request_filter]]` tables (issue 1422), each in place of
+    /// the project's filter of the same name.
+    pub request_filter: Vec<RequestFilter>,
     /// The `[secrets]` table (issue 1185): where the secrets the project
     /// names come from on this machine, by the secret's name.
     pub secrets: BTreeMap<String, SecretBinding>,
@@ -9404,16 +9722,17 @@ pub struct RunSettings {
     /// Patterns that never trigger a reload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reload_exclude: Vec<String>,
-    /// Which requests the access log writes: `on` (the default), `errors`
-    /// or `off`.
+    /// Which requests the access log writes: those that match one of
+    /// these request filters, such as `errors`, `slow` or `path:/api`, or
+    /// `all` (the default) or `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "on"))]
-    pub access_log: Option<String>,
+    #[schemars(extend("default" = "all"))]
+    pub access_log: Option<FilterNames>,
     /// A file the access log's JSON lines go to in place of the terminal,
     /// relative to the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_log_file: Option<String>,
-    /// Paths left out of the access log.
+    /// The requests left out of the access log, by request filter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
     /// What the access log keeps of each request's query string: `keep`
@@ -9422,10 +9741,6 @@ pub struct RunSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "keep"))]
     pub access_log_query: Option<String>,
-    /// How long a request may take before `errors` shows it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "1s"))]
-    pub slow: Option<String>,
     /// The dashboard's address, or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`127.0.0.1:8081`; off under `--public`"))]
@@ -9974,7 +10289,6 @@ impl RunSettings {
                 .access_log_query
                 .clone()
                 .or_else(|| self.access_log_query.clone()),
-            slow: over.slow.clone().or_else(|| self.slow.clone()),
             dashboard: over.dashboard.clone().or_else(|| self.dashboard.clone()),
             compression: over.compression.or(self.compression),
             toolbar: over.toolbar.or(self.toolbar),
@@ -10043,7 +10357,10 @@ impl RunSettings {
             _ => {}
         }
 
-        check_access_log(self.access_log.as_deref(), self.slow.as_deref())?;
+        check_access_log(
+            self.access_log.as_ref().map(FilterNames::list),
+            &self.access_log_exclude,
+        )?;
         check_access_log_query(self.access_log_query.as_deref())?;
 
         if let Some(dashboard) = &self.dashboard
@@ -10251,11 +10568,13 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub compression: Option<bool>,
-    /// The access log: `on` (the default), `errors` or `off`.
+    /// Which requests the access log writes: those that match one of
+    /// these request filters, such as `errors`, `slow` or `path:/api`, or
+    /// `all` (the default) or `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "on"))]
-    pub access_log: Option<String>,
-    /// Paths left out of the access log.
+    #[schemars(extend("default" = "all"))]
+    pub access_log: Option<FilterNames>,
+    /// The requests left out of the access log, by request filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_log_exclude: Option<Vec<String>>,
     /// What the access log keeps of each request's query string: `keep`,
@@ -10263,10 +10582,6 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "keep"))]
     pub access_log_query: Option<String>,
-    /// How slow a request is to count as an error for `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "1s"))]
-    pub slow: Option<String>,
     /// The lines on standard output: `text` (the default), or `json` for a
     /// log collector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10543,6 +10858,14 @@ pub struct ToolMuru {
     /// one's place. A list file is taken from the project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_class: Vec<ClientClass>,
+    /// The project's own request filters: names for some of the
+    /// application's requests, which `access_log` and
+    /// `access_log_exclude` in the run and serve tables name, and the
+    /// lists of `muructl requests APP --follow`. A filter of the same
+    /// name that whoever runs the application defines takes this one's
+    /// place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filter: Vec<RequestFilter>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -10954,11 +11277,12 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "vars"
                 | "static"
                 | "client_class"
+                | "request_filter"
                 | "secrets"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars], [secrets], [[static]] and [[client_class]]; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars], [secrets], [[static]], [[client_class]] and [[request_filter]]; the application's settings belong in {there}"
         ));
     }
 
@@ -11062,6 +11386,12 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         None => Ok(None),
     };
 
+    // Section 11.2: a filter of this file is for the application's own
+    // requests.
+
+    let request_filter = machine_filters(&document)?;
+    read_request_filters(&request_filter, muru_common::filters::Level::Application)?;
+
     Ok(LocalFile {
         run,
         build_when,
@@ -11074,6 +11404,7 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         vars,
         static_dirs: machine_static(&document)?,
         client_class: machine_classes(&document)?,
+        request_filter,
         secrets: machine_secrets(&document)?,
     })
 }
@@ -11091,6 +11422,18 @@ fn machine_classes(document: &toml::Table) -> Result<Vec<ClientClass>, String> {
 
     check_client_classes(&classes)?;
     Ok(classes)
+}
+
+/// The `[[request_filter]]` tables of muru.local.toml or a serve file
+/// (issue 1422), checked where the level they are at is known.
+fn machine_filters(document: &toml::Table) -> Result<Vec<RequestFilter>, String> {
+    match document.get("request_filter") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<RequestFilter>>()
+            .map_err(|error| format!("[[request_filter]] {error}")),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The `[secrets]` table of muru.local.toml or a serve file (issue
@@ -11175,6 +11518,9 @@ pub struct ServeFile {
     /// file `--config` names are tried before both. Each takes the place
     /// of a class of the same name below it.
     pub client_class: Vec<ClientClass>,
+    /// The `[[request_filter]]` tables (issue 1422), layered as the
+    /// client classes are.
+    pub request_filter: Vec<RequestFilter>,
     /// The `[secrets]` table (issue 1185): where the secrets the project
     /// names come from in this deployment, by the secret's name.
     pub secrets: BTreeMap<String, SecretBinding>,
@@ -11253,13 +11599,14 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
                 | "lazy_imports"
                 | "import_report"
                 | "client_class"
+                | "request_filter"
                 | "secrets"
         )
     }) {
         return Err(format!(
             "{key} is not a key of {SERVE_FILE}, which takes only the [serve] table, [places], \
-             [vars], [secrets], [[static]], [[instrumentation]], [[client_class]], tracing, \
-             lazy_imports and import_report; \
+             [vars], [secrets], [[static]], [[instrumentation]], [[client_class]], \
+             [[request_filter]], tracing, lazy_imports and import_report; \
              the application's settings belong in the project's pyproject.toml or muru.toml"
         ));
     }
@@ -11339,6 +11686,7 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
         vars,
         static_dirs: machine_static(&document)?,
         client_class: machine_classes(&document)?,
+        request_filter: machine_filters(&document)?,
         secrets: machine_secrets(&document)?,
         instrumentation,
         tracing,
@@ -12067,6 +12415,134 @@ mod tests {
     }
 
     #[test]
+    fn request_filters_are_checked() {
+        use muru_common::filters::Level;
+
+        let filter = |text: &str| -> RequestFilter { toml::from_str(text).unwrap() };
+        let read = |text: &str| read_request_filter(&filter(text), Level::Operator);
+
+        let whole = read(
+            "name = 'noise'\npaths = ['/healthz', '/sites/*/live']\nexact = true\n\
+             match = { method = ['get'], host = ['Shop.example.com'], client_class = ['bots'] }\n\
+             app = 'shop'\nvirtual_host = ['main']\ngroup = 'default'\n\
+             status = [404, '500-503', '3xx']\nslower_than = '1500ms'\n\
+             reason = 'queue_timeout'\nwebsocket_close = ['abnormal']\n\
+             any_of = ['errors', 'slow:250ms']\nnone_of = 'path:/api'\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            whole.describe(),
+            "paths = ['/healthz', '/sites/*/live'], exact = true, match.client_class = ['bots'], \
+             match.host = ['shop.example.com'], match.method = ['GET'], app = 'shop', virtual_host = \
+             'main', group = 'default', status = ['404', '500-503', '3xx'], slower_than = \
+             '1500ms', reason = 'queue_timeout', websocket_close = 'abnormal', any_of = \
+             ['errors', 'slow:250ms'], none_of = 'path:/api'"
+        );
+
+        for (text, says) in [
+            (
+                "name = 'Noise'\nstatus = 404",
+                "is not a valid request filter name",
+            ),
+            ("name = 'slow'\nstatus = 404", "slow is a name Muru gives"),
+            (
+                "name = 'x'",
+                "request_filter x: it says nothing of the requests",
+            ),
+            ("name = 'x'\nexact = true", "exact needs paths"),
+            ("name = 'x'\npaths = ['/a**']", "request_filter x: paths:"),
+            (
+                "name = 'x'\nmatch = {}",
+                "match names no client_class, host or method",
+            ),
+            (
+                "name = 'x'\nstatus = 'ok'",
+                "status: \"ok\" is not a status",
+            ),
+            ("name = 'x'\nstatus = []", "status has nothing in it"),
+            ("name = 'x'\nslower_than = 'soon'", "slower_than:"),
+            (
+                "name = 'x'\nreason = 'Queue timeout'",
+                "is not a reason such as",
+            ),
+            (
+                "name = 'x'\nwebsocket_close = 'gone'",
+                "is not one of normal",
+            ),
+            ("name = 'x'\nany_of = []", "any_of has nothing in it"),
+            (
+                "name = 'x'\nany_of = ['all', 'y']",
+                "any_of: all goes alone",
+            ),
+            (
+                "name = 'x'\nnone_of = 'all'",
+                "none_of: all has no place here",
+            ),
+        ] {
+            let error = read(text).unwrap_err();
+            assert!(error.contains(says), "{text}: {error}");
+        }
+
+        // What an application defines is for its own requests.
+
+        for key in ["app = 'shop'", "virtual_host = 'main'"] {
+            let own = filter(&format!("name = 'x'\n{key}"));
+            assert!(read_request_filter(&own, Level::Operator).is_ok());
+            let error = read_request_filter(&own, Level::Project).unwrap_err();
+            assert!(
+                error.contains("is for a filter of the whole node"),
+                "{error}"
+            );
+        }
+
+        // A name is given once, and names go in no circle.
+
+        let several = |text: &str| {
+            let document: Document = toml::from_str(text).unwrap();
+            read_request_filters(&document.request_filter, Level::Operator)
+        };
+        assert_eq!(
+            several(
+                "[[request_filter]]\nname = 'x'\nstatus = 404\n\
+                 [[request_filter]]\nname = 'x'\nstatus = 500\n"
+            )
+            .unwrap_err(),
+            "request_filter x is declared twice"
+        );
+        assert_eq!(
+            several(
+                "[[request_filter]]\nname = 'x'\nany_of = 'y'\n\
+                 [[request_filter]]\nname = 'y'\nnone_of = 'x'\n"
+            )
+            .unwrap_err(),
+            "the request filters x, y name each other in a circle"
+        );
+        assert!(several("[[request_filter]]\nname = 'x'\nany_of = 'y'\n").is_ok());
+
+        // This machine's file, a project's and an application's table
+        // take the same tables, for the application's own requests.
+
+        let local = |text: &str| parse_local(text, None);
+        let bots = "[[request_filter]]\nname = 'bots'\nstatus = 404\n";
+        assert_eq!(local(bots).unwrap().request_filter[0].name, "bots");
+        let error = local(&format!("{bots}app = 'shop'\n")).unwrap_err();
+        assert!(
+            error.contains("is for a filter of the whole node"),
+            "{error}"
+        );
+
+        let project =
+            parse_pyproject("[[tool.muru.request_filter]]\nname = 'bots'\nstatus = 404\n").unwrap();
+        assert_eq!(project.unwrap().request_filter[0].name, "bots");
+
+        let own: Document =
+            toml::from_str("[[app.shop.request_filter]]\nname = 'bots'\nstatus = 404\n").unwrap();
+        assert_eq!(own.app["shop"].request_filter[0].name, "bots");
+        assert!(own.app["shop"].sets_own());
+    }
+
+    #[test]
     fn client_classes_are_checked() {
         let class = |text: &str| -> ClientClass { toml::from_str(text).unwrap() };
         assert!(
@@ -12559,7 +13035,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                     request_deadline: Some("30s".to_owned()),
                     ..RequestCaps::default()
                 }),
-                access_log: Some("errors".to_owned()),
+                access_log: Some(FilterNames::One("errors".to_owned())),
                 ..Host::default()
             },
         );
@@ -12752,7 +13228,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         // settings its releases take were dropped here.
 
         let own = Document::parse(
-            "[app.shop]\naccess_log = 'errors'\nslow = '2s'\naccess_log_exclude = ['/a']\n\
+            "[app.shop]\naccess_log = ['errors', 'slow:2s']\naccess_log_exclude = ['path:/a']\n\
              data_dir = '/srv/shop'\nmedia_dir = 'files'\nserving = 'r2'\npriority = 3\n\
              user = 'shop'\nprocesses = 4\nthreads = 2\nsync_threads = 6\nconcurrency = 50\n\
              max_requests = 1000\nmax_lifetime = '1h'\n\
@@ -12775,7 +13251,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         // to replace the earlier one's.
 
         for text in [
-            "[app.shop]\naccess_log = 'off'\n",
+            "[app.shop]\naccess_log = 'none'\n",
             "[app.shop]\npriority = 5\n",
             "[app.shop.env]\nB = '2'\n",
             "[app.shop.memory]\nhard_limit = '300MB'\n",
@@ -12902,7 +13378,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert_eq!(run.port, Some(RunPort::Number(9000)));
         assert_eq!(run.https, Some(true));
         assert_eq!(run.hosts, vec!["shop.localhost".to_owned()]);
-        assert_eq!(run.access_log.as_deref(), Some("errors"));
+        assert_eq!(run.access_log.unwrap().list(), ["errors"]);
         let top = parse_muru_toml("entrypoint = 'a:b'\n[run]\nport = 'auto'\n").unwrap();
         assert!(top.run.unwrap().port.unwrap().is_auto());
         let error = parse_pyproject("[tool.muru.run]\nbind = '0.0.0.0'\n").unwrap_err();
@@ -12949,8 +13425,11 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         };
         assert!(bad("port = 'free'").contains("not a port number or auto"));
         assert!(bad("tls_cert = 'x.pem'").contains("go together"));
-        assert!(bad("slow = 'soon'").starts_with("slow:"));
-        assert!(bad("access_log = 'terminal'").contains("not on, errors or off"));
+        assert!(bad("access_log = 'slow:soon'").starts_with("access_log: slow:soon:"));
+        assert!(bad("access_log = []").starts_with("access_log has nothing in it"));
+        assert!(bad("access_log = ['none', 'errors']").contains("goes alone"));
+        assert!(bad("access_log_exclude = ['/healthz']").contains("written path:/healthz"));
+        assert!(bad("access_log_exclude = ['all']").starts_with("access_log_exclude: all"));
         assert!(bad("dashboard = 'yes'").contains("127.0.0.1:8081, or off"));
     }
 

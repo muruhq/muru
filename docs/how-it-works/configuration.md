@@ -52,6 +52,7 @@ Each column replaces the one to its left, a setting by its name.
 | --- | --- | --- | --- |
 | [Places](../howto/places.md) and [named values](../howto/environment.md#named-values) | Declares each, with a default or none | Binds each: `[places]` and `[vars]` in `muru.local.toml` or `muru.serve.toml`, `[app.NAME.places]` and `[app.NAME.vars]` | `--place` and `--var`; the daemon's `[places]` and `[vars]` |
 | [Client classes](../howto/client-classes.md#where-classes-are-defined) | Defines its own in `[[tool.muru.client_class]]` | Replaces or adds one: `[[client_class]]` in `muru.local.toml` or `muru.serve.toml`, `[[app.NAME.client_class]]` | Defines the node's: the serve file, the daemon's file, the top level of an applied file |
+| [Request filters](../howto/request-filters.md#where-filters-are-defined) | Defines its own in `[[tool.muru.request_filter]]` | Replaces or adds one: `[[request_filter]]` in `muru.local.toml` or `muru.serve.toml`, `[[app.NAME.request_filter]]` | Defines the node's: the serve file, the daemon's file, the top level of an applied file |
 | [Secrets](../howto/secrets.md#binding-a-name) | Names each | Binds each: `[secrets]` in `muru.local.toml` or `muru.serve.toml`, `[app.NAME.secrets]` | `--secret`; the serve file; the daemon's stores and `[secrets.default]` |
 
 The operator's client classes are matched first, before a request is

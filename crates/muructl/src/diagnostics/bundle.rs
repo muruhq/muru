@@ -460,30 +460,8 @@ impl<W: Write> Bundle<'_, W> {
             }
         }
 
-        // What only the running daemon knows: the changes to the access
-        // log in force, and the routing snapshot the edge routes by,
-        // which an access log record names.
-
-        let path = format!("{config}/access-log-overrides.json");
-
-        if self.asks(&path) {
-            let asked = match &mut self.installation.live {
-                Some(live) => within(live.client.override_access_log(
-                    pb::OverrideAccessLogRequest {
-                        mode: String::new(),
-                        app: String::new(),
-                        paths: Vec::new(),
-                        duration_ms: 0,
-                        reset: false,
-                    },
-                ))
-                .await
-                .map(|answer| answer.overrides),
-                None => Err(NOTHING_RUNS.to_owned()),
-            };
-
-            self.put(&path, asked)?;
-        }
+        // What only the running daemon knows: the routing snapshot the
+        // edge routes by, which an access log record names.
 
         let path = format!("{config}/routing-snapshot.json");
 

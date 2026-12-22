@@ -186,17 +186,35 @@ impl Target {
     }
 
     /// What a reload of the file `checked` would do to the applications
-    /// of the daemon that runs (issue 1424): nothing to say with none
-    /// running, or with one from before it could be asked.
+    /// of the daemon that runs (issue 1424), and the names in it that
+    /// nothing defines. One from before it could be asked says nothing.
     async fn plan(&self, checked: &Checked) -> anyhow::Result<pb::PlanReloadResponse> {
+        // With no daemon to ask, the file's request filters are judged by
+        // themselves (section 11.2).
+
         let Some((endpoint, _)) = &self.running else {
-            return Ok(pb::PlanReloadResponse::default());
+            let filters = muru_controller::filters::Filters::of_file(&checked.filters);
+
+            return Ok(pb::PlanReloadResponse {
+                warnings: filters
+                    .problems()
+                    .into_iter()
+                    .map(|problem| {
+                        format!(
+                            "{}; no daemon is running to say whether an applied file defines it",
+                            problem.line
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            });
         };
 
         let answer = client::connect(endpoint)
             .await?
             .plan_reload(pb::PlanReloadRequest {
                 client_classes: checked.client_classes.clone(),
+                filters: Some(checked.filters.to_message()),
             })
             .await;
 
@@ -223,6 +241,8 @@ struct Checked {
     warnings: Vec<String>,
     /// The names of its `[[client_class]]` rules.
     client_classes: Vec<String>,
+    /// Its request filters, and the lists of its `[logs]` table.
+    filters: muru_controller::filters::File,
 }
 
 /// Check `text` as the daemon checks its file, as though it were at
@@ -232,6 +252,7 @@ fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Resul
     NodeSettings::check(text, path, secrets, run, &Overrides::default())
         .map(|settings| Checked {
             client_classes: settings.client_rules.defined().client_classes,
+            filters: settings.filters(),
             warnings: settings.warnings,
         })
         .map_err(|error| {

@@ -442,12 +442,23 @@ impl Daemon {
             .values()
             .map(|detour| {
                 let app = detour.app().to_owned();
-                let access_log = self
-                    .store
-                    .app(&app)
-                    .ok()
+                let record = self.store.app(&app).ok();
+                let access_log = record
+                    .as_ref()
                     .filter(|record| !record.access_log.is_empty())
-                    .map(|record| record.access_log.choice().to_message());
+                    .map(|record| record.access_log.of_app().to_message());
+
+                // Section 11.2: the application's own request filters.
+                // Those of its project are the detour's to use.
+
+                let request_filters = record
+                    .map(|record| {
+                        muru_edge::filters::to_messages(&crate::filters::read(
+                            &record.settings.request_filters,
+                            muru_common::filters::Level::Application,
+                        ))
+                    })
+                    .unwrap_or_default();
 
                 pb::AppWorkers {
                     maintenance: Some(super::maintenance_message(maintained.contains(&app), None)),
@@ -463,6 +474,7 @@ impl Daemon {
                     preview_secret: detour.secret.clone(),
                     detour_paths: detour.opening.paths.clone(),
                     access_log,
+                    request_filters,
                     app,
                     ..Default::default()
                 }

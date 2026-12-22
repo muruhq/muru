@@ -118,7 +118,9 @@ shop@r7              reports      0       -              2/4      4.1s          
 
 `--list` lists them, the oldest first, with `--limit` (100) on how many:
 the age, whether the request is queued or running, its kind, the worker
-that has it, the method and target, the client and the request id.
+that has it, the method and target, the client and the request id. The
+target has as much of the query string as [the access log's
+records](logging.md#the-query-string) keep.
 
 ```console
 $ muructl requests shop --list --limit 5
@@ -180,6 +182,15 @@ The application is optional, and these options narrow what is printed:
 | `--one-in N` | One request of every N |
 | `--max-per-second N` | About N requests a second at most, chosen evenly from each quarter of a second |
 | `--query mask` or `--query drop` | Less of each query string than [the access log's setting](logging.md#the-query-string) keeps |
+| `--any-of FILTERS` | Only the requests that match at least one of these [request filters](request-filters.md) |
+| `--all-of FILTERS` | Only the requests that match every one of these request filters |
+| `--none-of FILTERS` | Only the requests that match none of these request filters |
+| `--mark FILTERS` | Every request, with the names of those of these request filters it matches |
+| `--for DURATION` | What finishes in this long, such as `15s` or `10m`; then the command ends |
+| `--count N` | N requests; then the command ends |
+
+With both `--for` and `--count`, the command ends at whichever comes
+first. It ends with status 0 either way.
 
 A query string is printed as the access log's setting keeps it, so
 `--query` can hide more and never show more.
@@ -208,24 +219,74 @@ The command works against the daemon, a development run and `muructl
 serve`. A request still in flight is not printed until it finishes;
 [`muructl requests`](#requests-in-flight) without `--follow` shows those.
 
+### Choosing requests with filters
+
+`--any-of`, `--all-of` and `--none-of` each take a list of request
+filters, separated by commas. A request is printed when it passes every
+list given and the other options.
+
+```console
+$ muructl requests --follow --any-of errors,slow:200ms --none-of path:/healthz
+$ muructl requests shop --follow --all-of errors,path:/api --for 10m
+```
+
+[Request filters](request-filters.md) has what an entry can be: `errors`,
+`http-errors`, `websocket-errors`, `slow`, `slow:DURATION`,
+`path:PATTERN` and the name of a [filter you
+define](request-filters.md#defining-a-filter), which `muructl filters`
+lists. With an application named, a path is the one the
+application sees. With none named, it is the path the client asked for.
+
+The lists are applied on the server, before `--one-in` and
+`--max-per-second`. A sample of a busy server's errors is a sample of the
+errors alone, and every error is printed while there are fewer than the
+rate asked for. Each list takes 16 entries at most.
+
+`--mark` takes a list too, and leaves out no request. Each line ends with
+the entries the request matches, so it shows what a filter misses beside
+what it catches:
+
+```console
+$ muructl requests shop --follow --mark errors,slow:200ms
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
+2026-12-19T09:53:45.301Z 200 GET /reports 412.0ms shop@r7 worker=0 marked=slow:200ms
+2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 marked=errors,slow:200ms
+```
+
+When sampling leaves requests out, the line on standard error that says
+how many there were also says how many of them each entry matched.
+
+A name that is not defined matches no request, and a warning on standard
+error says so. When a reload, an apply or a deploy defines it, the
+stream uses the definition from then on. With `--strict` the command
+does not start instead.
+
 ### The stream in the admin API
 
 The command reads `WatchRequests`, a streaming call of the admin API,
 which a program can call directly with the definitions `muructl proto
 export` writes. Its request, `WatchRequestsRequest`, has `app`,
-`release`, `group`, `virtual_host`, `one_in`, `max_per_second` and
-`query`, as the options above. It answers with a `RequestBatch` about
+`release`, `group`, `virtual_host`, `one_in`, `max_per_second`,
+`query`, `any_of`, `all_of`, `none_of`, `mark` and `strict`, as the options
+above, and `in_flight_limit` and `in_flight_min_age_ms`, which ask for the
+[requests in flight](#the-requests-in-flight-in-the-stream) too. It answers with a `RequestBatch` about
 every quarter of a second, including one with no requests when none
 finished, so a reader can tell a quiet server from a stream that
-stopped. A batch has:
+stopped. A batch is sent sooner when it reaches about 2 MiB of finished
+requests, which keeps it under the 4 MiB that a gRPC client accepts by
+default; with `max_per_second` it holds a smaller sample instead. A batch
+has:
 
 | Field | Meaning |
 | --- | --- |
 | `requests` | The requests that finished in the interval and were kept, each a `FinishedRequest`, in the order they finished |
-| `matched` | How many requests passed the filters in the interval, before `one_in` and `max_per_second` |
+| `finished` | How many requests of the application, release, worker group and virtual host asked for finished in the interval, before the three lists |
+| `matched` | How many of those passed the lists, before `one_in` and `max_per_second` |
+| `marked` | For each entry of `mark`, its `entry` and how many of the matched `requests` it matches |
 | `missed` | How many records were passed over, before the filters, because the reader fell behind |
 | `from_unix_ms`, `until_unix_ms` | The interval the batch covers |
 | `one_in`, `max_per_second` | The sampling in force |
+| `unresolved` | The entries that name a filter which is not defined now, each with its `entry`, its `list`, the `release` it is looked up for when the stream names an application, and the warning as `message` |
 
 To estimate totals from a sampled stream, multiply what is counted from
 a batch's `requests` by `matched` divided by the number of requests in
@@ -235,6 +296,40 @@ Under the daemon the stream continues when the edge is replaced or
 restarted, with a gap of up to about a second in which no batch is
 sent. It ends when the daemon itself is replaced by `muructl daemon
 upgrade`, and the reader calls again.
+
+### The requests in flight in the stream
+
+With `in_flight_limit` set in the call, each batch also says what changed
+in the requests in flight since the batch before, so that a program can
+keep a table of them and show a request while it runs or waits:
+
+| Field | Meaning |
+| --- | --- |
+| `in_flight` | The requests that are new to the reader and those that changed, such as from queued to running, each whole as an `InFlightRequest`, the message `muructl requests --list` reads. `age_ms` is the age when the batch was made, and a request that only grew older is not sent again |
+| `in_flight_left` | Those to take out of the table, each with its `request_id`, and `finished`, which is false for one that is in flight still and no longer passes the filters |
+| `in_flight_waiting` | How many more there are to tell of, when a batch has no room for them. The next batches have them |
+| `in_flight_min_age_ms` | The age from which a request is told of, as it is in force |
+| `in_flight_reset` | Empty the table first: the batch is the first of the stream, or the first from an edge that took the place of another |
+
+For each batch, empty the table if `in_flight_reset` is set, take out
+`in_flight_left`, then put in `in_flight` by `request_id`.
+
+- `in_flight_limit` is the most entries one batch has in `in_flight`, up to
+  1000. A batch also stops at about 1 MiB of them, for requests with long
+  URLs.
+- `in_flight_min_age_ms` is a second when it is not set, and at least 250.
+- `app`, `release`, `group`, `virtual_host`, `any_of`, `all_of` and
+  `none_of` choose these requests too, and `mark` marks them. `slow` and
+  `slower_than` are compared with the age so far. A filter that asks for a
+  status, a reason or how a WebSocket closed matches no request in flight,
+  so `errors` in `none_of` leaves none of them out.
+- `one_in` and `max_per_second` do not apply to them.
+- `target` has as much of the query string as the request's record will
+  have.
+
+A request in flight has its `host`, `virtual_host` and `client_class`, and
+`app_path`, the path the application sees when that is not the one the
+client asked for.
 
 ## Stacks
 
@@ -911,7 +1006,6 @@ Everything is under one directory named as the file is.
 | `config/effective.toml` | The configuration in force as `muructl deployment show --effective` writes it: applications, releases, virtual hosts and routes as the active overlays leave them |
 | `config/in-force.json` | What is in force outside the configuration: each rollout and where it stands, the sizes releases are pinned at, the applications and virtual hosts in maintenance mode, and each overlay's state |
 | `config/daemon.toml` | The daemon's own configuration file |
-| `config/access-log-overrides.json` | The changes `muructl logging access` has in force |
 | `config/logging-setup.json` | The logging and warnings setup each running release's workers have in force, by `APP@RELEASE`, as [`muructl debug logging`](#logging-setup) gives it with `--json` |
 | `config/logger-levels.json` | The logger levels `muructl logging level` has changed in each running release's workers, by `APP@RELEASE`, as the command lists them with `--json` |
 | `config/routing-snapshot.json` | The version of the routing snapshot in force, which an access log record's `snapshot` names |

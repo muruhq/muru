@@ -648,7 +648,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
 
     rows.push(Row::new(
         "access_log",
-        &serving.access_log,
+        muru_config::FilterNames::from(serving.access_log.clone()),
         run(args.access_log.is_some(), "access_log"),
     ));
 
@@ -672,12 +672,6 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         "access_log_query",
         serving.access_log_query.as_str(),
         run(args.access_log_query.is_some(), "access_log_query"),
-    ));
-
-    rows.push(Row::new(
-        "slow",
-        muru_config::format_duration(serving.slow),
-        run(args.slow.is_some(), "slow"),
     ));
 
     if let Some(dashboard) = &serving.dashboard {
@@ -736,6 +730,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     trailer.extend(request_notes(resolved));
     trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(resolved.filters.notes(&resolved.serving));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, false));
     trailer.extend(place_notes(resolved));
@@ -1198,6 +1193,7 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
     trailer.extend(request_notes(resolved));
     trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(resolved.filters.notes(&resolved.serving));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, true));
     trailer.extend(place_notes(resolved));

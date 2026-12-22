@@ -102,13 +102,42 @@ message Snapshot {
   repeated H2cPolicy h2c = 16;          // section 6.13: listeners that limit cleartext HTTP/2; every client elsewhere
   Limits limits = 17;                   // section 4.6: the limits in force; the edge keeps its current ones when absent
   AccessLog access_log = 18;            // section 11.2: the records the access log writes; the edge keeps its current choice when absent
-  repeated AccessLogOverride access_log_overrides = 19; // section 11.2: changes in force for a period, the newest last; only with access_log
+  reserved 19;                          // was access_log_overrides: changes to the access log for a period (issue 1422)
   repeated ListenerLimits listener_limits = 20; // section 4.18: listeners' own limits, over the snapshot's; read only with limits
   repeated ListenerProxy listener_proxies = 21; // section 4.7: listeners' own trusted proxies, in place of proxy for their connections
   bool no_host = 22;                    // sections 4.3 and 4.5: several applications serve and no host chooses; every request is 421
   repeated ListenerCertificate listener_certificates = 25; // section 4.3: listeners' own certificates, served to a connection no host with a certificate claims
   repeated string local_apps = 24;      // section 4.3: the applications a user daemon answers at APP.localhost with no host declared; a request for another loopback name on a loopback listener is shown their addresses
   bool previews = 23;                   // section 4.22: the edge is a daemon's, so /_muru/preview/ is its own, whether or not the daemon takes detours
+  repeated RequestFilter request_filters = 26; // section 11.2: the node's request filters, which lists name beside Muru's own; read with access_log
+}
+
+// Section 11.2 (ADR 0148): a request filter, a name for the requests
+// for which every key given holds; a key with several entries holds when
+// any of them does, except all_of and none_of.
+message RequestFilter {
+  string name = 1;
+  repeated string paths = 2;            // path patterns, prefixes in which * is one segment
+  bool exact = 3;                       // each of paths covers that path alone, not the paths under it
+  repeated string client_classes = 4;
+  repeated string hosts = 5;            // lower case
+  repeated string methods = 6;          // upper case
+  repeated string apps = 7;
+  repeated string virtual_hosts = 8;
+  repeated string groups = 9;
+  repeated StatusRange statuses = 10;
+  optional uint64 slower_than_ms = 11;  // the least total time
+  repeated string reasons = 12;
+  repeated string websocket_closes = 13;
+  repeated string any_of = 14;          // entries of a list, as they were written
+  repeated string all_of = 15;
+  repeated string none_of = 16;
+}
+
+// The statuses from first to last, both among them.
+message StatusRange {
+  uint32 first = 1;
+  uint32 last = 2;
 }
 
 // Section 11.2: which access records are written, where the edge was
@@ -117,36 +146,24 @@ message Snapshot {
 // snapshot, a virtual host's own on its Host entry and an application's
 // own on its AppWorkers entries.
 message AccessLog {
-  string mode = 1;                      // on, errors or off; on when empty
-  uint64 slow_ms = 2;                   // a request at least this slow is written under errors
-  repeated string exclude = 3;          // path patterns never written, * any run of characters and ? one
+  reserved 1, 2, 3;                     // were mode, slow_ms and exclude, whose entries were globs (issue 1422)
   string format = 4;                    // json or combined, for the file; json when empty
   string query = 5;                     // keep, mask or drop the target's query string; keep when empty
+  repeated string include = 6;          // a record is written when it matches one of these request filters; every one when empty
+  repeated string exclude = 7;          // and none of these
 }
 
 // Section 11.2: a virtual host's or an application's own choice of
 // which access records are written, laid over the node's: a key it
 // leaves out is the level beneath's, the application's over its host's
-// over the node's, and its paths are left out besides theirs.
+// over the node's, and what it leaves out is left out besides theirs.
 message AccessLogChoice {
-  string mode = 1;                      // on, errors or off; the level beneath's when empty
-  optional uint64 slow_ms = 2;          // the level beneath's when absent
-  repeated string exclude = 3;          // path patterns never written, besides the levels' beneath
+  reserved 1, 2, 3;                     // were mode, slow_ms and exclude, whose entries were globs (issue 1422)
   string format = 4;                    // json or combined; the node's when empty (a virtual host's choice only)
   string file = 5;                      // the file that takes the host's records in place of the node's, as a path; the node's when empty
   string query = 6;                     // keep, mask or drop the target's query string; the node's when empty (a virtual host's choice only)
-}
-
-// Section 11.2: a change to which access records are written, for a
-// period, over the filters: for one application or every one, and for
-// some paths or every path. The newest in force that covers a request
-// decides for it, with the slow threshold of the filter it replaces; one
-// that names paths writes them even where the filter leaves them out.
-message AccessLogOverride {
-  string mode = 1;                      // on, errors or off
-  string app = 2;                       // every application when empty
-  repeated string paths = 3;            // path patterns, as AccessLog's exclude; every path when empty
-  uint64 until_unix_ms = 4;             // when it ends
+  repeated string include = 7;          // the request filters a record has to match one of; the level beneath's when empty
+  repeated string exclude = 8;          // the request filters whose records are not written, besides the levels' beneath
 }
 
 // Section 4.6: the limits and timeouts the edge enforces, durations in
@@ -501,6 +518,10 @@ message AppWorkers {
   // routed to the release that the node's rules left default.
   repeated ClientClass client_classes = 26;
   repeated RewriteRule rewrite = 27;    // section 4.23: the release's rewrite rules, tried in order against the path it sees
+  // Section 11.2: the request filters for the release's requests alone:
+  // the application's on this node, and its project's.
+  repeated RequestFilter request_filters = 28;
+  repeated RequestFilter project_request_filters = 29;
 }
 
 // Section 4.23: a rewrite rule of a release or of a route. A request
@@ -781,4 +802,8 @@ message InFlightRequest {
   int32 worker = 10;                    // -1 when none has it
   uint64 started_unix_ms = 11;
   uint64 age_ms = 12;
+  string host = 13;                     // the name the request matched its virtual host with, else the host the client asked for
+  string virtual_host = 14;             // that host's name in the configuration; empty when none took the request
+  string client_class = 15;
+  string app_path = 16;                 // the path the application sees, when it is not the one the client asked for
 }

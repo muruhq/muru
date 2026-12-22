@@ -203,8 +203,8 @@ def test_print_config_says_where_each_setting_came_from(tmp_path: Path) -> None:
 
     directory = project(
         tmp_path / "project",
-        "port = 8123\nhosts = ['table.localhost']\naccess_log = 'on'\n",
-        local="[run]\nhosts = ['local.localhost']\naccess_log = 'errors'\n",
+        "port = 8123\nhosts = ['table.localhost']\naccess_log = 'all'\n",
+        local="[run]\nhosts = ['local.localhost']\naccess_log = ['errors', 'slow:2s']\n",
     )
     pyproject = directory / "pyproject.toml"
     pyproject.write_text(
@@ -248,7 +248,10 @@ def test_print_config_says_where_each_setting_came_from(tmp_path: Path) -> None:
 
     document = tomllib.loads(printed)
     assert document["processes"] == 2 and document["threads"] == 6
-    assert document["run"]["port"] == 8123 and document["run"]["access_log"] == "errors"
+    assert document["run"]["port"] == 8123 and document["run"]["access_log"] == [
+        "errors",
+        "slow:2s",
+    ]
     assert document["run"]["hosts"] == ["table.localhost", "local.localhost", "flag.localhost"]
     assert "listener" not in document and "app" not in document
 

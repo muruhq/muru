@@ -231,6 +231,18 @@ pub enum Action {
         /// The class's name.
         name: String,
     },
+    /// Create or replace a request filter (section 11.2).
+    PutRequestFilter {
+        /// Its table.
+        filter: Box<muru_config::RequestFilter>,
+        /// Whether it is new rather than changed.
+        new: bool,
+    },
+    /// Drop a request filter (prune).
+    RemoveRequestFilter {
+        /// The filter's name.
+        name: String,
+    },
     /// Create or replace a rate limit (section 4.15).
     PutRateLimit {
         /// The limit's name.
@@ -309,6 +321,9 @@ impl Action {
             Action::PutClientClass { new: true, .. } => "create-client-class",
             Action::PutClientClass { new: false, .. } => "update-client-class",
             Action::RemoveClientClass { .. } => "remove-client-class",
+            Action::PutRequestFilter { new: true, .. } => "create-request-filter",
+            Action::PutRequestFilter { new: false, .. } => "update-request-filter",
+            Action::RemoveRequestFilter { .. } => "remove-request-filter",
             Action::PutRateLimit { new: true, .. } => "create-rate-limit",
             Action::PutRateLimit { new: false, .. } => "update-rate-limit",
             Action::RemoveRateLimit { .. } => "remove-rate-limit",
@@ -408,6 +423,8 @@ impl Change {
             }
             Action::PutClientClass { class, .. } => format!("client_class {}", class.name),
             Action::RemoveClientClass { name } => format!("client_class {name}"),
+            Action::PutRequestFilter { filter, .. } => format!("request_filter {}", filter.name),
+            Action::RemoveRequestFilter { name } => format!("request_filter {name}"),
             Action::PutRateLimit { name, .. } | Action::RemoveRateLimit { name } => {
                 format!("rate_limit {name}")
             }
@@ -621,6 +638,10 @@ pub fn deploy_file_refusals(document: &Document, app: &str, file: &str) -> Vec<S
         (
             "client classes ([[client_class]])",
             !document.client_class.is_empty(),
+        ),
+        (
+            "request filters ([[request_filter]])",
+            !document.request_filter.is_empty(),
         ),
         (
             "rate limits ([rate_limit.NAME])",
@@ -854,6 +875,8 @@ pub fn plan_declared_with(
     // first, so what follows may name them.
 
     plan_clients(store, document, defined, prune.any(), &mut plan);
+    plan_filters(store, document, defined, &mut plan);
+    let file_filters = &defined.filters;
     let file_conditions = &defined.conditions;
     let file_classes = &defined.client_classes;
 
@@ -1028,6 +1051,31 @@ pub fn plan_declared_with(
         }
     }
 
+    // Section 11.2 (ADR 0148): the names in the access log's lists and
+    // in the filters that nothing defines once the apply is made. What
+    // is so already is not said again.
+
+    let filters = crate::filters::Filters::on_node(file_filters, store, &plan.changes);
+    let filters_were = crate::filters::Filters::on_node(file_filters, store, &[]);
+    plan.warnings.extend(filters.warnings(&filters_were, false));
+
+    for line in filters.notes(&filters_were) {
+        if !plan.notes.contains(&line) {
+            plan.notes.push(line);
+        }
+    }
+
+    let defines = plan.changes.iter().any(|change| {
+        matches!(
+            change.action,
+            Action::PutRequestFilter { .. } | Action::RemoveRequestFilter { .. }
+        )
+    });
+
+    if defines && let Some(circle) = filters.node_circle() {
+        plan.errors.push(circle);
+    }
+
     // Section 4.6 (issue 1428): what a release the apply adds asks for a
     // request that a cap lowers, the caps being those the apply leaves.
 
@@ -1099,6 +1147,7 @@ fn removed_object(action: &Action) -> Option<(crate::deployments::Kind, String)>
         Action::RemoveOverlay { name } => (Kind::Overlay, name.clone()),
         Action::RemoveCondition { name } => (Kind::Condition, name.clone()),
         Action::RemoveClientClass { name } => (Kind::ClientClass, name.clone()),
+        Action::RemoveRequestFilter { name } => (Kind::RequestFilter, name.clone()),
         Action::RemoveRateLimit { name } => (Kind::RateLimit, name.clone()),
         _ => return None,
     })
@@ -1129,6 +1178,7 @@ fn put_object(action: &Action) -> Option<(crate::deployments::Kind, String)> {
         Action::PutOverlay { name, .. } => (Kind::Overlay, name.clone()),
         Action::PutCondition { name, .. } => (Kind::Condition, name.clone()),
         Action::PutClientClass { class, .. } => (Kind::ClientClass, class.name.clone()),
+        Action::PutRequestFilter { filter, .. } => (Kind::RequestFilter, filter.name.clone()),
         Action::PutRateLimit { name, .. } => (Kind::RateLimit, name.clone()),
         _ => return None,
     })
@@ -1412,9 +1462,13 @@ fn plan_app(
 
     let access_log = crate::model::AccessLogSpec::from_table(app);
 
-    if let Err(error) =
-        muru_config::check_access_log(access_log.access_log.as_deref(), access_log.slow.as_deref())
-    {
+    if let Err(error) = muru_config::check_access_log(
+        access_log
+            .access_log
+            .as_ref()
+            .map(muru_config::FilterNames::list),
+        &access_log.access_log_exclude,
+    ) {
         plan.errors.push(format!("{name}: {error}"));
     } else if stored.as_ref().map_or(!access_log.is_empty(), |stored| {
         stored.access_log != access_log
@@ -1871,6 +1925,9 @@ pub struct Defined {
     pub rate_limits: Vec<String>,
     /// The classes of the `[[client_class]]` rules.
     pub client_classes: Vec<String>,
+    /// The request filters of the daemon's file and its access log's
+    /// lists (section 11.2).
+    pub filters: crate::filters::File,
     /// The classes applications define for themselves (ADR 0123), each
     /// with the applications that do: no names of the node, which a
     /// route, a rate limit or an overlay therefore cannot use.
@@ -2113,6 +2170,59 @@ fn plan_clients(store: &Store, document: &Document, file: &Defined, prune: bool,
     }
 }
 
+/// Section 11.2: the changes the document's request filters imply. A name
+/// the daemon's file defines is refused.
+fn plan_filters(store: &Store, document: &Document, file: &Defined, plan: &mut Plan) {
+    use muru_common::filters::Level;
+
+    let stored = store.request_filters().unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    let mut changes = Vec::new();
+
+    for filter in &document.request_filter {
+        let name = &filter.name;
+
+        if !seen.insert(name.clone()) {
+            plan.errors
+                .push(format!("request_filter {name} is declared twice"));
+            continue;
+        }
+
+        if file
+            .filters
+            .filters
+            .iter()
+            .any(|defined| defined.name == *name)
+        {
+            plan.errors.push(format!(
+                "request_filter {name}: the daemon configuration file defines it"
+            ));
+            continue;
+        }
+
+        let read = match muru_config::read_request_filter(filter, Level::Operator) {
+            Ok(read) => read,
+            Err(error) => {
+                plan.errors.push(error);
+                continue;
+            }
+        };
+
+        match stored.iter().find(|stored| stored.name == *name) {
+            Some(stored) if stored == filter => plan.unchanged += 1,
+            stored => changes.push(Change {
+                action: Action::PutRequestFilter {
+                    filter: Box::new(filter.clone()),
+                    new: stored.is_none(),
+                },
+                detail: read.describe(),
+            }),
+        }
+    }
+
+    plan.changes.extend(changes);
+}
+
 /// What a class's rule matches on, as a phrase.
 pub(crate) fn describe_class(class: &ClientClass) -> String {
     let inputs = [
@@ -2304,9 +2414,10 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
             valid = false;
         }
 
-        if let Err(error) =
-            muru_config::check_access_log(host.access_log.as_deref(), host.slow.as_deref())
-        {
+        if let Err(error) = muru_config::check_access_log(
+            host.access_log.as_ref().map(muru_config::FilterNames::list),
+            &host.access_log_exclude,
+        ) {
             plan.errors.push(format!("host {name}: {error}"));
             valid = false;
         }
@@ -3740,6 +3851,20 @@ fn plan_removals(
         }
     }
 
+    for filter in store.request_filters().unwrap_or_default() {
+        if !document
+            .request_filter
+            .iter()
+            .any(|declared| declared.name == filter.name)
+            && reach(Kind::RequestFilter, &filter.name)
+        {
+            plan.changes.push(Change {
+                action: Action::RemoveRequestFilter { name: filter.name },
+                detail: "not declared".to_owned(),
+            });
+        }
+    }
+
     for (name, _) in store.rate_limits().unwrap_or_default() {
         if !document.rate_limit.contains_key(&name) && reach(Kind::RateLimit, &name) {
             plan.changes.push(Change {
@@ -4065,6 +4190,12 @@ fn write(
         Action::RemoveClientClass { name } => {
             writes.delete_client_class(name).map(|()| "removed")?
         }
+        Action::PutRequestFilter { filter, new } => {
+            writes.put_request_filter(filter).map(|()| made(*new))?
+        }
+        Action::RemoveRequestFilter { name } => {
+            writes.delete_request_filter(name).map(|()| "removed")?
+        }
         Action::PutRateLimit { name, limit, new } => {
             writes.put_rate_limit(name, limit).map(|()| made(*new))?
         }
@@ -4133,7 +4264,6 @@ pub fn export(store: &Store, app: Option<&str>) -> Result<Document, StoreError> 
             priority: (app.priority != 0).then_some(app.priority),
             access_log: app.access_log.access_log.clone(),
             access_log_exclude: app.access_log.access_log_exclude.clone(),
-            slow: app.access_log.slow.clone(),
             data_dir: app.data_dir.clone(),
             media_dir: app.media_dir.clone(),
             uploads_dir: app.uploads_dir.clone(),
@@ -4287,6 +4417,47 @@ pub fn export(store: &Store, app: Option<&str>) -> Result<Document, StoreError> 
         .filter(|class| app.is_none() || named.contains(class.name.as_str()))
         .collect();
     document.client_class = classes;
+
+    // Applied request filters (section 11.2), with one application asked
+    // for those that its lists and its hosts' come to name.
+
+    let filters = store.request_filters()?;
+    let mut waiting: Vec<String> = document
+        .app
+        .values()
+        .flat_map(|app| {
+            app.access_log
+                .iter()
+                .flat_map(muru_config::FilterNames::list)
+                .chain(&app.access_log_exclude)
+        })
+        .chain(document.host.values().flat_map(|host| {
+            host.access_log
+                .iter()
+                .flat_map(muru_config::FilterNames::list)
+                .chain(&host.access_log_exclude)
+        }))
+        .cloned()
+        .collect();
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(name) = waiting.pop() {
+        if let Some(filter) = filters.iter().find(|filter| filter.name == name)
+            && wanted.insert(name)
+        {
+            waiting.extend(
+                [&filter.any_of, &filter.all_of, &filter.none_of]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|names| names.list().to_vec()),
+            );
+        }
+    }
+
+    document.request_filter = filters
+        .into_iter()
+        .filter(|filter| app.is_none() || wanted.contains(&filter.name))
+        .collect();
     document.rate_limit = limits.into_iter().collect();
 
     // Overlays (section 9.10): schedules go back to their applications'
@@ -5337,6 +5508,13 @@ fn resolve_settings(
     )
     .map_err(|error| format!("[[tool.muru.client_class]] {error}"))?;
 
+    // Section 11.2: and its request filters. A name in one that nothing
+    // defines refuses nothing.
+
+    let request_filters = table.request_filter.clone();
+    muru_config::read_request_filters(&request_filters, muru_common::filters::Level::Project)
+        .map_err(|error| format!("[tool.muru] {error}"))?;
+
     // Section 7.6 and 7.7: the host's own timeouts and recycling, from
     // the request, else the table, else the defaults of appendix C.
 
@@ -5718,6 +5896,7 @@ fn resolve_settings(
         requests,
         rewrite,
         client_classes,
+        request_filters,
         accel_redirect,
         cgi_local_redirect,
         sendfile_roots,
@@ -7492,6 +7671,7 @@ fn resolve_http_spec(
         requests,
         rewrite,
         client_classes: Vec::new(),
+        request_filters: Vec::new(),
         secrets: BTreeMap::new(),
         places: BTreeMap::new(),
         vars: BTreeMap::new(),
@@ -9640,9 +9820,8 @@ mod tests {
         let store = store_with_shop(&source);
         let mut document = export(&store, None).unwrap();
         let app = document.app.get_mut("shop").unwrap();
-        app.access_log = Some("errors".to_owned());
-        app.slow = Some("250ms".to_owned());
-        app.access_log_exclude = vec!["/healthz".to_owned()];
+        app.access_log = Some(vec!["errors".to_owned(), "slow:250ms".to_owned()].into());
+        app.access_log_exclude = vec!["path:/healthz".to_owned()];
         let planned = |document: &Document| {
             plan(
                 &store,
@@ -9667,7 +9846,7 @@ mod tests {
         );
         assert_eq!(
             change.detail,
-            "access log errors, slow from 250ms, leaving out /healthz"
+            "access log errors, slow:250ms, leaving out path:/healthz"
         );
 
         // Stored, it is exported as written and applies back unchanged.
@@ -9679,28 +9858,11 @@ mod tests {
         assert_eq!(export(&store, None).unwrap(), document);
         assert!(planned(&document).changes.is_empty());
 
-        // It is laid over the node's filter key by key.
-
-        let node = muru_edge::access::Filter {
-            exclude: vec!["/static/*".to_owned()],
-            ..muru_edge::access::Filter::default()
-        };
-        assert_eq!(
-            access_log.over(&node),
-            muru_edge::access::Filter {
-                mode: muru_edge::access::Mode::Errors,
-                slow: std::time::Duration::from_millis(250),
-                exclude: vec!["/static/*".to_owned(), "/healthz".to_owned()],
-                format: muru_edge::access::Format::Json,
-                query: muru_edge::access::Query::Keep,
-            }
-        );
-
         let app = document.app.get_mut("shop").unwrap();
-        app.access_log = Some("quiet".to_owned());
+        app.access_log = Some(vec!["errors".to_owned(), "none".to_owned()].into());
         assert_eq!(
             planned(&document).errors,
-            ["shop: access_log = \"quiet\" is not on, errors or off"]
+            ["shop: access_log: none goes alone in a list"]
         );
     }
 
@@ -11081,6 +11243,103 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn a_request_filter_is_applied_exported_and_pruned() {
+        let store = Store::in_memory().unwrap();
+        let file = Defined {
+            filters: crate::filters::File::from_message(&pb::FileFilters {
+                filters: vec!["name = 'probes'\npaths = ['/healthz']".to_owned()],
+                ..Default::default()
+            }),
+            ..Defined::default()
+        };
+        let planned = |text: &str, prune: bool| {
+            plan(
+                &store,
+                &Document::parse(text).unwrap(),
+                prune,
+                false,
+                &file,
+                &crate::provision::Provisioning::off(),
+            )
+        };
+
+        // A filter and the host whose list names it, in one document.
+
+        let text = "[[request_filter]]\nname = 'noise'\nany_of = ['probes', 'path:/static']\n\n\
+                    [host.main]\nnames = ['shop.example.com']\naccess_log_exclude = ['noise']\n";
+        let first = planned(text, false);
+        assert_eq!((&first.errors, &first.warnings), (&vec![], &vec![]));
+        assert_eq!(
+            first
+                .changes
+                .iter()
+                .find(|change| change.action.name() == "create-request-filter")
+                .map(|change| change.detail.as_str()),
+            Some("any_of = ['probes', 'path:/static']")
+        );
+
+        for change in &first.changes {
+            match &change.action {
+                Action::PutRequestFilter { filter, .. } => {
+                    store.put_request_filter(filter).unwrap();
+                }
+                Action::PutHost { name, host, .. } => store.put_host(name, host).unwrap(),
+                _ => {}
+            }
+        }
+
+        assert!(planned(text, false).changes.is_empty());
+
+        // What is exported is the same filter.
+
+        let exported = export(&store, None).unwrap();
+        assert_eq!(
+            exported.request_filter,
+            Document::parse(text).unwrap().request_filter
+        );
+
+        // Taken away, the host's list names nothing, which is a warning
+        // and not a refusal.
+
+        let pruned = planned(
+            "[host.main]\nnames = ['shop.example.com']\naccess_log_exclude = ['noise']\n",
+            true,
+        );
+        assert!(pruned.errors.is_empty(), "{:?}", pruned.errors);
+        assert_eq!(pruned.warnings.len(), 1, "{:?}", pruned.warnings);
+        assert!(
+            pruned.warnings[0]
+                .starts_with("[host.main] access_log_exclude names the request filter noise"),
+            "{:?}",
+            pruned.warnings
+        );
+        assert!(
+            pruned
+                .changes
+                .iter()
+                .any(|change| change.action.name() == "remove-request-filter")
+        );
+
+        // What is wrong in itself is refused, and so is a name that the
+        // daemon's file has and a circle of names.
+
+        for (text, expected) in [
+            (
+                "[[request_filter]]\nname = 'probes'\nstatus = 200\n",
+                "request_filter probes: the daemon configuration file defines it",
+            ),
+            (
+                "[[request_filter]]\nname = 'quiet'\nany_of = ['still']\n\
+                 [[request_filter]]\nname = 'still'\nany_of = ['quiet']\n",
+                "name each other in a circle",
+            ),
+        ] {
+            let errors = planned(text, false).errors.join("\n");
+            assert!(errors.contains(expected), "{expected}: {errors}");
+        }
     }
 
     #[test]

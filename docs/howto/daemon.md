@@ -292,15 +292,17 @@ what the application's releases may ask for a request beneath them:
 muructl app unset shop env.SHOP_DATABASE processes
 muructl app unset shop timeouts.hard_timeout memory.soft_limit
 muructl app unset shop secrets.db_password client_class.office
+muructl app unset shop request_filter.payments
 muructl app unset shop --all
 muructl app show shop
 ```
 
 `muructl app show` lists what an applied file or `muru.deploy.toml` set
 as well: the [secrets the application's bindings
-name](secrets.md#binding-a-name) as `secrets.NAME`, and its own [client
-classes](client-classes.md) as `client_class.NAME`. `secrets` and
-`client_class` alone remove every one.
+name](secrets.md#binding-a-name) as `secrets.NAME`, its own [client
+classes](client-classes.md) as `client_class.NAME`, and its own [request
+filters](request-filters.md) as `request_filter.NAME`. `secrets`,
+`client_class` and `request_filter` alone remove every one.
 
 The same settings go on an application's table in a file given to
 `muructl apply` (see [declaring applications in
@@ -345,7 +347,7 @@ A deploy reads two things of it for the daemon:
 - the `[app.NAME]` table of the application being deployed: the
   settings `muructl app set` takes, `env`, `secrets`, which binds each
   [secret the project names](secrets.md#under-a-daemon) to a store and
-  key, `[[app.NAME.client_class]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
+  key, `[[app.NAME.client_class]]`, `[[app.NAME.request_filter]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
   [application's table](#declaring-applications-in-files). A relative
   path is taken from the file's directory.
 
@@ -388,10 +390,11 @@ application's table, saying what to use:
 | --- | --- | --- |
 | A table of another application | a deploy reads the table of its own application alone | deploy that application from its own project, or `muructl apply -f` |
 | A release table, or `serving` | a deploy makes its own release, and an apply of the file with `--prune` would remove every release a deploy made | `muructl apply -f`, or take the release tables out |
-| Hosts, routes, upstreams, services, overlays, top-level client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+| Hosts, routes, upstreams, services, overlays, top-level client classes and request filters, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
 
 The application's own [client classes](client-classes.md#under-the-daemon)
-are part of its table, so a deploy reads them:
+and [request filters](request-filters.md#where-filters-are-defined) are
+part of its table, so a deploy reads them:
 
 ```toml
 # muru.deploy.toml
@@ -985,7 +988,8 @@ $ muructl deployment show --app shop --effective
 
 A warning says that a change can go ahead and that something in it is
 probably not what was meant, such as a client class that a worker group
-names and nothing defines. `--strict` makes any warning a failure, for a
+names, or a [request filter](request-filters.md) that a list names, and
+nothing defines. `--strict` makes any warning a failure, for a
 script or a pipeline that is to stop at one. `muructl deploy --dry-run`,
 `muructl apply --dry-run` and `muructl daemon config check` take it:
 
@@ -2331,7 +2335,8 @@ finds nothing to serve.
 file again, checks it whole, and applies what changed:
 
 - the `[proxy]`, `[compression]`, `[error_pages]`, `[error_override]`,
-  `[[client_class]]`, `[rate_limit]` and `[limits]` tables, and the
+  `[[client_class]]`, `[[request_filter]]`, `[rate_limit]` and
+  `[limits]` tables, and the
   `h2c` setting and the `limits` and `proxy` tables of a `[[listener]]`
   entry, which the edge is given at once; a connection already open keeps the limits it was accepted
   under;
@@ -2370,7 +2375,7 @@ file again, checks it whole, and applies what changed:
 - the `[logs]` table: the daemon rotates on the new policy from its
   next check, and a period that changed rotates each file once;
   `reopen_on_rename` turns the check for renamed files on or off at
-  once; the access log's `access_log`, `access_log_exclude`, `slow`,
+  once; the access log's `access_log`, `access_log_exclude`,
   `access_log_format` and `access_log_query` go to the edge at once,
   for the requests completed from then on;
   `on_overflow` and `output_queue` apply to each application at its
