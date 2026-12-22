@@ -34,6 +34,7 @@ pub struct Watch {
     any_of: Vec<Listed>,
     all_of: Vec<Listed>,
     none_of: Vec<Listed>,
+    mark: Vec<Listed>,
     strict: bool,
     /// What the lists may name.
     reach: Reach,
@@ -44,6 +45,7 @@ struct Lists {
     any_of: List,
     all_of: List,
     none_of: List,
+    mark: List,
 }
 
 impl Lists {
@@ -91,6 +93,7 @@ impl Watch {
             any_of: list("any_of", &request.any_of, Kind::Include)?,
             all_of: list("all_of", &request.all_of, Kind::Other)?,
             none_of: list("none_of", &request.none_of, Kind::Other)?,
+            mark: list("mark", &request.mark, Kind::Other)?,
             strict: request.strict,
             reach,
             app: request.app.clone(),
@@ -109,6 +112,7 @@ impl Watch {
             any_of: set.list(&self.any_of),
             all_of: set.list(&self.all_of),
             none_of: set.list(&self.none_of),
+            mark: set.list(&self.mark),
         }
     }
 
@@ -121,6 +125,7 @@ impl Watch {
             ("any_of", &lists.any_of),
             ("all_of", &lists.all_of),
             ("none_of", &lists.none_of),
+            ("mark", &lists.mark),
         ]
         .into_iter()
         .flat_map(|(name, list)| list.missing.iter().map(move |missing| (name, missing)))
@@ -179,8 +184,9 @@ impl Watch {
 }
 
 /// A record as the stream gives it, with what the watcher asked to be
-/// kept of its query string.
-pub fn message(record: &Record, query: Query) -> pb::FinishedRequest {
+/// kept of its query string and the entries of its `mark` that the
+/// request matches.
+fn message(record: &Record, query: Query, marked: Vec<String>) -> pb::FinishedRequest {
     let millis = |time: Option<Duration>| time.map(|time| time.as_secs_f64() * 1000.0);
     let phases = &record.phases;
 
@@ -243,12 +249,22 @@ pub fn message(record: &Record, query: Query) -> pb::FinishedRequest {
         loop_held_ms: millis(record.waits.loop_held),
         read_ms: millis(record.client_times.read),
         send_blocked_ms: millis(record.client_times.send_blocked),
+        marked,
     }
 }
 
 fn unix_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// A request kept for a batch.
+struct Kept {
+    /// Its place among those chosen.
+    order: u64,
+    record: Arc<Record>,
+    /// The entries of `mark` it matches, the first as the lowest bit.
+    marks: u64,
 }
 
 /// The requests of one interval that go in its batch: every `one_in`th
@@ -259,8 +275,10 @@ struct Interval {
     finished: u64,
     matched: u64,
     missed: u64,
+    /// How many of those matched each entry of `mark` matches.
+    marked: Vec<u64>,
     chosen: u64,
-    kept: Vec<(u64, Arc<Record>)>,
+    kept: Vec<Kept>,
 }
 
 impl Interval {
@@ -270,6 +288,7 @@ impl Interval {
             finished: 0,
             matched: 0,
             missed: 0,
+            marked: Vec::new(),
             chosen: 0,
             kept: Vec::new(),
         }
@@ -310,11 +329,20 @@ impl Watching {
 
         self.interval.finished += 1;
 
-        if !self.lists.pass(&mut Tried::new(&self.set, record.facts())) {
+        let mut tried = Tried::new(&self.set, record.facts());
+
+        if !self.lists.pass(&mut tried) {
             return;
         }
 
         self.interval.matched += 1;
+        let marks = self.lists.mark.matching(&mut tried);
+        self.interval.marked.resize(self.watch.mark.len(), 0);
+
+        for (place, count) in self.interval.marked.iter_mut().enumerate() {
+            *count += marks >> place & 1;
+        }
+
         self.passed += 1;
 
         if !(self.passed - 1).is_multiple_of(self.watch.one_in) {
@@ -322,20 +350,25 @@ impl Watching {
         }
 
         self.interval.chosen += 1;
-        let order = self.interval.chosen;
+
+        let kept = Kept {
+            order: self.interval.chosen,
+            record,
+            marks,
+        };
 
         match self.watch.batch_limit() {
             Some(limit) if self.interval.kept.len() >= limit => {
                 // The batch is full: this one takes the place of one
                 // kept with the chance that leaves each as likely.
 
-                let place = (self.next_random() % order) as usize;
+                let place = (self.next_random() % kept.order) as usize;
 
                 if place < limit {
-                    self.interval.kept[place] = (order, record);
+                    self.interval.kept[place] = kept;
                 }
             }
-            _ => self.interval.kept.push((order, record)),
+            _ => self.interval.kept.push(kept),
         }
     }
 
@@ -358,13 +391,23 @@ impl Watching {
     fn batch(&mut self) -> pb::RequestBatch {
         let now = SystemTime::now();
         let mut interval = std::mem::replace(&mut self.interval, Interval::starting(now));
-        interval.kept.sort_by_key(|(order, _)| *order);
+        interval.kept.sort_by_key(|kept| kept.order);
+        let marks = Listed::texts(&self.watch.mark);
+
+        let marked = |bits: u64| {
+            marks
+                .iter()
+                .enumerate()
+                .filter(|(place, _)| bits >> place & 1 == 1)
+                .map(|(_, entry)| entry.clone())
+                .collect()
+        };
 
         pb::RequestBatch {
             requests: interval
                 .kept
                 .iter()
-                .map(|(_, record)| message(record, self.watch.query))
+                .map(|kept| message(&kept.record, self.watch.query, marked(kept.marks)))
                 .collect(),
             matched: interval.matched,
             missed: interval.missed,
@@ -373,6 +416,14 @@ impl Watching {
             one_in: self.watch.one_in as u32,
             max_per_second: self.watch.max_per_second,
             finished: interval.finished,
+            marked: marks
+                .iter()
+                .enumerate()
+                .map(|(place, entry)| pb::MarkCount {
+                    entry: entry.clone(),
+                    requests: interval.marked.get(place).copied().unwrap_or(0),
+                })
+                .collect(),
             unresolved: self.unresolved.clone(),
         }
     }
@@ -484,7 +535,7 @@ mod tests {
         });
 
         let line: serde_json::Value = serde_json::from_str(&json_line(&record)).expect("JSON");
-        let sent = serde_json::to_value(message(&record, Query::Keep)).expect("JSON");
+        let sent = serde_json::to_value(message(&record, Query::Keep, Vec::new())).expect("JSON");
 
         for (name, written) in line.as_object().expect("an object") {
             if name == "time" {
@@ -529,7 +580,7 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(message(&record, watch.query).target, "/cart");
+        assert_eq!(message(&record, watch.query, Vec::new()).target, "/cart");
 
         let refused = Watch::parse(&pb::WatchRequestsRequest {
             query: "all".to_owned(),
@@ -669,6 +720,57 @@ mod tests {
 
         let refused = strict.refuse_strict(&Set::default()).expect_err("refused");
         assert!(refused.contains("all_of names the request filter bots"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mark_chooses_nothing_and_is_counted_before_sampling() {
+        let log = log();
+
+        let mut batches = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                mark: texts(&["errors", "slow:200ms", "bots"]),
+                none_of: texts(&["path:/healthz"]),
+                one_in: 2,
+                ..Default::default()
+            }),
+        ));
+
+        for (status, target, millis) in [
+            (503, "/slow-error", 300),
+            (200, "/not-sampled", 300),
+            (200, "/plain", 10),
+            (503, "/healthz", 10),
+        ] {
+            log.record(record(
+                "shop",
+                status,
+                target,
+                Duration::from_millis(millis),
+            ));
+        }
+
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (4, 3));
+
+        let counts: Vec<(&str, u64)> = batch
+            .marked
+            .iter()
+            .map(|count| (count.entry.as_str(), count.requests))
+            .collect();
+
+        assert_eq!(counts, [("errors", 1), ("slow:200ms", 2), ("bots", 0)]);
+        assert_eq!(batch.unresolved[0].list, "mark");
+
+        assert_eq!(batch.requests.len(), 2);
+        assert_eq!(batch.requests[0].marked, ["errors", "slow:200ms"]);
+        assert!(batch.requests[1].marked.is_empty());
+
+        // The counts begin again with each batch.
+
+        let batch = batches.next().await.expect("a batch");
+        assert!(batch.marked.iter().all(|count| count.requests == 0));
+        assert_eq!(batch.marked.len(), 3);
     }
 
     #[test]

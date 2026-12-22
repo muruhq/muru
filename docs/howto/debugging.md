@@ -183,6 +183,7 @@ The application is optional, and these options narrow what is printed:
 | `--any-of FILTERS` | Only the requests that match at least one of these [request filters](request-filters.md) |
 | `--all-of FILTERS` | Only the requests that match every one of these request filters |
 | `--none-of FILTERS` | Only the requests that match none of these request filters |
+| `--mark FILTERS` | Every request, with the names of those of these request filters it matches |
 | `--for DURATION` | What finishes in this long, such as `15s` or `10m`; then the command ends |
 | `--count N` | N requests; then the command ends |
 
@@ -237,6 +238,20 @@ The lists are applied on the server, before `--one-in` and
 errors alone, and every error is printed while there are fewer than the
 rate asked for. Each list takes 16 entries at most.
 
+`--mark` takes a list too, and leaves out no request. Each line ends with
+the entries the request matches, so it shows what a filter misses beside
+what it catches:
+
+```console
+$ muructl requests shop --follow --mark errors,slow:200ms
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
+2026-12-19T09:53:45.301Z 200 GET /reports 412.0ms shop@r7 worker=0 marked=slow:200ms
+2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 marked=errors,slow:200ms
+```
+
+When sampling leaves requests out, the line on standard error that says
+how many there were also says how many of them each entry matched.
+
 A name that is not defined matches no request, and a warning on standard
 error says so. With `--strict` the command does not start instead.
 
@@ -246,7 +261,7 @@ The command reads `WatchRequests`, a streaming call of the admin API,
 which a program can call directly with the definitions `muructl proto
 export` writes. Its request, `WatchRequestsRequest`, has `app`,
 `release`, `group`, `virtual_host`, `one_in`, `max_per_second`,
-`query`, `any_of`, `all_of`, `none_of` and `strict`, as the options
+`query`, `any_of`, `all_of`, `none_of`, `mark` and `strict`, as the options
 above. It answers with a `RequestBatch` about
 every quarter of a second, including one with no requests when none
 finished, so a reader can tell a quiet server from a stream that
@@ -257,6 +272,7 @@ stopped. A batch has:
 | `requests` | The requests that finished in the interval and were kept, each a `FinishedRequest`, in the order they finished |
 | `finished` | How many requests of the application, release, worker group and virtual host asked for finished in the interval, before the three lists |
 | `matched` | How many of those passed the lists, before `one_in` and `max_per_second` |
+| `marked` | For each entry of `mark`, its `entry` and how many of the matched `requests` it matches |
 | `missed` | How many records were passed over, before the filters, because the reader fell behind |
 | `from_unix_ms`, `until_unix_ms` | The interval the batch covers |
 | `one_in`, `max_per_second` | The sampling in force |

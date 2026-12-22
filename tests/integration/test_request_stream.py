@@ -158,17 +158,22 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
         "4s",
     )
     counted = Following(socket, "--json", "--all-of", "http-errors,path:/item", "--count", "2")
+    marked = Following(socket, "--mark", "errors,slow,path:/item/8")
 
     try:
 
         def started() -> bool:
             assert server.get("/item/0").status == 404
-            return bool(errors.lines and counted.lines)
+            return bool(errors.lines and counted.lines and marked.lines)
 
         wait_for(started)
 
         for path in ("/", "/item/7/hidden", "/item/7/hidden/more", "/item/7/shown", "/item/8"):
             server.get(path)
+
+        wait_for(lambda: any(" /item/8 " in line for line in marked.lines))
+        line = next(line for line in marked.lines if " /item/8 " in line)
+        assert line.endswith(" marked=errors,path:/item/8"), line
 
         # A count ends the command at once, and a period when it is over,
         # each with status 0.
@@ -199,7 +204,7 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
         status, said = empty.ended()
         assert status != 0 and "--any-of has no request filter in it" in said
     finally:
-        for following in (errors, counted):
+        for following in (errors, counted, marked):
             following.stop()
 
         server.stop()

@@ -718,6 +718,17 @@ impl List {
         self.items.iter().any(|item| tried.item(item))
     }
 
+    /// Which entries match, the first as the lowest bit. A list longer
+    /// than 64 is not one this is asked of.
+    pub fn matching(&self, tried: &mut Tried<'_>) -> u64 {
+        self.items
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, item)| tried.item(item))
+            .fold(0, |bits, (place, _)| bits | 1 << place)
+    }
+
     /// Whether every entry matches.
     pub fn all(&self, tried: &mut Tried<'_>) -> bool {
         self.items.iter().all(|item| tried.item(item))

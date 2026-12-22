@@ -693,6 +693,7 @@ message WatchRequestsRequest {
   repeated string any_of = 8;       // only the requests that match one of these entries at least, each a request filter's name, slow:DURATION or path:PATTERN, or all or none alone; every request when empty. A path is compared with the one the application sees when app is set, and else with the client's
   repeated string all_of = 9;       // only those that match every one of these entries
   repeated string none_of = 10;     // only those that match none of these entries
+  repeated string mark = 11;        // entries as those of none_of, which choose nothing: each request says which of them it matches, and each batch counts them
   bool strict = 12;                 // refuse the stream when an entry names a filter that is not defined, when it starts and at no other time
 }
 
@@ -709,7 +710,14 @@ message RequestBatch {
   uint32 one_in = 6;                // the sampling in force, as asked for
   uint32 max_per_second = 7;
   uint64 finished = 8;              // the requests of the interval counted before any_of, all_of and none_of, which matched counts after
+  repeated MarkCount marked = 9;    // how many of the matched requests each entry of mark matches, in the order given
   repeated UnresolvedFilter unresolved = 10; // the entries that name a filter which is not defined now
+}
+
+// How many requests an entry of mark matches.
+message MarkCount {
+  string entry = 1;                 // as it was written
+  uint64 requests = 2;              // before one_in and max_per_second
 }
 
 // An entry of a list that names a request filter which is not defined,
@@ -717,7 +725,7 @@ message RequestBatch {
 // the filter is.
 message UnresolvedFilter {
   string entry = 1;                 // as it was written
-  string list = 2;                  // any_of, all_of or none_of
+  string list = 2;                  // any_of, all_of, none_of or mark
   string release = 3;               // the release the filter is missing for, as APP@RELEASE; empty for a name of the whole node
   string message = 4;               // the warning, whole
 }
@@ -773,6 +781,7 @@ message FinishedRequest {
   optional double loop_held_ms = 45;
   optional double read_ms = 46;     // the client's part: the request arriving
   optional double send_blocked_ms = 47;  // and the client keeping the response from being sent
+  repeated string marked = 48;      // the entries of the call's mark that the request matches, as they were written
 }
 
 // How a WebSocket ended.

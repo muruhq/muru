@@ -4605,6 +4605,16 @@ pub struct RequestsArgs {
     )]
     pub none_of: Option<Vec<String>>,
 
+    /// With --follow, say of each request which of these request filters
+    /// it matches. It leaves out no request.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub mark: Option<Vec<String>>,
+
     /// With --follow, refuse to start when a list names a request
     /// filter that is not defined, instead of warning of it.
     #[arg(long, requires = "follow")]
@@ -4659,6 +4669,10 @@ fn finished_line(request: &pb::FinishedRequest) -> String {
 
     if let Some(end) = &request.websocket {
         line += &format!(" websocket={}:{}", end.by, end.code);
+    }
+
+    if !request.marked.is_empty() {
+        line += &format!(" marked={}", request.marked.join(","));
     }
 
     line
@@ -4718,7 +4732,9 @@ async fn next_batch(
 /// are not defined is said on standard error.
 async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
     let any_of = args.any_of.map(|list| chosen("--any-of", &list));
+    let any_of = any_of.transpose()?.unwrap_or_default();
     let all_of = args.all_of.map(|list| chosen("--all-of", &list));
+    let all_of = all_of.transpose()?.unwrap_or_default();
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let mut batches = client
         .watch_requests(pb::WatchRequestsRequest {
@@ -4729,9 +4745,10 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             one_in: args.one_in.unwrap_or_default(),
             max_per_second: args.max_per_second.unwrap_or_default(),
             query: args.query.unwrap_or_default(),
-            any_of: any_of.transpose()?.unwrap_or_default(),
-            all_of: all_of.transpose()?.unwrap_or_default(),
+            any_of,
+            all_of,
             none_of: entries(&args.none_of.unwrap_or_default()),
+            mark: entries(&args.mark.unwrap_or_default()),
             strict: args.strict,
         })
         .await
@@ -4791,7 +4808,19 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
         let shown = batch.requests.len() as u64;
 
         if batch.matched > shown && !args.output.json {
-            eprintln!("muructl: {shown} of {} requests shown", batch.matched);
+            // Sampling leaves out requests that --mark would have shown
+            // something of, so what it counted among them all is said.
+
+            let counts: String = batch
+                .marked
+                .iter()
+                .map(|count| format!(", {} {}", count.entry, count.requests))
+                .collect();
+
+            eprintln!(
+                "muructl: {shown} of {} requests shown{counts}",
+                batch.matched
+            );
         }
     }
 
