@@ -23,6 +23,12 @@ use crate::told::{Changes, Told};
 /// How often a batch is sent.
 pub const INTERVAL: Duration = Duration::from_millis(250);
 
+/// How much one batch holds of the requests that finished, in bytes or
+/// so. A gRPC client that sets no limit of its own, the daemon's to its
+/// edge among them, refuses a message over 4 MiB, and a batch has the
+/// requests in flight besides.
+const MOST_BYTES: usize = 2 * 1024 * 1024;
+
 /// How long a request is in flight before a watcher that names no age is
 /// told of it.
 const IN_FLIGHT_AGE: Duration = Duration::from_secs(1);
@@ -273,6 +279,32 @@ impl Watch {
             && passes(&self.virtual_host, virtual_host)
     }
 
+    /// What a record comes to in a message, or so: its texts, those of
+    /// every entry of `mark`, and room for its numbers.
+    fn size(&self, record: &Record) -> usize {
+        let marks: usize = self.mark.iter().map(|mark| mark.entry.text.len()).sum();
+        let sent_on: usize = record.redirects.iter().map(String::len).sum();
+        let rewrites: usize = record.rewrites.iter().map(String::len).sum();
+
+        let texts = [
+            &record.request_id,
+            &record.app,
+            &record.release,
+            &record.host,
+            &record.virtual_host,
+            &record.group,
+            &record.mount,
+            &record.method,
+            &record.target,
+            &record.listener,
+            &record.reason,
+            &record.client_class,
+            &record.connection,
+        ];
+
+        400 + marks + sent_on + rewrites + texts.iter().map(|text| text.len()).sum::<usize>()
+    }
+
     /// The most records one batch holds: a batch's share of
     /// `max_per_second`, at least one; none without a limit.
     fn batch_limit(&self) -> Option<usize> {
@@ -379,6 +411,9 @@ struct Interval {
     marked: Vec<u64>,
     chosen: u64,
     kept: Vec<Kept>,
+    /// What those kept come to in a message, or so, while every one that
+    /// is chosen is kept.
+    bytes: usize,
 }
 
 impl Interval {
@@ -391,7 +426,14 @@ impl Interval {
             marked: Vec::new(),
             chosen: 0,
             kept: Vec::new(),
+            bytes: 0,
         }
+    }
+
+    /// Whether a batch has room for no more, so that it is sent before
+    /// its interval has ended.
+    fn is_full(&self) -> bool {
+        self.bytes >= MOST_BYTES
     }
 }
 
@@ -485,14 +527,41 @@ impl Watching {
                     self.interval.kept[place] = kept;
                 }
             }
-            _ => self.interval.kept.push(kept),
+            Some(_) => self.interval.kept.push(kept),
+            None => {
+                self.interval.bytes += self.watch.size(&kept.finished.record);
+                self.interval.kept.push(kept);
+            }
+        }
+    }
+
+    /// Leave out of those kept under `max_per_second` as many as a batch
+    /// has no room for, each as likely to be left out as any other.
+    fn fit(&mut self) {
+        if self.watch.batch_limit().is_none() {
+            return;
+        }
+
+        let size = |watch: &Watch, kept: &Kept| watch.size(&kept.finished.record);
+
+        let mut bytes: usize = self
+            .interval
+            .kept
+            .iter()
+            .map(|kept| size(&self.watch, kept))
+            .sum();
+
+        while bytes > MOST_BYTES && self.interval.kept.len() > 1 {
+            let place = (self.next_random() % self.interval.kept.len() as u64) as usize;
+            let kept = self.interval.kept.swap_remove(place);
+            bytes -= size(&self.watch, &kept);
         }
     }
 
     /// Take the records that wait in the channel, without waiting for
-    /// more.
+    /// more, until the batch is full.
     fn take_waiting(&mut self) {
-        loop {
+        while !self.interval.is_full() {
             match self.records.try_recv() {
                 Ok(record) => self.consider(record),
                 Err(broadcast::error::TryRecvError::Lagged(missed)) => {
@@ -506,6 +575,7 @@ impl Watching {
     /// The batch of the interval that has just ended, and the start of
     /// the next.
     fn batch(&mut self) -> pb::RequestBatch {
+        self.fit();
         let now = SystemTime::now();
         let mut interval = std::mem::replace(&mut self.interval, Interval::starting(now));
         interval.kept.sort_by_key(|kept| kept.order);
@@ -610,7 +680,14 @@ pub fn watch(
                     return Some((batch, watching));
                 }
                 record = watching.records.recv() => match record {
-                    Ok(record) => watching.consider(record),
+                    Ok(record) => {
+                        watching.consider(record);
+
+                        if watching.interval.is_full() {
+                            let batch = watching.batch();
+                            return Some((batch, watching));
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         watching.interval.missed += missed;
                     }
@@ -1015,6 +1092,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_batch_is_never_more_than_a_client_takes() {
+        use prost::Message as _;
+
+        let log = log();
+        let long = format!("/{}", "x".repeat(8000));
+        let mut every = Box::pin(watch(&log, asking(pb::WatchRequestsRequest::default())));
+
+        let mut sampled = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                max_per_second: 100_000,
+                ..Default::default()
+            }),
+        ));
+
+        for _ in 0..1000 {
+            log.record(quick("shop", &long));
+        }
+
+        // Every request is in a batch, though it takes several.
+
+        let mut sent = 0;
+
+        while sent < 1000 {
+            let batch = every.next().await.expect("a batch");
+            assert!(batch.encoded_len() < 3 * 1024 * 1024);
+            assert_eq!(batch.missed, 0);
+            assert_eq!(batch.matched, batch.requests.len() as u64);
+            assert!(!batch.requests.is_empty());
+            sent += batch.requests.len();
+        }
+
+        assert_eq!(sent, 1000);
+
+        // A sample is a smaller one, of all there were.
+
+        let batch = sampled.next().await.expect("a batch");
+        assert_eq!(batch.matched, 1000);
+        assert!((100..1000).contains(&batch.requests.len()));
+        assert!(batch.encoded_len() < 3 * 1024 * 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_watcher_that_falls_behind_is_told_how_many_it_missed() {
         let log = log();
         let mut batches = Box::pin(watch(&log, asking(pb::WatchRequestsRequest::default())));
@@ -1026,9 +1146,18 @@ mod tests {
             log.record(quick("shop", "/"));
         }
 
-        let batch = batches.next().await.expect("a batch");
-        assert_eq!(batch.missed, 100);
-        assert_eq!(batch.matched, crate::access::FINISHED_CAPACITY as u64);
+        // They are more than one batch has room for.
+
+        let (mut missed, mut matched) = (0, 0);
+
+        while matched < crate::access::FINISHED_CAPACITY as u64 {
+            let batch = batches.next().await.expect("a batch");
+            missed += batch.missed;
+            matched += batch.matched;
+        }
+
+        assert_eq!(missed, 100);
+        assert_eq!(matched, crate::access::FINISHED_CAPACITY as u64);
 
         // With no watcher left, a record is sent to no one.
 

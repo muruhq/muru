@@ -272,7 +272,10 @@ above, and `in_flight_limit` and `in_flight_min_age_ms`, which ask for the
 [requests in flight](#the-requests-in-flight-in-the-stream) too. It answers with a `RequestBatch` about
 every quarter of a second, including one with no requests when none
 finished, so a reader can tell a quiet server from a stream that
-stopped. A batch has:
+stopped. A batch is sent sooner when it reaches about 2 MiB of finished
+requests, which keeps it under the 4 MiB that a gRPC client accepts by
+default; with `max_per_second` it holds a smaller sample instead. A batch
+has:
 
 | Field | Meaning |
 | --- | --- |

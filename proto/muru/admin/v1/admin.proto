@@ -704,9 +704,9 @@ message WatchRequestsRequest {
 }
 
 // The requests that finished in one interval, a quarter of a second
-// unless the stream was held up. A batch is sent for an interval in
-// which nothing finished too, so a reader can tell no traffic from a
-// stream that has stopped.
+// unless the stream was held up or the batch was full before it was
+// over. A batch is sent for an interval in which nothing finished too,
+// so a reader can tell no traffic from a stream that has stopped.
 message RequestBatch {
   repeated FinishedRequest requests = 1;  // in the order they finished
   uint64 matched = 2;               // the requests that finished in the interval and passed the filters; requests holds a sample of them when it is shorter, and a count over it is scaled by matched over its length
