@@ -102,7 +102,9 @@ refused when its instances start, or a release the node's memory budget
 has no room for. An interpreter the node does not have is reported and not
 installed. What the deploy would warn of, the dry run warns of too. The
 exit code is 0 when the deploy would go ahead and 1 when it would be
-refused, and `--json` prints the plan as JSON.
+refused, and `--json` prints the plan as JSON. `--strict` makes a
+warning a failure as well (see
+[failing a script on a warning](#failing-a-script-on-a-warning)).
 
 ```
 muructl release list shop
@@ -938,7 +940,8 @@ applied, 2 for a dry run with changes planned, and 1 for errors, for a
 release that did not start, for a change that failed, and for a
 snapshot the edge did not take, which the report names: the changes
 were made, and the edge serves what it had until a later snapshot
-reaches it.
+reaches it. With `--strict` a dry run exits with 1 for a warning too
+(see [failing a script on a warning](#failing-a-script-on-a-warning)).
 
 `muructl deployment export` writes desired state as a file of this form, with
 a header naming the daemon's version, the node, the time and the state
@@ -977,6 +980,41 @@ $ muructl deployment show --app shop --effective
 #   shop@r3: sync_threads = 8 (default)
 ...
 ```
+
+### Failing a script on a warning
+
+A warning says that a change can go ahead and that something in it is
+probably not what was meant, such as a client class that a worker group
+names and nothing defines. `--strict` makes any warning a failure, for a
+script or a pipeline that is to stop at one. `muructl deploy --dry-run`,
+`muructl apply --dry-run` and `muructl daemon config check` take it:
+
+| With `--strict` | Exit code |
+| --- | --- |
+| an error or a refusal, or any warning | 1 |
+| neither, and changes planned (`muructl apply --dry-run`) | 2 |
+| none of those | 0 |
+
+When a warning is the only reason the command failed, its last line, on
+standard error, says so:
+
+```console
+$ muructl apply -f config/ --dry-run --strict
+muru: plan (nothing changed)
+  create-app      shop
+  deploy          shop@r1                  serving: shop.wsgi:application 2x8 from /srv/shop
+muru: deployment shop (automatic: the file declares only the application shop)
+muru: warning: shop@r1: client class search-bot is named by group verified, but no [[client_class]] defines it, so the group takes no requests for it
+muru: --strict: 1 warning is treated as an error
+$ echo $?
+1
+```
+
+Notes, the lines that say what else a change does, do not count. With
+`--json` the warnings are in the answer, with `--strict` or without.
+
+`--strict` is refused on a deploy or an apply without `--dry-run`, which
+goes ahead and warns.
 
 ### Which release serves
 
@@ -2214,7 +2252,11 @@ $ muructl daemon reload
 
 `check FILE` checks a file that is somewhere else, its relative paths
 taken from its own directory, as a daemon started with `--config FILE`
-would read it. `replace FILE` installs a whole file as the daemon's,
+would read it. What the daemon would take and warn of, such as a
+condition that may flap, `check` gives as a warning, and with `--strict`
+it exits with 1 for one (see
+[failing a script on a warning](#failing-a-script-on-a-warning)).
+`replace FILE` installs a whole file as the daemon's,
 checked in the daemon's place, written and reloaded, and takes `-` for
 standard input, for a script that generates the file:
 

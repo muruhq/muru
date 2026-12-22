@@ -5696,6 +5696,11 @@ pub struct DeployArgs {
     #[arg(long)]
     dry_run: bool,
 
+    /// With --dry-run, exit with 1 when the plan has any warning, as
+    /// when the deploy would be refused. Notes do not count.
+    #[arg(long)]
+    strict: bool,
+
     /// Record KEY=VALUE with the release, such as
     /// description=TEXT or url=URL; repeatable. Over what is filled from
     /// git, and KEY= leaves a filled key out.
@@ -7126,6 +7131,8 @@ impl ReleaseArgs {
 
 /// Deploy a release, or with --dry-run report what deploying it would do.
 pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
+    check_strict(args.strict, args.dry_run, "deploy")?;
+
     let source = args.source();
     let source = source
         .canonicalize()
@@ -7278,7 +7285,11 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
             print_deploy_plan(&plan);
         }
 
-        return Ok(i32::from(!plan.refusals.is_empty()));
+        return Ok(strict_code(
+            args.strict,
+            deploy_plan_warnings(&plan).count(),
+            i32::from(!plan.refusals.is_empty()),
+        ));
     }
 
     // The daemon is given the snapshot, which it holds already when the
@@ -12166,6 +12177,11 @@ pub struct ApplyArgs {
     #[arg(long)]
     dry_run: bool,
 
+    /// With --dry-run, exit with 1 when the plan has any warning, as for
+    /// an error, whether or not changes are planned. Notes do not count.
+    #[arg(long)]
+    strict: bool,
+
     /// Also remove what the files do not contain, of the deployments
     /// they belong to. The deployment default is reached only with
     /// --prune=default; with --prune=all every deployment is, so the
@@ -12216,8 +12232,10 @@ pub struct ApplyArgs {
 
 /// Apply declarative configuration. The exit code is 0 when nothing
 /// changed or everything applied, 2 for a dry run with changes planned
-/// and 1 for errors.
+/// and 1 for errors, and with --strict for a dry run with a warning.
 pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
+    check_strict(args.strict, args.dry_run, "apply")?;
+
     let Loaded {
         documents,
         files,
@@ -12269,7 +12287,11 @@ pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
         }
     }
 
-    Ok(exit_code(&report, args.dry_run))
+    Ok(strict_code(
+        args.strict,
+        report.warnings.len(),
+        exit_code(&report, args.dry_run),
+    ))
 }
 
 /// The configuration subcommands.
@@ -13169,6 +13191,40 @@ fn exit_code(report: &pb::ConfigReport, planning: bool) -> i32 {
     }
 
     0
+}
+
+/// Refuse `--strict` on a deploy or an apply that is not a dry run (issue
+/// 1423), before anything is asked of the daemon: it goes ahead and
+/// warns, and a script that gave the flag would take it to have stopped.
+/// Not left to clap, whose exit code of 2 a script reads as changes
+/// planned.
+fn check_strict(strict: bool, dry_run: bool, command: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !strict || dry_run,
+        "--strict is for a dry run: give it with --dry-run. muructl {command} without --dry-run \
+         goes ahead and warns"
+    );
+    Ok(())
+}
+
+/// The exit code of a dry run or a check whose code is `code` without
+/// `--strict` (section 10.4, issue 1423): with it any warning makes it 1.
+/// When `--strict` alone is why, a line on standard error says so, as the
+/// last one, so that a warning can be told from a refusal.
+pub(crate) fn strict_code(strict: bool, warnings: usize, code: i32) -> i32 {
+    if !strict || warnings == 0 || code == 1 {
+        return code;
+    }
+
+    eprintln!(
+        "muru: --strict: {}",
+        if warnings == 1 {
+            "1 warning is treated as an error".to_owned()
+        } else {
+            format!("{warnings} warnings are treated as errors")
+        }
+    );
+    1
 }
 
 /// The time now, as Unix milliseconds.
@@ -17615,6 +17671,32 @@ up 1 1700000000000
         assert_eq!(samples[0]["labels"]["path"], "a\"b\\c\nd");
         assert_eq!(samples[0]["labels"]["x"], "1");
         assert_eq!(samples[0]["value"], "NaN");
+    }
+
+    #[test]
+    fn strict_makes_a_warning_1_and_changes_no_other_exit_code() {
+        // The code without --strict, whether there are warnings, and the
+        // code with it (issue 1423).
+
+        for (code, warnings, strict) in [
+            (0, 0, 0),
+            (0, 1, 1),
+            (1, 0, 1),
+            (1, 2, 1),
+            (2, 0, 2),
+            (2, 2, 1),
+        ] {
+            assert_eq!(super::strict_code(true, warnings, code), strict);
+            assert_eq!(super::strict_code(false, warnings, code), code);
+        }
+
+        assert!(super::check_strict(true, true, "apply").is_ok());
+        assert!(super::check_strict(false, false, "apply").is_ok());
+        let refused = super::check_strict(true, false, "apply").unwrap_err();
+        assert!(
+            refused.to_string().contains("give it with --dry-run"),
+            "{refused}"
+        );
     }
 
     #[test]

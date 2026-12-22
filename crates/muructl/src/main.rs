@@ -1616,6 +1616,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => exit_with(runtime, admin::daemon_status(socket, files, output.json)),
         Command::Daemon {
+            command: admin::DaemonCommand::Config { command },
+        } => exit_with(runtime, daemon_config::run(command)),
+        Command::Daemon {
             command: admin::DaemonCommand::Reset(args),
         } => exit_with(runtime, async move { daemon_reset::reset(*args) }),
         Command::Daemon { command } => runtime.block_on(async move {
@@ -1644,7 +1647,9 @@ fn main() -> anyhow::Result<()> {
                 admin::DaemonCommand::Status { .. } => {
                     unreachable!("daemon status is matched on its own")
                 }
-                admin::DaemonCommand::Config { command } => daemon_config::run(command).await,
+                admin::DaemonCommand::Config { .. } => {
+                    unreachable!("daemon config is matched on its own")
+                }
                 admin::DaemonCommand::Reset(_) => {
                     unreachable!("daemon reset is matched on its own")
                 }
