@@ -543,6 +543,13 @@ pub fn left_naming_removed(store: &Store, declared: &Declared, plan: &Plan) -> V
 /// one line for each, such as a route whose application was removed. A
 /// store that an apply or a command left whole has none, so each is a
 /// fault of Muru's own, which `muructl doctor store` reports.
+///
+/// A client class, a rate limit and a condition are not among them: the
+/// daemon's file may define one, and can change without the store. So
+/// what names nothing else, a host, a rate limit and a worker group, is
+/// not looked at. A group's class may be its application's own or
+/// defined nowhere, which is a warning, and its host may be a name that
+/// a host answers to.
 pub fn dangling(store: &Store) -> Result<Vec<String>, crate::store::StoreError> {
     let mut held: BTreeSet<Target> = BTreeSet::new();
     let apps = store.apps()?;
@@ -574,18 +581,6 @@ pub fn dangling(store: &Store) -> Result<Vec<String>, crate::store::StoreError> 
         held.insert(object(Kind::Service, &stored.name));
     }
 
-    for (_, class) in store.client_classes()? {
-        held.insert(object(Kind::ClientClass, &class.name));
-    }
-
-    for (name, _) in store.rate_limits()? {
-        held.insert(object(Kind::RateLimit, &name));
-    }
-
-    for (name, _) in store.conditions()? {
-        held.insert(object(Kind::Condition, &name));
-    }
-
     // What each object names, by how a message says the object.
 
     let mut naming: Vec<(String, Vec<Target>)> = Vec::new();
@@ -601,28 +596,8 @@ pub fn dangling(store: &Store) -> Result<Vec<String>, crate::store::StoreError> 
         ));
     }
 
-    for (name, table) in store.hosts()? {
-        naming.push((format!("host {name}"), host(&table)));
-    }
-
-    for (name, table) in store.rate_limits()? {
-        naming.push((format!("rate_limit {name}"), rate_limit(&table)));
-    }
-
     for (name, table) in store.overlays()? {
         naming.push((format!("overlay {name}"), overlay(&table, &route_apps)));
-    }
-
-    for release in &releases {
-        for group in &release.spec.groups {
-            naming.push((
-                format!(
-                    "{}@{}: worker group {}",
-                    release.app, release.id, group.name
-                ),
-                self::group(&group.client_class, &group.host),
-            ));
-        }
     }
 
     // A rollout under way names its two releases; one that has ended is
@@ -640,12 +615,18 @@ pub fn dangling(store: &Store) -> Result<Vec<String>, crate::store::StoreError> 
         }
     }
 
+    let of_the_file = |target: &Target| {
+        matches!(
+            target,
+            Target::Object(Kind::ClientClass | Kind::RateLimit | Kind::Condition, _)
+        )
+    };
     let mut found = Vec::new();
 
     for (what, names) in naming {
         let missing: BTreeSet<&Target> = names
             .iter()
-            .filter(|target| !held.contains(target))
+            .filter(|target| !of_the_file(target) && !held.contains(target))
             .collect();
 
         for target in missing {

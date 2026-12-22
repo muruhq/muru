@@ -381,6 +381,22 @@ def test_a_node_wide_class_added_and_taken_away_says_what_it_does(tmp_path: Path
         assert restored in daemon.muructl("daemon", "reload").stderr
         assert recorded() == []
 
+        # The store holds neither the file's class nor the project's, and
+        # is sound (issue 1433).
+
+        sound = subprocess.run(
+            [
+                str(support.muructl_path()),
+                "doctor",
+                "store",
+                "--state-dir",
+                str(tmp_path / "state"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert sound.returncode == 0, sound
+
         # An applied class: the dry run says what the apply then does.
 
         node = tmp_path / "node.toml"
