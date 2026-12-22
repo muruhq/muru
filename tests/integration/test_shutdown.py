@@ -173,12 +173,15 @@ def test_what_outruns_the_budget_is_killed(tmp_path: Path) -> None:
         # the workers' exit grace and the edge's second are what is left of
         # the budget, the worker gives up on it at once to keep that exit
         # grace, and the daemon exits cleanly with nothing left running.
+        # The bound is far below the request's 30 seconds and has room for
+        # a loaded machine, which has taken more than the budget (issue
+        # 1429).
 
         started = time.monotonic()
         daemon.process.send_signal(signal.SIGTERM)
         assert daemon.process.wait(timeout=30) == 0
         elapsed = time.monotonic() - started
-        assert 0.8 < elapsed < 4, elapsed
+        assert 0.8 < elapsed < 15, elapsed
         thread.join(timeout=10)
         assert outcome and outcome != ["status 200"], outcome
         assert "still in flight" in daemon.log()
