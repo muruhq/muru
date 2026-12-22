@@ -802,4 +802,8 @@ message InFlightRequest {
   int32 worker = 10;                    // -1 when none has it
   uint64 started_unix_ms = 11;
   uint64 age_ms = 12;
+  string host = 13;                     // the name the request matched its virtual host with, else the host the client asked for
+  string virtual_host = 14;             // that host's name in the configuration; empty when none took the request
+  string client_class = 15;
+  string app_path = 16;                 // the path the application sees, when it is not the one the client asked for
 }

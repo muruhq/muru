@@ -2,9 +2,10 @@
 //! streams them (design specification section 11.12): each record the
 //! access log keeps, as a message with the fields of its JSON line, in a
 //! batch every quarter of a second, with lists of request filters and
-//! sampling. The edge sends each record to a bounded channel and never
-//! waits for a watcher, so one that is slow misses records and is told
-//! how many.
+//! sampling, and beside them, for a watcher that asks, what changed in
+//! the requests in flight. The edge sends each record to a bounded
+//! channel and never waits for a watcher, so one that is slow misses
+//! records and is told how many.
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,9 +18,18 @@ use muru_proto::admin::v1 as pb;
 use tokio::sync::broadcast;
 
 use crate::access::{AccessLog, Finished, Query, Record};
+use crate::told::{Changes, Told};
 
 /// How often a batch is sent.
 pub const INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long a request is in flight before a watcher that names no age is
+/// told of it.
+const IN_FLIGHT_AGE: Duration = Duration::from_secs(1);
+
+/// The most requests in flight one batch tells of, whatever is asked
+/// for: what is over it is in the next.
+const IN_FLIGHT_MOST: usize = 1000;
 
 /// What a watcher asked for, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,10 +50,15 @@ pub struct Watch {
     reach: Reach,
     /// The application whose filters they are, empty for the node's.
     of: String,
+    /// The most requests in flight one batch tells of; 0 when the watcher
+    /// does not ask for them.
+    pub(crate) in_flight_limit: usize,
+    /// How long a request is in flight before it is told of.
+    pub(crate) in_flight_min_age: Duration,
 }
 
 /// The lists of a watch with their names resolved.
-struct Lists {
+pub(crate) struct Lists {
     any_of: List,
     all_of: List,
     none_of: List,
@@ -56,6 +71,32 @@ impl Lists {
         (self.any_of.is_empty() || self.any_of.any(tried))
             && self.all_of.all(tried)
             && !self.none_of.any(tried)
+    }
+
+    /// The entries of `mark` that a request matches, the first as the
+    /// lowest bit, or none when it does not pass the lists.
+    pub(crate) fn marks(&self, tried: &mut Tried<'_>) -> Option<u64> {
+        self.pass(tried).then(|| self.mark.matching(tried))
+    }
+}
+
+/// The lists of a watch resolved in each set of filters that a request
+/// was tried against, until the definitions change.
+#[derive(Default)]
+pub(crate) struct Resolved(Vec<(Arc<Set>, Lists)>);
+
+impl Resolved {
+    /// The lists of `watch` as `set` has their names.
+    pub(crate) fn of(&mut self, watch: &Watch, set: &Arc<Set>) -> &Lists {
+        let place = match self.0.iter().position(|(of, _)| Arc::ptr_eq(of, set)) {
+            Some(place) => place,
+            None => {
+                self.0.push((Arc::clone(set), watch.lists(set)));
+                self.0.len() - 1
+            }
+        };
+
+        &self.0[place].1
     }
 }
 
@@ -120,7 +161,27 @@ impl Watch {
             one_in: u64::from(request.one_in.max(1)),
             max_per_second: request.max_per_second,
             query,
+            in_flight_limit: (request.in_flight_limit as usize).min(IN_FLIGHT_MOST),
+            in_flight_min_age: match request.in_flight_min_age_ms {
+                0 => IN_FLIGHT_AGE,
+                least => Duration::from_millis(u64::from(least)).max(INTERVAL),
+            },
         })
+    }
+
+    /// What is kept of a query string, on top of the log's own choice.
+    pub(crate) fn query(&self) -> Query {
+        self.query
+    }
+
+    /// The entries of `mark` that `bits` has, the first as the lowest.
+    pub(crate) fn marked(&self, bits: u64) -> Vec<String> {
+        self.mark
+            .iter()
+            .enumerate()
+            .filter(|(place, _)| bits >> place & 1 == 1)
+            .map(|(_, listed)| listed.entry.text.clone())
+            .collect()
     }
 
     /// The lists with their names resolved in `set`.
@@ -201,15 +262,15 @@ impl Watch {
         Err(messages.join("\n"))
     }
 
-    /// Whether a record passes the filters by application, release,
+    /// Whether a request passes the filters by application, release,
     /// group and virtual host.
-    fn takes(&self, record: &Record) -> bool {
+    pub(crate) fn takes(&self, app: &str, release: &str, group: &str, virtual_host: &str) -> bool {
         let passes = |wanted: &str, has: &str| wanted.is_empty() || wanted == has;
 
-        passes(&self.app, &record.app)
-            && passes(&self.release, &record.release)
-            && passes(&self.group, &record.group)
-            && passes(&self.virtual_host, &record.virtual_host)
+        passes(&self.app, app)
+            && passes(&self.release, release)
+            && passes(&self.group, group)
+            && passes(&self.virtual_host, virtual_host)
     }
 
     /// The most records one batch holds: a batch's share of
@@ -344,7 +405,10 @@ struct Watching {
     defined: Arc<Defined>,
     unresolved: Vec<pb::UnresolvedFilter>,
     /// The lists resolved in each set of filters met since.
-    lists: Vec<(Arc<Set>, Lists)>,
+    lists: Resolved,
+    /// The requests in flight the watcher has been told of, when it asks
+    /// for them.
+    told: Option<Told>,
     records: broadcast::Receiver<Arc<Finished>>,
     ticks: tokio::time::Interval,
     /// The requests that passed the filters so far, for `one_in`.
@@ -366,37 +430,28 @@ impl Watching {
 
     /// Take a record into the interval, if it passes.
     fn consider(&mut self, finished: Arc<Finished>) {
-        if !self.watch.takes(&finished.record) {
+        let record = &finished.record;
+
+        if !self.watch.takes(
+            &record.app,
+            &record.release,
+            &record.group,
+            &record.virtual_host,
+        ) {
             return;
         }
 
         self.interval.finished += 1;
 
         let set = &finished.set;
-
-        let place = match self.lists.iter().position(|(of, _)| Arc::ptr_eq(of, set)) {
-            Some(place) => place,
-            None => {
-                self.lists.push((Arc::clone(set), self.watch.lists(set)));
-                self.lists.len() - 1
-            }
-        };
-
-        let lists = &self.lists[place].1;
+        let lists = self.lists.of(&self.watch, set);
         let mut tried = Tried::known(set, finished.record.facts(), &finished.answers);
-        let passes = lists.pass(&mut tried);
-
-        let marks = if passes {
-            lists.mark.matching(&mut tried)
-        } else {
-            0
-        };
-
+        let marks = lists.marks(&mut tried);
         finished.answers.learn(&tried);
 
-        if !passes {
+        let Some(marks) = marks else {
             return;
-        }
+        };
 
         self.interval.matched += 1;
         self.interval.marked.resize(self.watch.mark.len(), 0);
@@ -459,28 +514,40 @@ impl Watching {
         // What a name means follows the definitions: a reload, an apply
         // or a deploy since the last batch changed them.
 
-        if let Some(defined) = self.log.upgrade().map(|log| log.defined())
+        let log = self.log.upgrade();
+
+        if let Some(defined) = log.as_ref().map(|log| log.defined())
             && !Arc::ptr_eq(&defined, &self.defined)
         {
             self.unresolved = self.watch.unresolved(&defined);
             self.defined = defined;
-            self.lists.clear();
+            self.lists = Resolved::default();
         }
 
-        let marked = |bits: u64| {
-            marks
-                .iter()
-                .enumerate()
-                .filter(|(place, _)| bits >> place & 1 == 1)
-                .map(|(_, entry)| entry.clone())
-                .collect()
+        let in_flight = match (&mut self.told, &log) {
+            (Some(told), Some(log)) => told.changes(
+                std::time::Instant::now(),
+                log,
+                &self.watch,
+                &self.defined,
+                &mut self.lists,
+            ),
+            _ => Changes::default(),
         };
 
         pb::RequestBatch {
+            in_flight: in_flight.entries,
+            in_flight_left: in_flight.left,
+            in_flight_waiting: in_flight.waiting,
+            in_flight_min_age_ms: in_flight.min_age_ms,
+            in_flight_reset: in_flight.reset,
             requests: interval
                 .kept
                 .iter()
-                .map(|kept| message(&kept.finished.record, self.watch.query, marked(kept.marks)))
+                .map(|kept| {
+                    let marked = self.watch.marked(kept.marks);
+                    message(&kept.finished.record, self.watch.query, marked)
+                })
                 .collect(),
             matched: interval.matched,
             missed: interval.missed,
@@ -515,7 +582,8 @@ pub fn watch(
     let defined = log.defined();
 
     let watching = Watching {
-        lists: Vec::new(),
+        lists: Resolved::default(),
+        told: (watch.in_flight_limit > 0).then(Told::default),
         unresolved: watch.unresolved(&defined),
         defined,
         log: Arc::downgrade(log),
@@ -702,6 +770,40 @@ mod tests {
 
     fn texts(entries: &[&str]) -> Vec<String> {
         entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_requests_in_flight_are_told_of_when_they_are_asked_for() {
+        let log = log();
+        let live = log.begin(&quick("shop", "/"));
+
+        // Without a limit a batch says nothing of them, and with one the
+        // age in force, which is never under the time between batches.
+
+        let mut plain = Box::pin(watch(&log, asking(pb::WatchRequestsRequest::default())));
+        let batch = plain.next().await.expect("a batch");
+        assert_eq!(
+            (batch.in_flight_min_age_ms, batch.in_flight_reset),
+            (0, false)
+        );
+
+        for (asked, in_force) in [(0, 1000), (100, 250), (4000, 4000)] {
+            let mut batches = Box::pin(watch(
+                &log,
+                asking(pb::WatchRequestsRequest {
+                    in_flight_limit: 1_000_000,
+                    in_flight_min_age_ms: asked,
+                    ..Default::default()
+                }),
+            ));
+
+            let batch = batches.next().await.expect("a batch");
+            assert_eq!(batch.in_flight_min_age_ms, in_force);
+            assert!(batch.in_flight_reset && batch.in_flight.is_empty());
+            assert!(!batches.next().await.expect("a batch").in_flight_reset);
+        }
+
+        drop(live);
     }
 
     #[tokio::test(start_paused = true)]

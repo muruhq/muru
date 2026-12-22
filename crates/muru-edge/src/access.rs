@@ -438,12 +438,12 @@ impl InForce {
             .unwrap_or(&self.node)
     }
 
-    /// What a record keeps of the query string: its virtual host's
-    /// choice, else the node's.
-    fn query(&self, record: &Record) -> Query {
+    /// What the record of a request that `virtual_host` took keeps of the
+    /// query string: that host's choice, else the node's.
+    fn query(&self, virtual_host: &str) -> Query {
         self.choices
             .hosts
-            .get(&record.virtual_host)
+            .get(virtual_host)
             .and_then(|choice| choice.query)
             .unwrap_or(self.choices.node.query)
     }
@@ -926,9 +926,32 @@ impl Drop for WebSocket {
     }
 }
 
+/// A target without its query string.
+fn path_of(target: &str) -> &str {
+    target.split('?').next().unwrap_or("")
+}
+
+/// The names a filter's hosts may give a request by, `names` being the
+/// one it carried and that of the declared host its virtual host is like
+/// where they are kept.
+fn hosts_of<'a>(
+    host: &'a str,
+    virtual_host: &'a str,
+    names: Option<&'a [Option<String>; 2]>,
+) -> [Option<&'a str>; 3] {
+    [
+        match names {
+            Some(names) => names[0].as_deref(),
+            None => Some(host),
+        },
+        Some(virtual_host).filter(|name| !name.is_empty()),
+        names.and_then(|names| names[1].as_deref()),
+    ]
+}
+
 impl Record {
     fn path(&self) -> &str {
-        self.target.split('?').next().unwrap_or("")
+        path_of(&self.target)
     }
 
     /// What a request filter reads of the record.
@@ -943,14 +966,7 @@ impl Record {
             client_path,
             app_path: self.app_path.as_deref().unwrap_or(client_path),
             method: &self.method,
-            hosts: [
-                match &self.names {
-                    Some(names) => names[0].as_deref(),
-                    None => Some(self.host.as_str()),
-                },
-                Some(self.virtual_host.as_str()).filter(|name| !name.is_empty()),
-                self.names.as_ref().and_then(|names| names[1].as_deref()),
-            ],
+            hosts: hosts_of(&self.host, &self.virtual_host, self.names.as_ref()),
             virtual_host: &self.virtual_host,
             client_class: &self.client_class,
             app: &self.app,
@@ -1127,22 +1143,27 @@ fn shard(id: u64) -> usize {
 }
 
 /// A request in flight: what was known when it arrived, and its progress.
-struct Live {
+pub(crate) struct Live {
     started: Instant,
     started_at: SystemTime,
-    request_id: String,
+    pub(crate) request_id: String,
     client: IpAddr,
-    app: String,
-    release: String,
-    group: String,
+    pub(crate) app: String,
+    pub(crate) release: String,
+    pub(crate) group: String,
+    host: String,
+    pub(crate) virtual_host: String,
+    names: Option<[Option<String>; 2]>,
+    client_class: String,
     method: String,
     target: String,
+    app_path: Option<String>,
     progress: Mutex<Progress>,
 }
 
 /// What the edge has learned of a request in flight since it arrived.
-#[derive(Clone, Copy, Default)]
-struct Progress {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
     /// A worker or a managed server has it; until then it is queued.
     running: bool,
     worker: Option<usize>,
@@ -1188,10 +1209,18 @@ pub struct LiveRequest {
     pub release: String,
     /// The worker group.
     pub group: String,
+    /// The virtual host that matched, else the host the client asked for.
+    pub host: String,
+    /// The configured name of the virtual host that took the request.
+    pub virtual_host: String,
+    /// The client class.
+    pub client_class: String,
     /// The HTTP method.
     pub method: String,
-    /// The path with its query string.
+    /// The path with what its record will keep of its query string.
     pub target: String,
+    /// The path the release sees, when it is not the client's.
+    pub app_path: Option<String>,
     /// When it arrived.
     pub started: SystemTime,
     /// How long ago.
@@ -1208,9 +1237,39 @@ pub struct LiveRequest {
 }
 
 impl Live {
-    fn listed(&self, now: Instant) -> LiveRequest {
-        let progress = *self.progress.lock().expect("live request poisoned");
+    /// What the edge has learned of it so far.
+    pub(crate) fn progress(&self) -> Progress {
+        *self.progress.lock().expect("live request poisoned")
+    }
 
+    /// How long it has been in flight.
+    pub(crate) fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
+    /// What a request filter reads of it: its age in place of its time,
+    /// and nothing of a response it does not have.
+    pub(crate) fn facts(&self, age: Duration) -> muru_common::filters::Facts<'_> {
+        let client_path = path_of(&self.target);
+
+        muru_common::filters::Facts {
+            client_path,
+            app_path: self.app_path.as_deref().unwrap_or(client_path),
+            method: &self.method,
+            hosts: hosts_of(&self.host, &self.virtual_host, self.names.as_ref()),
+            virtual_host: &self.virtual_host,
+            client_class: &self.client_class,
+            app: &self.app,
+            group: &self.group,
+            status: None,
+            reason: None,
+            total: Some(age),
+            websocket_close: None,
+        }
+    }
+
+    /// It as a listing has it, with `query` of its query string.
+    pub(crate) fn listed(&self, progress: Progress, age: Duration, query: Query) -> LiveRequest {
         let kind = match (progress.kind, progress.streaming) {
             (Kind::Wsgi, false) => "wsgi",
             (Kind::Wsgi, true) => "wsgi streaming",
@@ -1228,10 +1287,14 @@ impl Live {
             app: self.app.clone(),
             release: self.release.clone(),
             group: self.group.clone(),
+            host: self.host.clone(),
+            virtual_host: self.virtual_host.clone(),
+            client_class: self.client_class.clone(),
             method: self.method.clone(),
-            target: self.target.clone(),
+            target: query.apply(&self.target),
+            app_path: self.app_path.clone(),
             started: self.started_at,
-            age: now.saturating_duration_since(self.started),
+            age,
             running: progress.running,
             kind: kind.to_owned(),
             worker: progress.worker,
@@ -1360,8 +1423,13 @@ impl AccessLog {
             app: record.app.clone(),
             release: record.release.clone(),
             group: record.group.clone(),
+            host: record.host.clone(),
+            virtual_host: record.virtual_host.clone(),
+            names: record.names.clone(),
+            client_class: record.client_class.clone(),
             method: record.method.clone(),
             target: record.target.clone(),
+            app_path: record.app_path.clone(),
             progress: Mutex::new(Progress::default()),
         });
         self.live[shard(id)]
@@ -1375,23 +1443,48 @@ impl AccessLog {
         }
     }
 
-    /// The requests in flight now, the oldest first (section 11.7).
+    /// The requests in flight now, the oldest first (section 11.7), each
+    /// with what its record will keep of its query string.
     pub fn requests(&self) -> Vec<LiveRequest> {
         let now = Instant::now();
+        let in_force = self.in_force();
         let mut requests: Vec<LiveRequest> = self
-            .live
+            .live_since(now, Duration::ZERO)
             .iter()
-            .flat_map(|shard| {
-                shard
-                    .lock()
-                    .expect("live requests poisoned")
-                    .values()
-                    .map(|live| live.listed(now))
-                    .collect::<Vec<_>>()
+            .map(|(_, live)| {
+                let query = in_force.query(&live.virtual_host);
+                live.listed(live.progress(), live.age(now), query)
             })
             .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.age));
         requests
+    }
+
+    /// The requests that have been in flight for `least` by `now`, each
+    /// with its number, in the order they arrived. A map is held for no
+    /// longer than it takes to test the ages of what it has.
+    pub(crate) fn live_since(&self, now: Instant, least: Duration) -> Vec<(u64, Arc<Live>)> {
+        let mut found = Vec::new();
+
+        for shard in &self.live {
+            found.extend(
+                shard
+                    .lock()
+                    .expect("live requests poisoned")
+                    .iter()
+                    .filter(|(_, live)| live.age(now) >= least)
+                    .map(|(id, live)| (*id, Arc::clone(live))),
+            );
+        }
+
+        found.sort_unstable_by_key(|(id, _)| *id);
+        found
+    }
+
+    /// What the record of a request that `virtual_host` took will keep
+    /// of its query string, as the log is set now.
+    pub(crate) fn query_of(&self, virtual_host: &str) -> Query {
+        self.in_force().query(virtual_host)
     }
 
     /// Count a redirect hop (section 4.10) in the metrics of the
@@ -1416,7 +1509,7 @@ impl AccessLog {
         // memory are alike.
 
         let in_force = self.in_force();
-        let query = in_force.query(&record);
+        let query = in_force.query(&record.virtual_host);
 
         if query != Query::Keep {
             record.target = query.apply(&record.target);

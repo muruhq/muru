@@ -118,7 +118,9 @@ shop@r7              reports      0       -              2/4      4.1s          
 
 `--list` lists them, the oldest first, with `--limit` (100) on how many:
 the age, whether the request is queued or running, its kind, the worker
-that has it, the method and target, the client and the request id.
+that has it, the method and target, the client and the request id. The
+target has as much of the query string as [the access log's
+records](logging.md#the-query-string) keep.
 
 ```console
 $ muructl requests shop --list --limit 5
@@ -266,7 +268,8 @@ which a program can call directly with the definitions `muructl proto
 export` writes. Its request, `WatchRequestsRequest`, has `app`,
 `release`, `group`, `virtual_host`, `one_in`, `max_per_second`,
 `query`, `any_of`, `all_of`, `none_of`, `mark` and `strict`, as the options
-above. It answers with a `RequestBatch` about
+above, and `in_flight_limit` and `in_flight_min_age_ms`, which ask for the
+[requests in flight](#the-requests-in-flight-in-the-stream) too. It answers with a `RequestBatch` about
 every quarter of a second, including one with no requests when none
 finished, so a reader can tell a quiet server from a stream that
 stopped. A batch has:
@@ -290,6 +293,40 @@ Under the daemon the stream continues when the edge is replaced or
 restarted, with a gap of up to about a second in which no batch is
 sent. It ends when the daemon itself is replaced by `muructl daemon
 upgrade`, and the reader calls again.
+
+### The requests in flight in the stream
+
+With `in_flight_limit` set in the call, each batch also says what changed
+in the requests in flight since the batch before, so that a program can
+keep a table of them and show a request while it runs or waits:
+
+| Field | Meaning |
+| --- | --- |
+| `in_flight` | The requests that are new to the reader and those that changed, such as from queued to running, each whole as an `InFlightRequest`, the message `muructl requests --list` reads. `age_ms` is the age when the batch was made, and a request that only grew older is not sent again |
+| `in_flight_left` | Those to take out of the table, each with its `request_id`, and `finished`, which is false for one that is in flight still and no longer passes the filters |
+| `in_flight_waiting` | How many more there are to tell of, when a batch has no room for them. The next batches have them |
+| `in_flight_min_age_ms` | The age from which a request is told of, as it is in force |
+| `in_flight_reset` | Empty the table first: the batch is the first of the stream, or the first from an edge that took the place of another |
+
+For each batch, empty the table if `in_flight_reset` is set, take out
+`in_flight_left`, then put in `in_flight` by `request_id`.
+
+- `in_flight_limit` is the most entries one batch has in `in_flight`, up to
+  1000. A batch also stops at about 1 MiB of them, for requests with long
+  URLs.
+- `in_flight_min_age_ms` is a second when it is not set, and at least 250.
+- `app`, `release`, `group`, `virtual_host`, `any_of`, `all_of` and
+  `none_of` choose these requests too, and `mark` marks them. `slow` and
+  `slower_than` are compared with the age so far. A filter that asks for a
+  status, a reason or how a WebSocket closed matches no request in flight,
+  so `errors` in `none_of` leaves none of them out.
+- `one_in` and `max_per_second` do not apply to them.
+- `target` has as much of the query string as the request's record will
+  have.
+
+A request in flight has its `host`, `virtual_host` and `client_class`, and
+`app_path`, the path the application sees when that is not the one the
+client asked for.
 
 ## Stacks
 

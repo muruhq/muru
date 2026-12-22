@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 use std::time::UNIX_EPOCH;
 
+use muru_proto::admin::v1 as admin;
 use muru_proto::edge::v1 as pb;
 
-use crate::access::{AccessLog, Side};
+use crate::access::{AccessLog, LiveRequest, Side};
 use crate::routing::Routing;
 
 type Groups = BTreeMap<(String, String, String), pb::RequestGroup>;
@@ -86,26 +87,7 @@ pub fn report(log: &AccessLog, routing: &Routing, app: &str, limit: usize) -> pb
         }
     }
 
-    let requests = live
-        .iter()
-        .take(limit)
-        .map(|request| pb::InFlightRequest {
-            request_id: request.request_id.clone(),
-            client: request.client.to_string(),
-            app: request.app.clone(),
-            release: request.release.clone(),
-            group: request.group.clone(),
-            method: request.method.clone(),
-            target: request.target.clone(),
-            state: if request.running { "running" } else { "queued" }.to_owned(),
-            kind: request.kind.clone(),
-            worker: request
-                .worker
-                .map_or(-1, |worker| i32::try_from(worker).unwrap_or(i32::MAX)),
-            started_unix_ms: request.started.duration_since(UNIX_EPOCH).map_or(0, millis),
-            age_ms: millis(request.age),
-        })
-        .collect();
+    let requests = live.iter().take(limit).cloned().map(message).collect();
 
     pb::Requests {
         in_flight: clamp(live.len()),
@@ -114,11 +96,61 @@ pub fn report(log: &AccessLog, routing: &Routing, app: &str, limit: usize) -> pb
     }
 }
 
+/// A request in flight as the edge lists it.
+fn message(request: LiveRequest) -> pb::InFlightRequest {
+    pb::InFlightRequest {
+        client: request.client.to_string(),
+        state: if request.running { "running" } else { "queued" }.to_owned(),
+        worker: request
+            .worker
+            .map_or(-1, |worker| i32::try_from(worker).unwrap_or(i32::MAX)),
+        started_unix_ms: request.started.duration_since(UNIX_EPOCH).map_or(0, millis),
+        age_ms: millis(request.age),
+        request_id: request.request_id,
+        app: request.app,
+        release: request.release,
+        group: request.group,
+        method: request.method,
+        target: request.target,
+        kind: request.kind,
+        host: request.host,
+        virtual_host: request.virtual_host,
+        client_class: request.client_class,
+        app_path: request.app_path.unwrap_or_default(),
+    }
+}
+
+/// And as the admin API does, with the entries of a watch's `mark` that
+/// it matches.
+pub(crate) fn admin_message(request: LiveRequest, marked: Vec<String>) -> admin::InFlightRequest {
+    admin_request(message(request), marked)
+}
+
+fn admin_request(request: pb::InFlightRequest, marked: Vec<String>) -> admin::InFlightRequest {
+    admin::InFlightRequest {
+        request_id: request.request_id,
+        client: request.client,
+        app: request.app,
+        release: request.release,
+        group: request.group,
+        method: request.method,
+        target: request.target,
+        state: request.state,
+        kind: request.kind,
+        worker: request.worker,
+        started_unix_ms: request.started_unix_ms,
+        age_ms: request.age_ms,
+        host: request.host,
+        virtual_host: request.virtual_host,
+        client_class: request.client_class,
+        app_path: request.app_path,
+        marked,
+    }
+}
+
 /// The report as the admin API answers it, which the daemon and a
 /// development run both serve.
-pub fn admin_list(report: pb::Requests) -> muru_proto::admin::v1::RequestList {
-    use muru_proto::admin::v1 as admin;
-
+pub fn admin_list(report: pb::Requests) -> admin::RequestList {
     admin::RequestList {
         in_flight: report.in_flight,
         groups: report
@@ -142,20 +174,7 @@ pub fn admin_list(report: pb::Requests) -> muru_proto::admin::v1::RequestList {
         requests: report
             .requests
             .into_iter()
-            .map(|request| admin::InFlightRequest {
-                request_id: request.request_id,
-                client: request.client,
-                app: request.app,
-                release: request.release,
-                group: request.group,
-                method: request.method,
-                target: request.target,
-                state: request.state,
-                kind: request.kind,
-                worker: request.worker,
-                started_unix_ms: request.started_unix_ms,
-                age_ms: request.age_ms,
-            })
+            .map(|request| admin_request(request, Vec::new()))
             .collect(),
     }
 }

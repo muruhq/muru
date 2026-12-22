@@ -4848,6 +4848,7 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             none_of: entries(&args.none_of.unwrap_or_default()),
             mark: entries(&args.mark.unwrap_or_default()),
             strict: args.strict,
+            ..Default::default()
         })
         .await
         .map_err(explain)?

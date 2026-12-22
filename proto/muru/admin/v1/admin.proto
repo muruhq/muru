@@ -699,6 +699,8 @@ message WatchRequestsRequest {
   repeated string none_of = 10;     // only those that match none of these entries
   repeated string mark = 11;        // entries as those of none_of, which choose nothing: each request says which of them it matches, and each batch counts them
   bool strict = 12;                 // refuse the stream when an entry names a filter that is not defined, when it starts and at no other time
+  uint32 in_flight_limit = 13;      // tell of the requests in flight too, with at most this many entries in one batch, and never more than 1000; 0 for none
+  uint32 in_flight_min_age_ms = 14; // tell of a request once it has been in flight this long; a second when 0, and never less than the 250 ms between batches
 }
 
 // The requests that finished in one interval, a quarter of a second
@@ -716,6 +718,18 @@ message RequestBatch {
   uint64 finished = 8;              // the requests of the interval counted before any_of, all_of and none_of, which matched counts after
   repeated MarkCount marked = 9;    // how many of the matched requests each entry of mark matches, in the order given
   repeated UnresolvedFilter unresolved = 10; // the entries that name a filter which is not defined now
+  repeated InFlightRequest in_flight = 11; // with in_flight_limit set, the requests in flight that are new to the reader and those that changed since it was told of them, each whole, in the order they arrived. An age is not a change. A reader keeps them by request_id, and takes in_flight_left out before it puts these in
+  repeated InFlightLeft in_flight_left = 12; // those the reader was told of that are to be taken out
+  uint32 in_flight_waiting = 13;    // how many more there are to tell of, which later batches have
+  uint32 in_flight_min_age_ms = 14; // the age in force; 0 without in_flight_limit
+  bool in_flight_reset = 15;        // forget every request in flight told of before this batch: it is the first of a stream, or of the edge that took the place of the one before
+}
+
+// A request in flight that a reader was told of and that is to be taken
+// out of what it keeps.
+message InFlightLeft {
+  string request_id = 1;
+  bool finished = 2;                // it is in flight no longer; otherwise it no longer passes the filters, or was sent on inside the edge and is told of again
 }
 
 // How many requests an entry of mark matches.
@@ -1059,6 +1073,11 @@ message InFlightRequest {
   int32 worker = 10;                // its index within its group; -1 when none has it
   uint64 started_unix_ms = 11;
   uint64 age_ms = 12;
+  string host = 13;                 // the name the request matched its virtual host with, else the host the client asked for
+  string virtual_host = 14;         // that host's name in the configuration; empty when none took the request
+  string client_class = 15;
+  string app_path = 16;             // the path the application sees, when it is not the one the client asked for; empty otherwise
+  repeated string marked = 17;      // from WatchRequests: the entries of mark it matches so far
 }
 
 message ListAppsRequest {}
