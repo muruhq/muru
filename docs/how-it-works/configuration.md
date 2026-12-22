@@ -388,8 +388,9 @@ for it.
 | The node bounds a wider cap | 500MB | route 1GB | 100MB, and it is reported |
 
 A limit the application asked for and a cap lowered is reported by
-`muructl run` and `muructl serve` as they start and by `muructl deploy`,
-with the cap and what raises it. `muructl release show`, `muructl
+`muructl run` and `muructl serve` as they start, and by `muructl deploy`
+and `muructl apply` for the release they add, with the cap and what
+raises it. `muructl release show`, `muructl
 deployment show --effective` and `--print-config` show it afterwards,
 and the 413 or 504 page of a request a cap bounded names the cap.
 

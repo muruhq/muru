@@ -105,6 +105,25 @@ def test_strict_fails_a_dry_run_or_a_check_for_a_warning(tmp_path: Path) -> None
         assert "the deploy would be refused" in unusable.stdout, unusable.stdout
         assert "--strict" not in unusable.stderr, unusable.stderr
 
+        # An apply that adds the same release has the same warning of the
+        # limit, held to the caps of its own file, and once the release is
+        # recorded there is nothing more to say (issue 1428).
+
+        settings.write_text(plain + "max_body_size = '20MB'\n")
+        added = tmp_path / "added.toml"
+        added.write_text(
+            "[app.shop.limits]\nmax_body_size = '5MB'\n\n[app.shop.release.r1]\n"
+            f"source = '{project}'\npython = '{sys.executable}'\n"
+        )
+        lowered = (
+            "shop@r1: the release asks for max_body_size 20MB; lowered to the cap of 5MB "
+            "(application shop's limits)"
+        )
+        assert lowered in plan(2, added).stdout
+        assert last_line(plan(1, added, "--strict")) == ONE
+        assert lowered in run(0, "apply", "-f", str(added)).stdout
+        assert "--strict" not in plan(0, added, "--strict").stderr
+
         # The daemon's file, the daemon's own and one that is elsewhere.
         # set gives the same warning when it writes the file.
 

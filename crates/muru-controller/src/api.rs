@@ -668,7 +668,11 @@ impl Admin for Service {
         let maintenance = app_maintenance(&self.handle.store).map_err(internal)?(&app.name);
         let owners = self.handle.store.ownership().map_err(internal)?;
         Ok(Response::new(pb::App {
-            caps_in_force: self.caps_in_force(&app.name),
+            caps_in_force: self.caps_in_force(&crate::caps::Around::after(
+                &self.handle.store,
+                &app.name,
+                &[],
+            )),
             deployment: owner_of(&owners, Kind::App, &app.name),
             ..app_message(app, maintenance)
         }))
@@ -1231,6 +1235,7 @@ impl Admin for Service {
         // is made against.
 
         let mut file_changes = Vec::new();
+        let mut planned = Vec::new();
         let mut after = None;
 
         if let (Some(file), Some(spec)) = (&file, &spec) {
@@ -1243,6 +1248,7 @@ impl Admin for Service {
             );
             file_changes = plan.changes.iter().map(change_line).collect();
             after = Some(config::app_after(app.clone(), &request.app, &plan.changes));
+            planned = plan.changes;
         }
 
         let after = after.as_ref();
@@ -1333,8 +1339,13 @@ impl Admin for Service {
             placing.warnings.push(undeclared_release(&request.app, &id));
         }
 
+        // Section 4.6: the caps as the file leaves them, which are those
+        // the release would come under.
+
+        let around = crate::caps::Around::after(store, &request.app, &planned);
+
         Ok(Response::new(pb::DeployPlan {
-            caps_in_force: self.caps_in_force(&request.app),
+            caps_in_force: self.caps_in_force(&around),
             deployment: placing.name,
             deployment_origin: placing.phrase,
             notes: placing.notes,
@@ -1346,12 +1357,8 @@ impl Admin for Service {
             lowered: spec
                 .as_ref()
                 .map(|spec| {
-                    crate::caps::lowered_for(
-                        &self.handle.store,
-                        &request.app,
-                        spec,
-                        &self.handle.info.limits.read().expect("limits poisoned"),
-                    )
+                    let limits = self.handle.info.limits.read().expect("limits poisoned");
+                    around.lowered(spec, &limits)
                 })
                 .unwrap_or_default(),
             commands,
@@ -6967,12 +6974,10 @@ fn app_message(app: crate::model::App, (maintenance, by): (bool, String)) -> pb:
 impl Service {
     /// Issue 1255: the caps in force on what an application may ask
     /// for a request, the node's alone for one that does not exist.
-    fn caps_in_force(&self, app: &str) -> Vec<pb::RequestCap> {
+    fn caps_in_force(&self, around: &crate::caps::Around) -> Vec<pb::RequestCap> {
         let info = &self.handle.info;
 
-        crate::caps::in_force_for(
-            &self.handle.store,
-            app,
+        around.in_force(
             &info.limits.read().expect("limits poisoned"),
             &info.caps_stated.read().expect("caps poisoned"),
         )
