@@ -3395,7 +3395,6 @@ mod tests {
             compression: None,
             limits: None,
             access_log: None,
-            access_log_overrides: Vec::new(),
             listener_limits: Vec::new(),
             listener_proxies: Vec::new(),
             worker_sockets: Vec::new(),

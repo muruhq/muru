@@ -962,7 +962,6 @@ Everything is under one directory named as the file is.
 | `config/effective.toml` | The configuration in force as `muructl deployment show --effective` writes it: applications, releases, virtual hosts and routes as the active overlays leave them |
 | `config/in-force.json` | What is in force outside the configuration: each rollout and where it stands, the sizes releases are pinned at, the applications and virtual hosts in maintenance mode, and each overlay's state |
 | `config/daemon.toml` | The daemon's own configuration file |
-| `config/access-log-overrides.json` | The changes `muructl logging access` has in force |
 | `config/logging-setup.json` | The logging and warnings setup each running release's workers have in force, by `APP@RELEASE`, as [`muructl debug logging`](#logging-setup) gives it with `--json` |
 | `config/logger-levels.json` | The logger levels `muructl logging level` has changed in each running release's workers, by `APP@RELEASE`, as the command lists them with `--json` |
 | `config/routing-snapshot.json` | The version of the routing snapshot in force, which an access log record's `snapshot` names |

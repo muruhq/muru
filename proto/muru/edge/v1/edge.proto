@@ -102,7 +102,7 @@ message Snapshot {
   repeated H2cPolicy h2c = 16;          // section 6.13: listeners that limit cleartext HTTP/2; every client elsewhere
   Limits limits = 17;                   // section 4.6: the limits in force; the edge keeps its current ones when absent
   AccessLog access_log = 18;            // section 11.2: the records the access log writes; the edge keeps its current choice when absent
-  repeated AccessLogOverride access_log_overrides = 19; // section 11.2: changes in force for a period, the newest last; only with access_log
+  reserved 19;                          // was access_log_overrides: changes to the access log for a period (issue 1422)
   repeated ListenerLimits listener_limits = 20; // section 4.18: listeners' own limits, over the snapshot's; read only with limits
   repeated ListenerProxy listener_proxies = 21; // section 4.7: listeners' own trusted proxies, in place of proxy for their connections
   bool no_host = 22;                    // sections 4.3 and 4.5: several applications serve and no host chooses; every request is 421
@@ -135,18 +135,6 @@ message AccessLogChoice {
   string format = 4;                    // json or combined; the node's when empty (a virtual host's choice only)
   string file = 5;                      // the file that takes the host's records in place of the node's, as a path; the node's when empty
   string query = 6;                     // keep, mask or drop the target's query string; the node's when empty (a virtual host's choice only)
-}
-
-// Section 11.2: a change to which access records are written, for a
-// period, over the filters: for one application or every one, and for
-// some paths or every path. The newest in force that covers a request
-// decides for it, with the slow threshold of the filter it replaces; one
-// that names paths writes them even where the filter leaves them out.
-message AccessLogOverride {
-  string mode = 1;                      // on, errors or off
-  string app = 2;                       // every application when empty
-  repeated string paths = 3;            // path patterns, as AccessLog's exclude; every path when empty
-  uint64 until_unix_ms = 4;             // when it ends
 }
 
 // Section 4.6: the limits and timeouts the edge enforces, durations in

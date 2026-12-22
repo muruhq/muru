@@ -93,7 +93,6 @@ Commands that act on a running system use the admin API (Appendix B). A command 
 | Observability | muructl metrics | Print the node's metrics as Prometheus text | 11.1 |
 | Observability | muructl debug logging [APP[@RELEASE]] | The logging and warnings setup each worker has in force: loggers with levels, effective levels, handlers and where each level came from, the logging module's switches and the warnings filters. Reads only. Flags: --worker, --all, --json | 11.7 |
 | Observability | muructl logging level RELEASE | Time-limited logger levels, or --reset; with neither, the levels changed this way in each worker and until when | 11.4 |
-| Observability | muructl logging access MODE | Time-limited changes to which requests the access log writes, for an application and paths, the list of those in force, or --reset | 11.2 |
 | Observability | muructl debug stacks TARGET | Python stacks of every thread with the request each is serving, merged across workers. Flags: --worker | 11.7 |
 | Observability | muructl debug tasks TARGET | asyncio task tree and loop lag of ASGI workers | 11.7 |
 | Observability | muructl debug profile TARGET --for | Sampling profile written as collapsed stacks or pstats. Flags: --worker, --requests, --path, --format | 11.7 |

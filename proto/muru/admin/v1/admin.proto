@@ -85,10 +85,6 @@ service Admin {
   // replaced stay, and a replacement already started is finished.
   rpc CancelRestart(CancelRestartRequest) returns (RestartReleaseResponse);
 
-  // Change which requests the access log writes for a
-  // period, put the changes back, or list those in force.
-  rpc OverrideAccessLog(OverrideAccessLogRequest) returns (AccessLogOverrides);
-
   // A single-use link that signs a browser in to the
   // dashboard, which shows and never changes.
   rpc DashboardLogin(DashboardLoginRequest) returns (DashboardLoginLink);
@@ -1637,27 +1633,6 @@ message MaintenanceStatus {
   bool on = 2;
   uint64 since_unix_ms = 3;         // when it was turned on, 0 when off
   string host = 4;                  // the virtual host, or empty for an application
-}
-
-message OverrideAccessLogRequest {
-  string mode = 1;                  // on, errors or off; empty, with reset false, lists the changes in force
-  string app = 2;                   // one application; every application when empty
-  repeated string paths = 3;        // path patterns the change covers; every path when empty
-  uint64 duration_ms = 4;           // how long the change lasts; required with a mode
-  bool reset = 5;                   // put back the changes, those for app when one is given
-}
-
-message AccessLogOverrides {
-  repeated AccessLogOverride overrides = 1; // in force after the request, the newest last
-  uint32 reset = 2;                 // how many a reset put back
-}
-
-// A change in force.
-message AccessLogOverride {
-  string mode = 1;
-  string app = 2;                   // every application when empty
-  repeated string paths = 3;        // every path when empty
-  uint64 until_unix_ms = 4;         // when it ends
 }
 
 message GetScaleStatusRequest {
