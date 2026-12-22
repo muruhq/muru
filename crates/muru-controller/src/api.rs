@@ -4904,7 +4904,8 @@ fn node_classes(handle: &Handle) -> Vec<String> {
 
 /// The application's own client classes that apply to a release's
 /// requests now (ADR 0123), in the order they are tried, each with
-/// where it is defined.
+/// where it is defined, and then those its groups and rules name that
+/// nothing defines (issue 1425).
 fn own_classes(release: &Release, handle: &Handle) -> Vec<String> {
     let own = handle
         .store
@@ -4919,6 +4920,12 @@ fn own_classes(release: &Release, handle: &Handle) -> Vec<String> {
         .sources
         .into_iter()
         .map(|(name, by)| format!("{name} ({by})"))
+        .chain(
+            classed
+                .undefined(&node)
+                .iter()
+                .map(crate::clients::Undefined::row),
+        )
         .collect()
 }
 

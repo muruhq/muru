@@ -192,6 +192,9 @@ seconds, under `muructl run`, `muructl serve` and a daemon.
   muru: warning: client class ai-crawler is named by group crawlers, but no [[client_class]] defines it, so the group takes no requests for it
   ```
 
+  Under the daemon it can be [found afterward](#finding-a-class-nothing-defines)
+  as well.
+
 - **What reports the class.** The access log, the metrics and
   `muru.client_class` give the class the request ended with, whichever
   level named it.
@@ -277,6 +280,38 @@ client classes
   ai-crawler ([[app.shop.client_class]])
   partner (the project)
 ```
+
+### Finding a class nothing defines
+
+While a release that takes requests has a worker group or a `requests`
+rule that names a class nothing defines, `muructl release show` lists
+the class as not defined, with what names it:
+
+```console
+$ muructl release show shop@r4
+client classes
+  ai-crawler ([[app.shop.client_class]])
+  partner (the project)
+  search-bot (not defined; named by group verified)
+```
+
+The daemon records when that begins and when it ends:
+
+| Event | Level | When |
+| --- | --- | --- |
+| `client_class.undefined` | warning | a release that takes requests names a class nothing defines, after a deploy, a rollback, an apply or a reload |
+| `client_class.resolved` | info | the class is defined, or the release takes no requests any more |
+
+```console
+$ muructl events
+    31 14:20:07 warning  client_class.undefined shop@r4      client class search-bot is named by group verified, but no [[client_class]] defines it, so the group takes no requests for it
+```
+
+The subject is the release, and each class has an event of its own. A
+release takes requests when it serves its application, when a route's
+traffic gives it a share or a class, or when it is the candidate of a
+rollout under way. A daemon that starts again records only what changed
+while it was stopped.
 
 ## Routing by class
 

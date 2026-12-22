@@ -1756,7 +1756,7 @@ message Release {
   string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
   repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
   repeated string deploy_warnings = 57; // from a deploy: what it warns of, a client class a group or a rule names that nothing defines
-  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"
+  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"; then each class its worker groups and requests rules name that nothing defines, as "NAME (not defined; named by WHAT)"
   repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
   string revision_note = 60;        // set when its templates name ${app:revision} and its metadata records no commit, so the reference is empty: what says so (issue 1246)
 }

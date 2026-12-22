@@ -2553,6 +2553,11 @@ struct Daemon {
     app_clients: HashMap<(String, String), crate::clients::ClientPolicies>,
     /// Which rate limits are refusing requests, for the events.
     enforcement: crate::clients::Enforcement,
+    /// The client classes that releases name and nothing defines (issue
+    /// 1425), and whether something may have changed them: a snapshot
+    /// was made since the last look.
+    undefined_classes: crate::clients::UndefinedWatch,
+    classes_due: bool,
     /// The applications in maintenance mode (section 4.12), with when
     /// each was put there.
     maintenance: HashMap<String, u64>,
@@ -3383,6 +3388,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         clients,
         app_clients: HashMap::new(),
         enforcement: crate::clients::Enforcement::default(),
+        undefined_classes: crate::clients::UndefinedWatch::default(),
+        classes_due: true,
         maintenance: HashMap::new(),
         host_maintenance: HashMap::new(),
         warm_ups: BTreeMap::new(),
@@ -3754,6 +3761,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.check_detours().await;
                 daemon.check_clock();
                 daemon.watch_rate_limits(samples.as_deref());
+                daemon.watch_undefined_classes();
             }
         }
 
@@ -5611,7 +5619,8 @@ impl Daemon {
         self.clients = clients;
 
         // Section 4.14 (issues 1424 and 1425): what that did to the
-        // applications, for the answer and the log.
+        // applications, for the answer and the log. The warnings are in
+        // the log as the events of the releases they are about.
 
         let taking = crate::clients::taking_requests(&self.store, &[]);
         let classes =
@@ -5619,10 +5628,6 @@ impl Daemon {
 
         for note in &classes.notes {
             tracing::info!("{note}");
-        }
-
-        for warning in &classes.warnings {
-            tracing::warn!("{warning}");
         }
 
         if self.file_conditions != settings.conditions {
@@ -7359,6 +7364,23 @@ impl Daemon {
             .iter()
             .map(|class| class.name.clone())
             .collect()
+    }
+
+    /// Section 4.14 (issue 1425): a release that takes requests naming a
+    /// client class nothing defines is an event when it begins and when
+    /// it ends. Whatever can change it ends in a snapshot, and it is
+    /// looked at once the change is whole.
+    fn watch_undefined_classes(&mut self) {
+        if !std::mem::take(&mut self.classes_due) {
+            return;
+        }
+
+        let node = self.node_class_names();
+
+        for event in self.undefined_classes.observe(&self.store, &node) {
+            self.events
+                .emit(event.kind, &event.subject, event.level, &event.message);
+        }
     }
 
     /// Section 4.15: a rate limit that begins refusing or holding
@@ -12334,6 +12356,7 @@ impl Daemon {
     /// without it, and a worker that accepts a connection and never
     /// answers is not going to.
     async fn push_snapshot(&mut self) -> Result<(), String> {
+        self.classes_due = true;
         let snapshot = self.build_snapshot();
         let applied = self
             .edge

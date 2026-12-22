@@ -173,7 +173,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | Platform | daemon.started, daemon.upgraded, daemon.restarted, edge.replaced, snapshot.applied, snapshot.rejected, certificate.renewed, certificate.issued, certificate.expiring, logs.reopened, logs.rotated, logs.truncated, logs.pruned, clock.unsynchronized, clock.synchronized, disk.low, disk.recovered, events.sink.failing, events.sink.recovered, events.sink.lost, events.past_retention (sent to a watcher, never stored) |
 | Warnings | preload.unsafe_import, preload.fell_back, release.import_failed, memory.leak_suspected, upload_spool.full, upstream.unhealthy, upstream.unusable, output.dropping, output.held, output.failing, output.caught_up, output.relay_restarting |
 | Overlays | overlay.activated, overlay.ended, overlay.skipped, overlay.would_activate, overlay.warming, overlay.promoted, overlay.end_refused |
-| Clients | ratelimit.enforcing, client_class.list_reloaded |
+| Clients | ratelimit.enforcing, client_class.list_reloaded, client_class.undefined, client_class.resolved |
 | Dashboard | dashboard.login_issued |
 | A tunnel | tunnel.started, tunnel.exited, tunnel.failed, tunnel.crash_looping, tunnel.gave_up, tunnel.stopped, tunnel.killed, tunnel.up, tunnel.down (section 13.17), and for a named tunnel tunnel.adopted as well, with tunnel.restarted and tunnel.restart_failed for a restart of a daemon's agent by hand, a daemon's under the subject `tunnel NAME` (section 13.18) |
 | Commands | command.started, command.finished, command.failed |

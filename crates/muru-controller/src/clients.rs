@@ -391,6 +391,46 @@ impl Undefined {
             .map(|named| undefined_line(&named.class, &named.what, named.takes))
             .collect()
     }
+
+    /// The class as `muructl release show` lists it.
+    pub fn row(&self) -> String {
+        format!("{} (not defined; named by {})", self.class, self.namers())
+    }
+
+    /// The class, what names it and what that comes to, as the event
+    /// says it.
+    pub fn message(&self) -> String {
+        let count = |takes: &str| {
+            self.named
+                .iter()
+                .filter(|named| named.takes == takes)
+                .count()
+        };
+        let mut takes = Vec::new();
+
+        match count(GROUP_TAKES) {
+            0 => {}
+            1 => takes.push(GROUP_TAKES),
+            _ => takes.push("the groups take no requests for it"),
+        }
+
+        match count(RULE_TAKES) {
+            0 => {}
+            1 => takes.push(RULE_TAKES),
+            _ => takes.push("the rules apply to no request for it"),
+        }
+
+        undefined_line(&self.class, &self.namers(), &takes.join(" and "))
+    }
+
+    fn namers(&self) -> String {
+        let names: Vec<&str> = self.named.iter().map(|named| named.what.as_str()).collect();
+
+        match names.as_slice() {
+            [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            names => names.concat(),
+        }
+    }
 }
 
 /// A release with what it takes to tell which classes apply to its
@@ -681,6 +721,103 @@ pub fn node_names(file: &[String], store: &Store, changes: &[Change]) -> Vec<Str
         .cloned()
         .chain(applied.into_iter().filter(|name| !file.contains(name)))
         .collect()
+}
+
+/// The key under which the node remembers the classes that releases
+/// name and nothing defines.
+const REMEMBERED: &str = "client_class.undefined";
+
+/// The classes that releases which take requests name and nothing
+/// defines (issue 1425), as they were when last looked at, which the
+/// store remembers, so that a daemon that starts again says nothing of
+/// one that was there before.
+#[derive(Debug, Default)]
+pub struct UndefinedWatch {
+    /// Each as the application, the release and the class; none until
+    /// the store has been read.
+    seen: Option<BTreeSet<(String, String, String)>>,
+}
+
+/// A class that began or ceased to be named and not defined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndefinedEvent {
+    /// The event's type.
+    pub kind: &'static str,
+    /// `APP@RELEASE`.
+    pub subject: String,
+    /// Its level.
+    pub level: &'static str,
+    /// What it says.
+    pub message: String,
+}
+
+impl UndefinedWatch {
+    /// Look again, on a node that defines the classes `node`: what began
+    /// and what ended since the last look.
+    pub fn observe(&mut self, store: &Store, node: &[String]) -> Vec<UndefinedEvent> {
+        let seen = self.seen.take().unwrap_or_else(|| {
+            store
+                .node_value(REMEMBERED)
+                .ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default()
+        });
+        let taking = taking_requests(store, &[]);
+        let mut now = BTreeSet::new();
+        let mut events = Vec::new();
+
+        for release in &taking {
+            for undefined in release.undefined(node) {
+                let key = (
+                    release.app.clone(),
+                    release.id.clone(),
+                    undefined.class.clone(),
+                );
+
+                if !seen.contains(&key) {
+                    events.push(UndefinedEvent {
+                        kind: "client_class.undefined",
+                        subject: format!("{}@{}", release.app, release.id),
+                        level: "warning",
+                        message: undefined.message(),
+                    });
+                }
+
+                now.insert(key);
+            }
+        }
+
+        for (app, id, class) in seen.difference(&now) {
+            let takes = taking
+                .iter()
+                .any(|release| release.app == *app && release.id == *id);
+
+            events.push(UndefinedEvent {
+                kind: "client_class.resolved",
+                subject: format!("{app}@{id}"),
+                level: "info",
+                message: if takes {
+                    format!("client class {class} is defined now")
+                } else {
+                    format!(
+                        "the release takes no requests any more, and so none are missed for \
+                         want of client class {class}"
+                    )
+                },
+            });
+        }
+
+        if now != seen
+            && let Ok(text) = serde_json::to_string(&now)
+            && let Err(error) = store.set_node_value(REMEMBERED, &text)
+        {
+            tracing::warn!(%error, "the client classes that nothing defines could not be recorded");
+        }
+
+        self.seen = Some(now);
+        events
+    }
 }
 
 /// The classes and limits as the edge gets them, with the list files
@@ -1075,6 +1212,82 @@ mod tests {
                  applies to no request for it",
             ]
         );
+    }
+
+    #[test]
+    fn a_class_nothing_defines_is_an_event_when_it_begins_and_when_it_ends() {
+        let store = shop_store();
+        let node = ["search-bot".to_owned()];
+        let mut watch = UndefinedWatch::default();
+        let kinds = |events: &[UndefinedEvent]| -> Vec<(&'static str, String)> {
+            events
+                .iter()
+                .map(|event| (event.kind, event.subject.clone()))
+                .collect()
+        };
+        let began = [("client_class.undefined", "shop@r1".to_owned())];
+        let ended = [("client_class.resolved", "shop@r1".to_owned())];
+
+        assert_eq!(watch.observe(&store, &node), []);
+
+        let events = watch.observe(&store, &[]);
+        assert_eq!(kinds(&events), began);
+        assert!(
+            events[0]
+                .message
+                .starts_with("client class search-bot is named by group verified and the requests"),
+            "{events:?}"
+        );
+        assert!(events[0].message.ends_with(
+            "so the group takes no requests for it and the rule applies to no request for it"
+        ));
+        assert_eq!(watch.observe(&store, &[]), []);
+
+        // A daemon that starts again knows of it, and of its end.
+
+        let mut watch = UndefinedWatch::default();
+        assert_eq!(watch.observe(&store, &[]), []);
+        assert_eq!(kinds(&watch.observe(&store, &node)), ended);
+
+        // A release that no longer takes requests ends it too, and one
+        // that a route gives a share takes them.
+
+        assert_eq!(kinds(&watch.observe(&store, &[])), began);
+        store
+            .create_release("shop", "r2", &crate::store::tests::spec())
+            .unwrap();
+        store.set_app_releases("shop", Some("r2"), None).unwrap();
+        assert_eq!(kinds(&watch.observe(&store, &[])), ended);
+
+        let route = |share: u32| -> muru_config::Route {
+            toml::from_str(&format!(
+                "host = 'site'\napp = 'shop'\ntraffic = {{ split = {{ r1 = {share} }} }}"
+            ))
+            .unwrap()
+        };
+        store.put_route(&route(0)).unwrap();
+        assert_eq!(watch.observe(&store, &[]), []);
+        store.put_route(&route(10)).unwrap();
+        assert_eq!(kinds(&watch.observe(&store, &[])), began);
+
+        // A planned promotion counts as made.
+
+        store.put_route(&route(0)).unwrap();
+        let promoted = Change {
+            action: Action::Promote {
+                app: "shop".to_owned(),
+                id: "r1".to_owned(),
+            },
+            detail: String::new(),
+        };
+        let taking = |changes: &[Change]| -> Vec<String> {
+            taking_requests(&store, changes)
+                .into_iter()
+                .map(|release| release.id)
+                .collect()
+        };
+        assert_eq!(taking(&[]), ["r2"]);
+        assert_eq!(taking(&[promoted]), ["r1"]);
     }
 
     #[test]
