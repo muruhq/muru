@@ -458,7 +458,8 @@ pub struct Reloaded {
     /// started with, which a restart applies (issue 940).
     pub stale: Vec<String>,
     /// What the change to the node's client classes did to the
-    /// applications (issue 1424).
+    /// applications (issue 1424), with the notes about its request
+    /// filters.
     pub classes: crate::clients::NodeChange,
     /// The request filters that something names and nothing defines, in
     /// the file or since the reload.
@@ -5534,6 +5535,7 @@ impl Daemon {
             return Err(circle);
         }
 
+        let filter_notes = filters.notes(&filters_were);
         let filters = filters.warnings(&filters_were, true);
 
         check_listener_certificates(
@@ -5634,8 +5636,9 @@ impl Daemon {
         // the log as the events of the releases they are about.
 
         let taking = crate::clients::taking_requests(&self.store, &[]);
-        let classes =
+        let mut classes =
             crate::clients::node_change(&taking, &classes_were, &taking, &self.node_class_names());
+        classes.notes.extend(filter_notes);
 
         for note in &classes.notes {
             tracing::info!("{note}");
@@ -11972,7 +11975,25 @@ impl Daemon {
                     .and_then(|spec| crate::requests::messages(&spec.requests).ok())
                     .unwrap_or_default();
 
+                // Section 11.2: the request filters for its requests
+                // alone, by the level that defines them.
+
+                use muru_common::filters::Level;
+
+                let own = |filters: &[muru_config::RequestFilter], level| {
+                    muru_edge::filters::to_messages(&crate::filters::read(filters, level))
+                };
+
                 apps.push(pb::AppWorkers {
+                    request_filters: self
+                        .store
+                        .app(name)
+                        .map(|app| own(&app.settings.request_filters, Level::Application))
+                        .unwrap_or_default(),
+                    project_request_filters: spec
+                        .as_ref()
+                        .map(|spec| own(&spec.request_filters, Level::Project))
+                        .unwrap_or_default(),
                     preview_secret: secrets
                         .get(&(name.clone(), id.clone()))
                         .cloned()

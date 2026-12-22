@@ -8694,6 +8694,13 @@ pub struct App {
     /// file's directory and read again when it changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_class: Vec<ClientClass>,
+    /// Request filters for this application alone: names for some of its
+    /// requests, which its `access_log` and `access_log_exclude` and the
+    /// lists of `muructl requests APP --follow` choose them by. One here
+    /// takes the place of the project's filter of its name, and one the
+    /// node defines the place of both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filter: Vec<RequestFilter>,
     /// Where the secrets the application's project names are kept on
     /// this node, by the secret's name: a store of the daemon's file and
     /// a key in it. Every release deployed after this is applied takes
@@ -8871,6 +8878,7 @@ impl App {
             memory,
             service,
             client_class,
+            request_filter,
             secrets,
         } = self;
 
@@ -8901,6 +8909,7 @@ impl App {
             || memory.is_some()
             || !service.is_empty()
             || !client_class.is_empty()
+            || !request_filter.is_empty()
             || !secrets.is_empty()
     }
 
@@ -8937,6 +8946,7 @@ impl App {
             memory,
             service,
             client_class,
+            request_filter,
             secrets,
         } = other;
 
@@ -8967,6 +8977,7 @@ impl App {
         self.memory = memory;
         self.service = service;
         self.client_class = client_class;
+        self.request_filter = request_filter;
         self.secrets = secrets;
 
         (release, schedule)
@@ -9596,6 +9607,9 @@ pub struct LocalFile {
     /// machine's runs, tried before the project's own, each in place of
     /// the project's class of the same name.
     pub client_class: Vec<ClientClass>,
+    /// The `[[request_filter]]` tables (issue 1422), each in place of
+    /// the project's filter of the same name.
+    pub request_filter: Vec<RequestFilter>,
     /// The `[secrets]` table (issue 1185): where the secrets the project
     /// names come from on this machine, by the secret's name.
     pub secrets: BTreeMap<String, SecretBinding>,
@@ -10844,6 +10858,14 @@ pub struct ToolMuru {
     /// one's place. A list file is taken from the project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_class: Vec<ClientClass>,
+    /// The project's own request filters: names for some of the
+    /// application's requests, which `access_log` and
+    /// `access_log_exclude` in the run and serve tables name, and the
+    /// lists of `muructl requests APP --follow`. A filter of the same
+    /// name that whoever runs the application defines takes this one's
+    /// place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filter: Vec<RequestFilter>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -11255,11 +11277,12 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "vars"
                 | "static"
                 | "client_class"
+                | "request_filter"
                 | "secrets"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars], [secrets], [[static]] and [[client_class]]; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars], [secrets], [[static]], [[client_class]] and [[request_filter]]; the application's settings belong in {there}"
         ));
     }
 
@@ -11363,6 +11386,12 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         None => Ok(None),
     };
 
+    // Section 11.2: a filter of this file is for the application's own
+    // requests.
+
+    let request_filter = machine_filters(&document)?;
+    read_request_filters(&request_filter, muru_common::filters::Level::Application)?;
+
     Ok(LocalFile {
         run,
         build_when,
@@ -11375,6 +11404,7 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         vars,
         static_dirs: machine_static(&document)?,
         client_class: machine_classes(&document)?,
+        request_filter,
         secrets: machine_secrets(&document)?,
     })
 }
@@ -12489,6 +12519,27 @@ mod tests {
             "the request filters x, y name each other in a circle"
         );
         assert!(several("[[request_filter]]\nname = 'x'\nany_of = 'y'\n").is_ok());
+
+        // This machine's file, a project's and an application's table
+        // take the same tables, for the application's own requests.
+
+        let local = |text: &str| parse_local(text, None);
+        let bots = "[[request_filter]]\nname = 'bots'\nstatus = 404\n";
+        assert_eq!(local(bots).unwrap().request_filter[0].name, "bots");
+        let error = local(&format!("{bots}app = 'shop'\n")).unwrap_err();
+        assert!(
+            error.contains("is for a filter of the whole node"),
+            "{error}"
+        );
+
+        let project =
+            parse_pyproject("[[tool.muru.request_filter]]\nname = 'bots'\nstatus = 404\n").unwrap();
+        assert_eq!(project.unwrap().request_filter[0].name, "bots");
+
+        let own: Document =
+            toml::from_str("[[app.shop.request_filter]]\nname = 'bots'\nstatus = 404\n").unwrap();
+        assert_eq!(own.app["shop"].request_filter[0].name, "bots");
+        assert!(own.app["shop"].sets_own());
     }
 
     #[test]

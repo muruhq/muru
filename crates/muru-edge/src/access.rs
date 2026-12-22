@@ -301,11 +301,13 @@ impl Choices {
         };
 
         for entry in &snapshot.apps {
-            filters
-                .apps
-                .entry(entry.app.clone())
-                .or_default()
-                .insert(entry.release.clone(), Own::default());
+            filters.apps.entry(entry.app.clone()).or_default().insert(
+                entry.release.clone(),
+                Own {
+                    application: crate::filters::from_messages(&entry.request_filters),
+                    project: crate::filters::from_messages(&entry.project_request_filters),
+                },
+            );
         }
 
         Some(Self {
@@ -2804,6 +2806,8 @@ pub(crate) mod tests {
             apps: vec![muru_proto::edge::v1::AppWorkers {
                 app: "shop".to_owned(),
                 access_log: Some(errors.to_message()),
+                request_filters: crate::filters::to_messages(&choices.filters.node),
+                project_request_filters: crate::filters::to_messages(&choices.filters.node),
                 ..Default::default()
             }],
             request_filters: crate::filters::to_messages(&choices.filters.node),
@@ -2818,12 +2822,17 @@ pub(crate) mod tests {
             .hosts
             .insert("intranet".to_owned(), layered.hosts["intranet"].clone());
 
-        // A release is known by its workers' entry.
+        // A release is known by its workers' entry, which has the filters
+        // for its requests alone.
 
+        let own = Own {
+            application: choices.filters.node.clone(),
+            project: choices.filters.node.clone(),
+        };
         choices
             .filters
             .apps
-            .insert("shop".to_owned(), [(String::new(), Own::default())].into());
+            .insert("shop".to_owned(), [(String::new(), own)].into());
         assert_eq!(Choices::from_snapshot(&snapshot), Some(choices));
         assert_eq!(
             Choices::from_snapshot(&muru_proto::edge::v1::Snapshot::default()),

@@ -121,6 +121,13 @@
           "description": "Releases by identifier.",
           "type": "object"
         },
+        "request_filter": {
+          "description": "Request filters for this application alone: names for some of its requests, which its `access_log` and `access_log_exclude` and the lists of `muructl requests APP --follow` choose them by. One here takes the place of the project's filter of its name, and one the node defines the place of both.",
+          "items": {
+            "$ref": "#/$defs/RequestFilter"
+          },
+          "type": "array"
+        },
         "schedule": {
           "description": "Scheduled capacity.",
           "items": {

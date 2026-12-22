@@ -750,6 +750,7 @@ impl Admin for Service {
             .app(&request.app)
             .map(|app| app.settings)
             .unwrap_or_default();
+        let filters_were = self.filters();
 
         let settings = self
             .handle
@@ -770,10 +771,13 @@ impl Admin for Service {
             .map_err(Status::invalid_argument)?;
 
         // Section 4.6: the caps bound the releases that serve, and
-        // section 4.14: so do the application's own client classes, so
-        // the edge is told now.
+        // section 4.14: so do the application's own client classes, and
+        // section 11.2: its request filters, so the edge is told now.
 
-        if settings.limits != before.limits || settings.client_classes != before.client_classes {
+        if settings.limits != before.limits
+            || settings.client_classes != before.client_classes
+            || settings.request_filters != before.request_filters
+        {
             let (done, pushed) = oneshot::channel();
 
             self.handle
@@ -843,6 +847,7 @@ impl Admin for Service {
 
         Ok(Response::new(pb::AppSettings {
             notice,
+            warnings: self.filters().warnings(&filters_were, false),
             ..settings.to_message()
         }))
     }
@@ -997,6 +1002,7 @@ impl Admin for Service {
 
         let (created_tx, created_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
+        let made = spec.clone();
         self.handle
             .commands
             .send(Command::Deploy {
@@ -1024,9 +1030,9 @@ impl Admin for Service {
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::invalid_argument)?;
 
-        placing
-            .warnings
-            .extend(self.filter_warnings(&created.app, &created.id, file.as_ref()));
+        let filters = self.filter_report(&created.app, &created.id, &made, file.as_ref());
+        placing.notes.extend(filters.replaced);
+        placing.warnings.extend(filters.warnings);
 
         self.record_placing(&request.app, &placing, file.is_some(), was_deployed)
             .map_err(internal)?;
@@ -1278,9 +1284,11 @@ impl Admin for Service {
             placing.notes.extend(classes.defined);
             placing.notes.extend(classes.replaced);
             placing.warnings.extend(classes.warnings);
-            placing
-                .warnings
-                .extend(self.filter_warnings(&request.app, &id, file.as_ref()));
+
+            let filters = self.filter_report(&request.app, &id, spec, file.as_ref());
+            placing.notes.extend(filters.defined);
+            placing.notes.extend(filters.replaced);
+            placing.warnings.extend(filters.warnings);
 
             // Issue 1246: a revision the templates name and the
             // deploy would not record.
@@ -3129,6 +3137,7 @@ impl Admin for Service {
             &crate::clients::node_names(&file, store, &[]),
         );
         let mut warnings = change.warnings;
+        let mut notes = change.notes;
 
         // Section 11.2: what the file's lists and what is served would
         // name that nothing defines.
@@ -3141,13 +3150,12 @@ impl Admin for Service {
                 return Err(Status::failed_precondition(circle));
             }
 
-            warnings.extend(after.warnings(&self.filters(), true));
+            let before = self.filters();
+            warnings.extend(after.warnings(&before, true));
+            notes.extend(after.notes(&before));
         }
 
-        Ok(Response::new(pb::PlanReloadResponse {
-            notes: change.notes,
-            warnings,
-        }))
+        Ok(Response::new(pb::PlanReloadResponse { notes, warnings }))
     }
 
     async fn list_events(
@@ -4960,13 +4968,14 @@ fn own_classes(release: &Release, handle: &Handle) -> Vec<String> {
         .collect()
 }
 
-/// What a deploy says of its application's client classes (ADR 0123).
+/// What a deploy says of its application's client classes (ADR 0123), and
+/// of its request filters.
 struct ClassReport {
-    /// Each class that stands, with the level that defines it.
+    /// Each that stands, with the level that defines it.
     defined: Vec<String>,
     /// Each definition a level above replaces.
     replaced: Vec<String>,
-    /// Each class a group or a requests rule names that nothing defines.
+    /// Each name in use that nothing defines.
     warnings: Vec<String>,
 }
 
@@ -5132,20 +5141,37 @@ impl Service {
         filters(&self.handle)
     }
 
-    /// The names that the lists for the release `id` of `app` have and
-    /// nothing defines, as warnings: the application's settings being
-    /// those the deploy's file states, when it reads one, else those
+    /// What a deploy of the release `id` of `app` says of its request
+    /// filters: a line for each that is the application's or the
+    /// project's, for each that a level above replaces, and a warning
+    /// for each name that nothing defines. The application's settings
+    /// are those the deploy's file states, when it reads one, else those
     /// recorded.
-    fn filter_warnings(&self, app: &str, id: &str, file: Option<&DeployFile>) -> Vec<String> {
+    fn filter_report(
+        &self,
+        app: &str,
+        id: &str,
+        spec: &ReleaseSpec,
+        file: Option<&DeployFile>,
+    ) -> ClassReport {
         let mut record = config::app_after(self.handle.store.app(app).ok(), app, &[]);
 
         if let Some(table) = file.and_then(|file| file.declared.document.app.get(app)) {
             record.access_log = crate::model::AccessLogSpec::from_table(table);
+            record
+                .settings
+                .request_filters
+                .clone_from(&table.request_filter);
         }
 
         let mut filters = self.filters();
-        filters.add(&record, id);
-        filters.warnings_for(app, id)
+        filters.add(&record, id, spec);
+
+        ClassReport {
+            defined: filters.defined_for(app, id),
+            replaced: filters.replaced_for(app, id),
+            warnings: filters.warnings_for(app, id),
+        }
     }
 
     /// What a deploy says of its application's client classes (ADR

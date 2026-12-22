@@ -52,6 +52,7 @@ An application's table and its releases.
 | `priority` | integer | `0` | Which applications' scale-ups the node's budget admits first, the highest first. |
 | `processes` | integer | the source's, else 1 | Worker processes for every release, over the source's. |
 | `release` | table of tables, {ref}`[app.NAME.release.ID] <config-deployment-app-name-release-id>` |  | Releases by identifier. |
+| `request_filter` | array of tables, {ref}`[[request_filter]] <config-deployment-request-filter>` |  | Request filters for this application alone: names for some of its requests, which its `access_log` and `access_log_exclude` and the lists of `muructl requests APP --follow` choose them by. One here takes the place of the project's filter of its name, and one the node defines the place of both. |
 | `schedule` | array of tables, {ref}`[[app.NAME.schedule]] <config-deployment-app-name-schedule>` |  | Scheduled capacity. |
 | `secrets` | table of tables, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` |  | Where the secrets the application's project names are kept on this node, by the secret's name: a store of the daemon's file and a key in it. Every release deployed after this is applied takes them. A secret with no entry here is found by the daemon's `[secrets.default]`, and with neither the release is refused. |
 | `service` | table of tables, {ref}`[app.NAME.service.NAME] <config-deployment-app-name-service-name>` |  | What this node changes of the services the application's releases declare, by the service's name: every release deployed after this is applied takes them over its own. |
@@ -866,6 +867,8 @@ The same keys apply at `[route.match]`.
 ## `[[request_filter]]`
 
 A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.
+
+The same keys apply at `[[app.NAME.request_filter]]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |

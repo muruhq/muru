@@ -1059,6 +1059,12 @@ pub fn plan_declared_with(
     let filters_were = crate::filters::Filters::on_node(file_filters, store, &[]);
     plan.warnings.extend(filters.warnings(&filters_were, false));
 
+    for line in filters.notes(&filters_were) {
+        if !plan.notes.contains(&line) {
+            plan.notes.push(line);
+        }
+    }
+
     let defines = plan.changes.iter().any(|change| {
         matches!(
             change.action,
@@ -5502,6 +5508,13 @@ fn resolve_settings(
     )
     .map_err(|error| format!("[[tool.muru.client_class]] {error}"))?;
 
+    // Section 11.2: and its request filters. A name in one that nothing
+    // defines refuses nothing.
+
+    let request_filters = table.request_filter.clone();
+    muru_config::read_request_filters(&request_filters, muru_common::filters::Level::Project)
+        .map_err(|error| format!("[tool.muru] {error}"))?;
+
     // Section 7.6 and 7.7: the host's own timeouts and recycling, from
     // the request, else the table, else the defaults of appendix C.
 
@@ -5883,6 +5896,7 @@ fn resolve_settings(
         requests,
         rewrite,
         client_classes,
+        request_filters,
         accel_redirect,
         cgi_local_redirect,
         sendfile_roots,
@@ -7657,6 +7671,7 @@ fn resolve_http_spec(
         requests,
         rewrite,
         client_classes: Vec::new(),
+        request_filters: Vec::new(),
         secrets: BTreeMap::new(),
         places: BTreeMap::new(),
         vars: BTreeMap::new(),

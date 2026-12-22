@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use muru_common::filters::{Filter, Listed, Own};
+use muru_common::filters::{Filter, Level, Listed, Own};
+use muru_config::RequestFilter;
 use muru_controller::filters::{Defines, Filters, replaced};
 use muru_edge::access::AccessLog;
 
@@ -25,11 +26,24 @@ pub struct Levels {
 }
 
 impl Levels {
-    /// Those of a serve, whose files gave `filters`.
-    pub fn of_serve(filters: &ServeFilters) -> Self {
+    /// Those of a run, whose `muru.local.toml` gave `local` and whose
+    /// project's file gave `project`.
+    pub fn of_run(local: &[RequestFilter], project: &[RequestFilter]) -> anyhow::Result<Self> {
+        let own = Own {
+            application: muru_config::read_request_filters(local, Level::Application)
+                .map_err(|error| anyhow::anyhow!("{}: {error}", muru_config::LOCAL_FILE))?,
+            project: of_project(project)?,
+        };
+
+        Ok(Self::laid(None, own, muru_config::LOCAL_FILE))
+    }
+
+    /// Those of a serve, whose files gave `filters` and whose project's
+    /// file gave `project`.
+    pub fn of_serve(filters: &ServeFilters, project: &[RequestFilter]) -> anyhow::Result<Self> {
         let own = Own {
             application: filters.application.clone(),
-            project: Vec::new(),
+            project: of_project(project)?,
         };
 
         let operator = Defines {
@@ -38,7 +52,11 @@ impl Levels {
             by: filters.file.clone(),
         };
 
-        Self::laid(Some(operator), own, crate::serve::PROJECT_SERVE_FILE)
+        Ok(Self::laid(
+            Some(operator),
+            own,
+            crate::serve::PROJECT_SERVE_FILE,
+        ))
     }
 
     /// The levels over each other, `file` being the one that defines the
@@ -66,7 +84,10 @@ impl Levels {
             .collect();
 
         Self {
-            replaced: replaced(&levels, ""),
+            replaced: replaced(&levels)
+                .iter()
+                .map(|replaced| replaced.line(""))
+                .collect(),
             operator: of_operator,
             own,
         }
@@ -136,6 +157,12 @@ impl Levels {
     }
 }
 
+/// The filters of the project's own table, checked.
+fn of_project(filters: &[RequestFilter]) -> anyhow::Result<Vec<Filter>> {
+    muru_config::read_request_filters(filters, Level::Project)
+        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))
+}
+
 /// The access log's lists, each entry with what it may name.
 fn lists(serving: &Serving) -> [Vec<Listed>; 2] {
     serving
@@ -203,5 +230,35 @@ impl InForce {
             &self.lists[0],
             &self.lists[1],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_machines_filters_take_the_place_of_the_projects() {
+        let filter = |text: &str| -> RequestFilter { toml::from_str(text).expect("a filter") };
+        let bots = [filter("name = 'bots'\nstatus = 404")];
+        let levels = Levels::of_run(&bots, &bots).expect("filters that read");
+        assert_eq!(
+            levels.replaced,
+            ["request filter bots: the project's definition is replaced by muru.local.toml"]
+        );
+
+        let wrong = [filter("name = 'bots'\napp = 'shop'")];
+        let error = Levels::of_run(&[], &wrong).expect_err("a refusal");
+        assert!(
+            error
+                .to_string()
+                .starts_with("[tool.muru] request_filter bots")
+        );
+        let error = Levels::of_run(&wrong, &[]).expect_err("a refusal");
+        assert!(
+            error
+                .to_string()
+                .starts_with("muru.local.toml: request_filter bots")
+        );
     }
 }

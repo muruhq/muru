@@ -518,6 +518,10 @@ message AppWorkers {
   // routed to the release that the node's rules left default.
   repeated ClientClass client_classes = 26;
   repeated RewriteRule rewrite = 27;    // section 4.23: the release's rewrite rules, tried in order against the path it sees
+  // Section 11.2: the request filters for the release's requests alone:
+  // the application's on this node, and its project's.
+  repeated RequestFilter request_filters = 28;
+  repeated RequestFilter project_request_filters = 29;
 }
 
 // Section 4.23: a rewrite rule of a release or of a route. A request

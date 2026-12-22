@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use muru_common::filters::Level;
 use muru_proto::admin::v1 as pb;
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,11 @@ pub struct AppSettings {
     /// is absolute.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_classes: Vec<muru_config::ClientClass>,
+    /// The application's request filters on this node (section 11.2),
+    /// each over its project's of the same name. No release's setting
+    /// either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filters: Vec<muru_config::RequestFilter>,
     /// Where the secrets the application's project names are kept on
     /// this node (ADR 0123), by the secret's name: a store and a key,
     /// which every release made after takes.
@@ -238,6 +244,14 @@ impl AppSettings {
                         .map_err(|error| format!("client_class: {error}"))
                 })
                 .collect::<Result<_, _>>()?,
+            request_filters: message
+                .request_filters
+                .iter()
+                .map(|text| {
+                    serde_json::from_str::<muru_config::RequestFilter>(text)
+                        .map_err(|error| format!("request_filter: {error}"))
+                })
+                .collect::<Result<_, _>>()?,
             secrets: message
                 .secrets
                 .iter()
@@ -342,7 +356,13 @@ impl AppSettings {
                 .iter()
                 .map(|class| serde_json::to_string(class).unwrap_or_default())
                 .collect(),
+            request_filters: self
+                .request_filters
+                .iter()
+                .map(|filter| serde_json::to_string(filter).unwrap_or_default())
+                .collect(),
             notice: String::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -360,6 +380,7 @@ impl AppSettings {
                 .collect(),
         )?;
 
+        muru_config::read_request_filters(&table.request_filter, Level::Application)?;
         let mut env = Vec::new();
 
         for (name, value) in &table.env {
@@ -430,6 +451,7 @@ impl AppSettings {
             memory_check_interval_ms: optional_ms(&memory.check_interval, "memory.check_interval")?,
             services: table.service.clone(),
             client_classes: table.client_class.clone(),
+            request_filters: table.request_filter.clone(),
             secrets: table.secrets.clone(),
             limits: {
                 let caps = muru_config::check_request_caps(table.limits.as_ref())?;
@@ -491,6 +513,7 @@ impl AppSettings {
         table.memory = (memory != muru_config::Memory::default()).then_some(memory);
         table.service = self.services.clone();
         table.client_class = self.client_classes.clone();
+        table.request_filter = self.request_filters.clone();
         table.secrets = self.secrets.clone();
 
         let limit = |key: &str| {
@@ -573,6 +596,7 @@ impl AppSettings {
             }
         }
 
+        muru_config::read_request_filters(&self.request_filters, Level::Application)?;
         muru_config::check_client_classes(&self.client_classes)?;
 
         for class in &self.client_classes {
@@ -657,6 +681,11 @@ impl AppSettings {
                 self.client_classes.clone()
             } else {
                 over.client_classes.clone()
+            },
+            request_filters: if over.request_filters.is_empty() {
+                self.request_filters.clone()
+            } else {
+                over.request_filters.clone()
             },
             secrets: {
                 let mut secrets = self.secrets.clone();
@@ -752,6 +781,16 @@ impl AppSettings {
             return Ok(());
         }
 
+        if key == "request_filter" {
+            self.request_filters.clear();
+            return Ok(());
+        }
+
+        if let Some(name) = key.strip_prefix("request_filter.") {
+            self.request_filters.retain(|filter| filter.name != name);
+            return Ok(());
+        }
+
         if let Some(name) = key.strip_prefix("limits.") {
             if !LIMITS.contains(&name) {
                 return Err(format!(
@@ -796,7 +835,8 @@ impl AppSettings {
                 return Err(format!(
                     "{other} is not an application setting: {}, timeouts.KEY, limits.KEY, \
                      limits, env.NAME, env, secrets.NAME, secrets, client_class.NAME, \
-                     client_class, service.NAME or service.NAME.KEY",
+                     client_class, request_filter.NAME, request_filter, service.NAME or \
+                     service.NAME.KEY",
                     SCALARS.join(", ")
                 ));
             }
@@ -903,6 +943,15 @@ impl AppSettings {
             lines.push((
                 format!("client_class.{}", class.name),
                 crate::config::describe_class(class),
+            ));
+        }
+
+        for filter in &self.request_filters {
+            lines.push((
+                format!("request_filter.{}", filter.name),
+                muru_config::read_request_filter(filter, Level::Application)
+                    .map(|filter| filter.describe())
+                    .unwrap_or_default(),
             ));
         }
 
@@ -1691,9 +1740,59 @@ mod tests {
         settings.unset("client_class").unwrap();
         assert!(settings.is_empty());
 
+        // Issue 1422: so do its request filters, whose table says them
+        // again as they were written.
+
+        let message = pb::AppSettings {
+            request_filters: vec![
+                r#"{"name": "probes", "paths": ["/healthz"], "exact": true}"#.to_owned(),
+                r#"{"name": "bots", "status": "4xx", "none_of": "probes"}"#.to_owned(),
+            ],
+            ..Default::default()
+        };
+        let mut settings = AppSettings::from_message(&message).unwrap();
+        assert_eq!(
+            settings.lines(),
+            [
+                (
+                    "request_filter.probes".to_owned(),
+                    "paths = ['/healthz'], exact = true".to_owned()
+                ),
+                (
+                    "request_filter.bots".to_owned(),
+                    "status = '4xx', none_of = 'probes'".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            AppSettings::from_message(&settings.to_message()).unwrap(),
+            settings
+        );
+
+        let mut table = muru_config::App::default();
+        settings.write_table(&mut table);
+        assert_eq!(AppSettings::from_table(&table).unwrap(), settings);
+        assert_eq!(AppSettings::default().with(&settings), settings);
+        assert_eq!(settings.with(&AppSettings::default()), settings);
+
+        settings.unset("request_filter.probes").unwrap();
+        assert_eq!(keys(&settings), ["request_filter.bots"]);
+        settings.unset("request_filter").unwrap();
+        assert!(settings.is_empty());
+
         // What a table would refuse is refused here.
 
         let refused = |message: pb::AppSettings| AppSettings::from_message(&message).unwrap_err();
+        let filter = |text: &str| pb::AppSettings {
+            request_filters: vec![text.to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            refused(filter(r#"{"name": "bots", "app": "blog"}"#))
+                .contains("is for a filter of the whole node")
+        );
+        assert!(refused(filter(r#"{"name": "bots", "other": 1}"#)).starts_with("request_filter: "));
+
         let binding = |name: &str, store: &str| pb::AppSettings {
             secrets: [(
                 name.to_owned(),

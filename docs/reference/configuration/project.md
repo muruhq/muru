@@ -51,6 +51,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `processes` | integer | `1`; under `muructl serve`, the container's CPU limit, else the CPU count | The default group's worker processes. |
 | `python` | string | found at start | The interpreter: a path, or a request in uv's syntax such as "3.13", "3.14t" or ">=3.12". |
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the registered services. |
+| `request_filter` | array of tables, {ref}`[[tool.muru.request_filter]] <config-project-tool-muru-request-filter>` |  | The project's own request filters: names for some of the application's requests, which `access_log` and `access_log_exclude` in the run and serve tables name, and the lists of `muructl requests APP --follow`. A filter of the same name that whoever runs the application defines takes this one's place. |
 | `requests` | array of tables, {ref}`[[tool.muru.requests]] <config-project-tool-muru-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
 | `rewrite` | array of tables, {ref}`[[tool.muru.rewrite]] <config-project-tool-muru-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `run` | table, {ref}`[tool.muru.run] <config-project-tool-muru-run>` |  | How `muructl run` serves the project, which the daemon ignores. |
@@ -252,7 +253,7 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 
 The requests a worker group takes for its paths: every list given must name the request's class, host or method.
 
-The same keys apply at `[tool.muru.requests.match]`.
+The same keys apply at `[tool.muru.request_filter.match]` and `[tool.muru.requests.match]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -372,6 +373,28 @@ The table form of a place's declaration.
 | `create` | string | `"no"` | Whether the directory is made when it is missing. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
 | `default` | string |  | The default: a place reference such as `media:reports`, or a relative path in the source. With none, the place must be bound. |
 | `mode` | integer | what the umask leaves | The permissions of each directory that is made, as an octal number such as 0o750. |
+
+(config-project-tool-muru-request-filter)=
+## `[[tool.muru.request_filter]]`
+
+A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `all_of` | string or array of strings |  | Request filters that all have to match. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `slow:DURATION` and `path:PATTERN`. |
+| `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `group` | string or array of strings |  | The worker group that served the request, or a list of them. |
+| `match` | table, {ref}`[tool.muru.groups.NAME.match] <config-project-tool-muru-groups-name-match>` |  | The client classes, hosts and methods of the requests, each list any of its entries. |
+| `name` | string | required | The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names. |
+| `none_of` | string or array of strings |  | Request filters none of which may match. |
+| `paths` | array of strings |  | Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees. |
+| `reason` | string or array of strings |  | Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them. |
+| `slower_than` | string |  | The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open. |
+| `status` | integer or string or array of integers or strings |  | The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these. |
+| `virtual_host` | string or array of strings |  | The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone. |
+| `websocket_close` | string or array of strings |  | How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them. |
 
 (config-project-tool-muru-requests)=
 ## `[[tool.muru.requests]]`

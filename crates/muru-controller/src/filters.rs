@@ -121,20 +121,42 @@ pub struct Defines {
     pub by: String,
 }
 
-/// A line for each filter whose name a level above it has too, of
-/// `levels` with the outermost first. `of` follows the filter's name:
-/// ` of shop` under a daemon, nothing where one application runs.
-pub fn replaced(levels: &[Defines], of: &str) -> Vec<String> {
+/// A filter whose name a level above it has too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    /// Its name.
+    name: String,
+    /// It as the subject of a line: `the project's definition`.
+    definition: String,
+    /// What it is replaced by.
+    by: String,
+}
+
+impl Replaced {
+    /// The line that says so. `of` follows the filter's name: ` of shop`
+    /// under a daemon, nothing where one application runs.
+    pub fn line(&self, of: &str) -> String {
+        format!(
+            "request filter {}{of}: {} is replaced by {}",
+            self.name, self.definition, self.by
+        )
+    }
+}
+
+/// The filters of `levels`, the outermost first, whose name a level
+/// above theirs has too.
+pub fn replaced(levels: &[Defines]) -> Vec<Replaced> {
     let mut taken: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut lines = Vec::new();
+    let mut found = Vec::new();
 
     for level in levels {
         for filter in &level.filters {
             if let Some(by) = taken.get(filter.name.as_str()) {
-                lines.push(format!(
-                    "request filter {}{of}: {} is replaced by {by}",
-                    filter.name, level.definition
-                ));
+                found.push(Replaced {
+                    name: filter.name.clone(),
+                    definition: level.definition.clone(),
+                    by: (*by).to_owned(),
+                });
             }
         }
 
@@ -143,7 +165,7 @@ pub fn replaced(levels: &[Defines], of: &str) -> Vec<String> {
         }
     }
 
-    lines
+    found
 }
 
 /// The subject of what is wrong with the node's own filters and lists.
@@ -185,7 +207,7 @@ pub fn of_node(file: &[Filter], store: &Store, changes: &[Change]) -> Vec<Filter
 /// Filters that were checked where they were written. One that no longer
 /// reads, as after a change of version, is left out with a line in the
 /// log, and its name is then one that nothing defines.
-fn read(filters: &[RequestFilter], level: Level) -> Vec<Filter> {
+pub fn read(filters: &[RequestFilter], level: Level) -> Vec<Filter> {
     filters
         .iter()
         .filter_map(|filter| {
@@ -246,7 +268,7 @@ impl Filters {
         }
 
         for release in crate::clients::taking(store, changes) {
-            filters.add(&release.app, &release.id);
+            filters.add(&release.app, &release.id, &release.spec);
         }
 
         filters
@@ -282,12 +304,18 @@ impl Filters {
     }
 
     /// Add a release of `app` that takes requests, or will.
-    pub fn add(&mut self, app: &crate::model::App, id: &str) {
+    pub fn add(&mut self, app: &crate::model::App, id: &str, spec: &crate::model::ReleaseSpec) {
         self.levels
             .apps
             .entry(app.name.clone())
             .or_default()
-            .insert(id.to_owned(), Own::default());
+            .insert(
+                id.to_owned(),
+                Own {
+                    application: read(&app.settings.request_filters, Level::Application),
+                    project: read(&spec.request_filters, Level::Project),
+                },
+            );
 
         // The application's lists are the same for each of its releases.
 
@@ -520,6 +548,113 @@ impl Filters {
             })
             .map(|problem| problem.line)
             .collect()
+    }
+
+    /// The filters of the release `id` of `app` that a level above
+    /// theirs replaces, and with them those of each level that stand.
+    fn levels_of(&self, app: &str, id: &str) -> Vec<Defines> {
+        let own = self
+            .levels
+            .apps
+            .get(app)
+            .and_then(|releases| releases.get(id))
+            .cloned()
+            .unwrap_or_default();
+
+        vec![
+            Defines {
+                filters: self.levels.node.clone(),
+                definition: "the node's definition".to_owned(),
+                by: "the node's request filter of that name".to_owned(),
+            },
+            Defines {
+                filters: own.application,
+                definition: format!("the definition of [[app.{app}.request_filter]]"),
+                by: format!("[[app.{app}.request_filter]]"),
+            },
+            Defines {
+                filters: own.project,
+                definition: "the project's definition".to_owned(),
+                by: "the project".to_owned(),
+            },
+        ]
+    }
+
+    /// A line for each filter of the release `id` of `app` that a level
+    /// above its own replaces.
+    pub fn replaced_for(&self, app: &str, id: &str) -> Vec<String> {
+        replaced(&self.levels_of(app, id))
+            .iter()
+            .map(|replaced| replaced.line(&format!(" of {app}")))
+            .collect()
+    }
+
+    /// A line for each filter that is defined for the release `id` of
+    /// `app` itself and stands, with the level that defines it.
+    pub fn defined_for(&self, app: &str, id: &str) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut lines = Vec::new();
+
+        for (index, level) in self.levels_of(app, id).into_iter().enumerate() {
+            for filter in level.filters {
+                if seen.insert(filter.name.clone()) && index > 0 {
+                    lines.push(format!(
+                        "request filter {} of {app}: defined by {}",
+                        filter.name, level.by
+                    ));
+                }
+            }
+        }
+
+        lines
+    }
+
+    /// What going from the filters `before` to these does to the
+    /// definitions of the applications that take requests: each that is
+    /// replaced now, and each that is in force again.
+    pub fn notes(&self, before: &Self) -> Vec<String> {
+        let mut notes: Vec<String> = Vec::new();
+        let mut note = |line: String| {
+            if !notes.contains(&line) {
+                notes.push(line);
+            }
+        };
+
+        for (app, releases) in &self.levels.apps {
+            for id in releases.keys() {
+                let of = format!(" of {app}");
+                let levels = self.levels_of(app, id);
+                let were = replaced(&before.levels_of(app, id));
+                let now = replaced(&levels);
+
+                for replaced in now.iter().filter(|replaced| !were.contains(replaced)) {
+                    note(replaced.line(&of));
+                }
+
+                // One that a level above no longer replaces, and that is
+                // still there.
+
+                for was in &were {
+                    let stands = levels.iter().any(|level| {
+                        level.definition == was.definition
+                            && level.filters.iter().any(|filter| filter.name == was.name)
+                    });
+
+                    if stands
+                        && !now.iter().any(|replaced| {
+                            replaced.name == was.name && replaced.definition == was.definition
+                        })
+                    {
+                        note(format!(
+                            "request filter {}{of}: {} is in force again, as {} is gone",
+                            was.name, was.definition, was.by
+                        ));
+                    }
+                }
+            }
+        }
+
+        notes
     }
 
     /// The warnings for one release.
@@ -978,6 +1113,82 @@ mod tests {
     }
 
     #[test]
+    fn each_release_has_its_projects_filters_under_the_ones_above() {
+        let project = |texts: &[&str]| crate::model::ReleaseSpec {
+            request_filters: texts.iter().map(|text| filter(text)).collect(),
+            ..crate::store::tests::spec()
+        };
+        let store = shop_store();
+        store
+            .create_release(
+                "shop",
+                "r2",
+                &project(&["name = 'noise'\npaths = ['/poll']", PROBES]),
+            )
+            .unwrap();
+        store
+            .set_app_releases("shop", Some("r1"), Some("r2"))
+            .unwrap();
+
+        // The application's list names what one of its releases defines
+        // and the other does not.
+
+        let nothing = file(&[], &[], &[]);
+        let before = Filters::on_node(&nothing, &store, &[]);
+        let spec = store.release("shop", "r2").unwrap().spec;
+        let mut both = before.clone();
+        both.add(&store.app("shop").unwrap(), "r2", &spec);
+        assert_eq!(both.warnings_for("shop", "r1").len(), 1);
+        assert_eq!(both.warnings_for("shop", "r2"), Vec::<String>::new());
+        assert_eq!(
+            both.defined_for("shop", "r2"),
+            [
+                "request filter noise of shop: defined by the project",
+                "request filter probes of shop: defined by the project",
+            ]
+        );
+        assert_eq!(both.defined_for("shop", "r1"), Vec::<String>::new());
+
+        // The node's filter of a name takes the project's place, which a
+        // change says once, and says again when it is gone.
+
+        let node = Filters::on_node(&file(&[PROBES], &[], &[]), &store, &[]);
+        let mut over = node.clone();
+        over.add(&store.app("shop").unwrap(), "r2", &spec);
+        let replaced = "request filter probes of shop: the project's definition is replaced by \
+                        the node's request filter of that name";
+        assert_eq!(over.replaced_for("shop", "r2"), [replaced]);
+        assert_eq!(over.defined_for("shop", "r2").len(), 1);
+        assert_eq!(over.notes(&both), [replaced]);
+        assert_eq!(over.notes(&over), Vec::<String>::new());
+        assert_eq!(
+            both.notes(&over),
+            [
+                "request filter probes of shop: the project's definition is in force again, as \
+                 the node's request filter of that name is gone"
+            ]
+        );
+
+        // The application's own is between the two.
+
+        let mut app = store.app("shop").unwrap();
+        app.settings.request_filters = vec![filter("name = 'noise'\nstatus = 404")];
+        let mut own = before;
+        own.add(&app, "r2", &spec);
+        assert_eq!(
+            own.replaced_for("shop", "r2"),
+            [
+                "request filter noise of shop: the project's definition is replaced by \
+                 [[app.shop.request_filter]]"
+            ]
+        );
+        assert_eq!(
+            own.defined_for("shop", "r2")[0],
+            "request filter noise of shop: defined by [[app.shop.request_filter]]"
+        );
+    }
+
+    #[test]
     fn a_circle_that_an_apply_would_make_is_found() {
         let store = shop_store();
         store
@@ -1134,10 +1345,10 @@ mod tests {
             by: by.to_owned(),
         };
         assert_eq!(
-            replaced(
-                &[level(bots.clone(), "the file"), level(bots, "the project")],
-                ""
-            ),
+            replaced(&[level(bots.clone(), "the file"), level(bots, "the project")])
+                .iter()
+                .map(|replaced| replaced.line(""))
+                .collect::<Vec<_>>(),
             ["request filter bots: the project's definition is replaced by the file"]
         );
     }

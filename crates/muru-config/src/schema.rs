@@ -206,6 +206,11 @@ struct LocalFile {
     /// list file is taken from this file's directory and read again
     /// when it changes.
     client_class: Option<Vec<crate::ClientClass>>,
+    /// Request filters for this machine's runs: names for some requests,
+    /// which `access_log` and `access_log_exclude` and the lists of
+    /// `muructl requests --follow` choose them by. One here takes the
+    /// place of the project's filter of the same name.
+    request_filter: Option<Vec<crate::RequestFilter>>,
     /// Where the secrets the project names come from on this machine, by
     /// the secret's name: `{ env = "VARIABLE" }` for another variable's
     /// value, or `{ file = "PATH" }` for a file's contents. A secret

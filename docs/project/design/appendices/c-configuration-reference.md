@@ -43,7 +43,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[overlay.NAME]` | application files | overlays and triggers |
 | `[[client_class]]` | daemon or application files; the serve file, muru.serve.toml and muru.local.toml | classification rules |
 | `[[tool.muru.client_class]]`, `[[app.NAME.client_class]]` | the project; application files and muru.deploy.toml | one application's own classification rules (section 4.14) |
-| `[[request_filter]]` | daemon or application files; the serve file and muru.serve.toml | request filters, which the access log's lists and the stream of requests name (section 11.2) |
+| `[[request_filter]]` | daemon or application files; the serve file, muru.serve.toml and muru.local.toml | request filters, which the access log's lists and the stream of requests name (section 11.2) |
+| `[[tool.muru.request_filter]]`, `[[app.NAME.request_filter]]` | the project; application files and muru.deploy.toml | one application's own request filters (section 11.2) |
 | `[rate_limit.NAME]` | daemon or application files | rate limits |
 
 ## C.2 Key settings

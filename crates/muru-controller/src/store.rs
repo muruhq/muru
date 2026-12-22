@@ -3354,6 +3354,7 @@ pub(crate) mod tests {
             requests: Vec::new(),
             rewrite: Vec::new(),
             client_classes: Vec::new(),
+            request_filters: Vec::new(),
             logging: Default::default(),
             max_requests: None,
             max_lifetime_ms: None,

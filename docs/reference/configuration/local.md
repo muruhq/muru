@@ -20,6 +20,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `instrumentation` | array of tables, {ref}`[[instrumentation]] <config-local-instrumentation>` |  | Instrumentation modules for this machine's runs, before the project's own. |
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt for this machine's runs, in place of the project's `lazy_imports`. |
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-local-places-name>` |  | Where the project's named places are on this machine, by name, over `[tool.muru.run.places]`: an absolute path, a path relative to this file's directory or a place reference, or a table with `path`, `create` and `mode`. |
+| `request_filter` | array of tables, {ref}`[[request_filter]] <config-local-request-filter>` |  | Request filters for this machine's runs: names for some requests, which `access_log` and `access_log_exclude` and the lists of `muructl requests --follow` choose them by. One here takes the place of the project's filter of the same name. |
 | `run` | table, {ref}`[run] <config-local-run>` |  | How `muructl run` serves the project, over `[tool.muru.run]`. |
 | `secrets` | table of tables, {ref}`[secrets.NAME] <config-local-secrets-name>` |  | Where the secrets the project names come from on this machine, by the secret's name: `{ env = "VARIABLE" }` for another variable's value, or `{ file = "PATH" }` for a file's contents. A secret with no entry is the variable of its own name in the environment the run gives the application. |
 | `static` | array of tables, {ref}`[[static]] <config-local-static>` |  | Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
@@ -77,6 +78,39 @@ The same keys apply at `[run.places.NAME]`.
 | `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
 | `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
 | `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
+
+(config-local-request-filter)=
+## `[[request_filter]]`
+
+A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `all_of` | string or array of strings |  | Request filters that all have to match. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `slow:DURATION` and `path:PATTERN`. |
+| `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `group` | string or array of strings |  | The worker group that served the request, or a list of them. |
+| `match` | table, {ref}`[request_filter.match] <config-local-request-filter-match>` |  | The client classes, hosts and methods of the requests, each list any of its entries. |
+| `name` | string | required | The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names. |
+| `none_of` | string or array of strings |  | Request filters none of which may match. |
+| `paths` | array of strings |  | Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees. |
+| `reason` | string or array of strings |  | Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them. |
+| `slower_than` | string |  | The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open. |
+| `status` | integer or string or array of integers or strings |  | The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these. |
+| `virtual_host` | string or array of strings |  | The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone. |
+| `websocket_close` | string or array of strings |  | How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them. |
+
+(config-local-request-filter-match)=
+## `[request_filter.match]`
+
+The requests a worker group takes for its paths: every list given must name the request's class, host or method.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `client_class` | array of strings |  | Client classes. |
+| `host` | array of strings |  | Hosts: a virtual host's name or a name it answers to, or under `muructl run` the name the request carries. |
+| `method` | array of strings |  | Methods, compared in upper case. |
 
 (config-local-run)=
 ## `[run]`

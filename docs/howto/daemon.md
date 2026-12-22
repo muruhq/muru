@@ -292,15 +292,17 @@ what the application's releases may ask for a request beneath them:
 muructl app unset shop env.SHOP_DATABASE processes
 muructl app unset shop timeouts.hard_timeout memory.soft_limit
 muructl app unset shop secrets.db_password client_class.office
+muructl app unset shop request_filter.payments
 muructl app unset shop --all
 muructl app show shop
 ```
 
 `muructl app show` lists what an applied file or `muru.deploy.toml` set
 as well: the [secrets the application's bindings
-name](secrets.md#binding-a-name) as `secrets.NAME`, and its own [client
-classes](client-classes.md) as `client_class.NAME`. `secrets` and
-`client_class` alone remove every one.
+name](secrets.md#binding-a-name) as `secrets.NAME`, its own [client
+classes](client-classes.md) as `client_class.NAME`, and its own [request
+filters](request-filters.md) as `request_filter.NAME`. `secrets`,
+`client_class` and `request_filter` alone remove every one.
 
 The same settings go on an application's table in a file given to
 `muructl apply` (see [declaring applications in
@@ -345,7 +347,7 @@ A deploy reads two things of it for the daemon:
 - the `[app.NAME]` table of the application being deployed: the
   settings `muructl app set` takes, `env`, `secrets`, which binds each
   [secret the project names](secrets.md#under-a-daemon) to a store and
-  key, `[[app.NAME.client_class]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
+  key, `[[app.NAME.client_class]]`, `[[app.NAME.request_filter]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
   [application's table](#declaring-applications-in-files). A relative
   path is taken from the file's directory.
 
@@ -391,7 +393,8 @@ application's table, saying what to use:
 | Hosts, routes, upstreams, services, overlays, top-level client classes and request filters, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
 
 The application's own [client classes](client-classes.md#under-the-daemon)
-are part of its table, so a deploy reads them:
+and [request filters](request-filters.md#where-filters-are-defined) are
+part of its table, so a deploy reads them:
 
 ```toml
 # muru.deploy.toml

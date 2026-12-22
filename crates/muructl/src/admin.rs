@@ -9301,6 +9301,8 @@ impl AppSetArgs {
                 })
                 .collect(),
             client_classes: Vec::new(),
+            request_filters: Vec::new(),
+            warnings: Vec::new(),
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
@@ -9593,6 +9595,10 @@ fn report_app_settings(app: &str, settings: &pb::AppSettings, json: bool) -> any
 
     if !settings.limits.is_empty() {
         println!("muru: {app}'s limits cap what its releases ask, those serving now included");
+    }
+
+    for warning in &settings.warnings {
+        eprintln!("muru: warning: {warning}");
     }
 
     if !settings.notice.is_empty() {

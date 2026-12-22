@@ -145,9 +145,12 @@ which takes the place of the project's, a [`[places]`](#named-places)
 table, a [`[vars]`](#named-values) table,
 [`[[static]]`](static-files.md#one-machines-entries) entries, each in
 place of the project's static entry with the same path prefix or added
-to them, and [`[[client_class]]`](client-classes.md#under-muructl-run)
+to them, [`[[client_class]]`](client-classes.md#under-muructl-run)
 rules, each in place of the project's client class of the same name or
-added before them. Any other key is refused with a
+added before them, and
+[`[[request_filter]]`](request-filters.md#where-filters-are-defined)
+tables, each in place of the project's request filter of the same name or
+added to them. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the

@@ -100,18 +100,53 @@ A filter that names itself, directly or through others, is refused.
 
 ### Where filters are defined
 
-| Written in | Under | For |
-| --- | --- | --- |
-| [the daemon's file](daemon.md#the-daemons-configuration-file), or the top level of an [applied file](daemon.md#declaring-applications-in-files) | the daemon | every application |
-| the serve file that `--config` or `MURU_SERVE_CONFIG` names | `muructl serve` | the application |
-| `muru.serve.toml` in the project | `muructl serve` | the application |
+Filters are defined at three levels, in the files that define [client
+classes](client-classes.md#where-classes-are-defined):
 
-An applied file cannot define a name that the daemon's file defines. A
-filter of the serve file takes the place of the one of its name in
-`muru.serve.toml`, whole, and the start of the serve says so.
+| Level | `muructl run` | `muructl serve` | The daemon |
+| --- | --- | --- | --- |
+| 1. The operator's, for every application | | `[[request_filter]]` in the [serve file](containers.md#the-serve-file) | `[[request_filter]]` in the daemon's file, and at the top level of an applied file |
+| 2. One application, run this way | `[[request_filter]]` in `muru.local.toml` | `[[request_filter]]` in [`muru.serve.toml`](containers.md#the-images-settings) | `[[app.NAME.request_filter]]` in `muru.deploy.toml` or an applied file |
+| 3. The project's | `[[tool.muru.request_filter]]` | the same | the same, from the release's source |
 
-`app` and `virtual_host` belong to a filter for every application, and
-are refused in `muru.serve.toml`.
+```toml
+# pyproject.toml
+[[tool.muru.request_filter]]
+name = "shop-payments"
+paths = ["/pay", "/refund"]
+
+[tool.muru.serve]
+access_log_exclude = ["path:/healthz"]
+```
+
+A filter takes the place of the one of its name at the levels below,
+whole. A filter or a list that names the replaced one then means the new
+one. The start of a run or a serve, a deploy, an apply and a reload say
+which filters are replaced, and which are in force again:
+
+```console
+$ muructl deploy
+muru: note: request filter bots of shop: the project's definition is replaced by the node's request filter of that name
+```
+
+An applied file cannot define a name that the daemon's file defines.
+
+The filters of levels 2 and 3 match the application's own requests alone,
+and `app` and `virtual_host` are refused in them. Under the daemon each
+release has the filters of its own source, so a rollback brings back the
+filters of the release it goes back to.
+
+What may name a filter depends on where the name is written:
+
+| Written in | Can name |
+| --- | --- |
+| the project's filters, and `[tool.muru.run]` and `[tool.muru.serve]` | the project's filters and Muru's |
+| `[app.NAME]`, `muru.local.toml`, `muru.serve.toml`, the serve file, the options and variables of a run or a serve, `muructl requests APP --follow`, and the filters of level 2 | the filters of every level |
+| `[logs]`, a virtual host's table, the filters of level 1, and `muructl requests --follow` with no application | the filters of level 1 and Muru's |
+
+Give a filter in a project a general name, such as `bots`, when it is a
+default for the operator to replace, and one with the application's name
+in it, such as `shop-payments`, when it is the application's own.
 
 `muructl daemon reload` applies the filters of a changed daemon's file,
 and `muructl apply` those of an applied file, to the running edge. The
@@ -122,7 +157,9 @@ then on.
 
 A name that nothing defines matches no request, and it takes effect by
 itself once something defines it. Nothing is refused for it: a start, a
-reload, a deploy, an apply and a rollback go ahead with a warning.
+reload, a deploy, an apply and a rollback go ahead with a warning. The
+list of an application is looked at for each release that takes requests,
+since each brings its project's filters.
 
 ```console
 $ muructl rollback shop
@@ -198,7 +235,7 @@ Which path is compared depends on where the entry is written:
 | Written in | Compared with |
 | --- | --- |
 | `[logs]`, a virtual host's table, `muructl requests --follow` with no application, a filter for every application that has no `app` | the path the client asked for |
-| `[app.NAME]`, the run and serve tables and their options, `muructl requests APP --follow`, a filter that has `app`, a filter of a serve's files | the path the application sees |
+| `[app.NAME]`, the run and serve tables and their options, `muructl requests APP --follow`, a filter that has `app`, a filter of an application, a project, a run or a serve | the path the application sees |
 
 The two differ when a route strips a prefix or rewrites the path. For an
 application served at `/shop` with the prefix stripped, a request for

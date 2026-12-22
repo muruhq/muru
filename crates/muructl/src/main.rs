@@ -3482,6 +3482,13 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             by: muru_config::LOCAL_FILE.to_owned(),
         });
 
+    // Section 11.2: and the request filters of this machine's runs.
+
+    let local_filters = local_file
+        .as_ref()
+        .map(|(_, file)| file.request_filter.clone())
+        .unwrap_or_default();
+
     // Issue 1185: what this machine's file binds the project's secrets
     // to, with the directory a relative file is taken from.
 
@@ -3830,8 +3837,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 11.2: the request filters, by the same levels.
 
     let filters = match serve {
-        Some(mode) => run_filters::Levels::of_serve(&mode.filters),
-        None => run_filters::Levels::default(),
+        Some(mode) => run_filters::Levels::of_serve(&mode.filters, &table.request_filter)?,
+        None => run_filters::Levels::of_run(&local_filters, &table.request_filter)?,
     };
 
     // Issues 849 and 850: the places the application is given, and what

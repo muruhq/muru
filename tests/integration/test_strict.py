@@ -142,7 +142,9 @@ def test_strict_fails_a_dry_run_or_a_check_for_a_warning(tmp_path: Path) -> None
         assert answer["valid"] is True and len(answer["warnings"]) == 1, answer
         assert last_line(answered) == ONE
 
-        changed = json.loads(run(0, *config, "set", "logs.slow", "2s", "--json").stdout)
+        changed = json.loads(
+            run(0, *config, "set", "logs.access_log_query", "drop", "--json").stdout
+        )
         assert "no hysteresis" in changed["warnings"][0], changed
     finally:
         daemon.stop()
