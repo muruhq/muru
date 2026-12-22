@@ -1243,10 +1243,10 @@ state it, with its `deployment` key at the top.
   refused, naming both. That holds for everything one object names in
   another: a route its host, its application or upstream, its client
   classes, its rate limits and the releases in its traffic; a host its
-  rate limits; a rate limit and a worker group their client classes; an
-  overlay its condition, its applications, its routes and what it
-  changes them to. Take the reference out first, or apply both
-  deployments together.
+  rate limits; a rate limit its client classes, and a worker group those
+  its application does not define itself; an overlay its condition, its
+  applications, its routes and what it changes them to. Take the
+  reference out first, or apply both deployments together.
 
   ```console
   $ muructl apply -f shop.toml --prune
@@ -2255,7 +2255,10 @@ taken from its own directory, as a daemon started with `--config FILE`
 would read it. What the daemon would take and warn of, such as a
 condition that may flap, `check` gives as a warning, and with `--strict`
 it exits with 1 for one (see
-[failing a script on a warning](#failing-a-script-on-a-warning)).
+[failing a script on a warning](#failing-a-script-on-a-warning)). With
+the daemon running, `check` also says what loading the file would do to
+the [client classes](client-classes.md#changing-them) of its
+applications.
 `replace FILE` installs a whole file as the daemon's,
 checked in the daemon's place, written and reloaded, and takes `-` for
 standard input, for a script that generates the file:

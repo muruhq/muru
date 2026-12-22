@@ -322,3 +322,171 @@ app = 'blog'
         assert "a route can name only a node-wide class" in refused.stdout, refused
     finally:
         daemon.stop()
+
+
+CLASS = "\n[[client_class]]\nname = '{name}'\nuser_agent = ['{agent}']\n"
+
+
+def test_a_node_wide_class_added_and_taken_away_says_what_it_does(tmp_path: Path) -> None:
+    # Issues 1424 and 1425: the check of the daemon's file, a reload and
+    # an apply note an application's class that the node's replaces or
+    # gives back, once, and warn of a group left with a class nothing
+    # defines, which is an event and a row of the release for as long as
+    # it is so.
+
+    daemon = start_daemon(tmp_path, config_extra=CLASS.format(name="search-bot", agent="Googlebot"))
+    config = tmp_path / "muru.toml"
+    before = config.read_text()
+    shop = write_project(tmp_path / "shop", "shop", "GPTBot\n")
+    replaced = (
+        "muru: note: client class ai-crawler of shop: the project's definition is replaced by "
+        "the node's client class of that name"
+    )
+    restored = (
+        "muru: note: client class ai-crawler of shop: the project's definition is in force "
+        "again, as the node no longer defines a client class of that name"
+    )
+    missing = (
+        "shop@r1: client class search-bot is named by group verified, but no [[client_class]] "
+        "defines it, so the group takes no requests for it"
+    )
+
+    def recorded() -> list[str]:
+        return [
+            event["type"]
+            for event in json.loads(daemon.muructl("events", "--json", "-n", "500").stdout)[
+                "events"
+            ]
+            if event["type"].startswith("client_class.")
+        ]
+
+    try:
+        daemon.muructl("deploy", "--python", sys.executable, cwd=shop)
+
+        # The daemon's file: the check says what the reload then does, and
+        # a second reload has nothing to say.
+
+        config.write_text(before + CLASS.format(name="ai-crawler", agent="NodeBot"))
+        checked = daemon.muructl("daemon", "config", "check", "--strict")
+        assert replaced in checked.stderr, checked
+        answer = json.loads(daemon.muructl("daemon", "config", "check", "--json").stdout)
+        assert answer["notes"] == [replaced.removeprefix("muru: note: ")], answer
+        assert answer["warnings"] == []
+
+        assert replaced in daemon.muructl("daemon", "reload").stderr
+        again = daemon.muructl("daemon", "reload")
+        assert "ai-crawler" not in again.stdout + again.stderr, again
+
+        config.write_text(before)
+        assert restored in daemon.muructl("daemon", "reload").stderr
+        assert recorded() == []
+
+        # The store holds neither the file's class nor the project's, and
+        # is sound (issue 1433).
+
+        sound = subprocess.run(
+            [
+                str(support.muructl_path()),
+                "doctor",
+                "store",
+                "--state-dir",
+                str(tmp_path / "state"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert sound.returncode == 0, sound
+
+        # An applied class: the dry run says what the apply then does.
+
+        node = tmp_path / "node.toml"
+        node.write_text("deployment = 'node'\n" + CLASS.format(name="ai-crawler", agent="NodeBot"))
+
+        for options in (["--dry-run"], []):
+            applied = daemon.muructl("apply", "-f", str(node), *options, check=False)
+            assert replaced.removeprefix("muru: note: ") in applied.stdout + applied.stderr, applied
+
+        node.write_text("deployment = 'node'\n")
+        pruned = daemon.muructl("apply", "-f", str(node), "--prune")
+        assert restored.removeprefix("muru: note: ") in pruned.stdout + pruned.stderr, pruned
+
+        # The class the group verified names, taken away.
+
+        config.write_text(before.replace("'search-bot'", "'other-bot'"))
+        checked = daemon.muructl("daemon", "config", "check", "--strict", check=False)
+        assert checked.returncode == 1 and f"muru: warning: {missing}" in checked.stderr, checked
+        assert recorded() == []
+        assert f"muru: warning: {missing}" in daemon.muructl("daemon", "reload").stderr
+        assert eventually(lambda: recorded() == ["client_class.undefined"]), recorded()
+
+        row = "search-bot (not defined; named by group verified)"
+        shown = daemon.muructl("release", "show", "shop@r1").stdout
+        assert row in shown and "ai-crawler (the project)" in shown, shown
+
+        # A daemon that starts again finds nothing new. The class defined
+        # again, in an applied file, ends it.
+
+        extra = config.read_text().split("\n", 2)[2]
+        daemon.stop(shutdown=False)
+        daemon = start_daemon(tmp_path, daemon.run_dir, daemon.port, config_extra=extra)
+        assert row in daemon.muructl("release", "show", "shop@r1").stdout
+        time.sleep(3)
+        assert recorded() == ["client_class.undefined"]
+
+        node.write_text(
+            "deployment = 'node'\n" + CLASS.format(name="search-bot", agent="Googlebot")
+        )
+        daemon.muructl("apply", "-f", str(node))
+        assert eventually(
+            lambda: recorded() == ["client_class.undefined", "client_class.resolved"]
+        ), recorded()
+        assert "not defined" not in daemon.muructl("release", "show", "shop@r1").stdout
+
+        # An apply that takes away a class that a requests rule names
+        # warns as the reload did. One that a worker group of another
+        # deployment names is not removed.
+
+        blog = write_project(
+            tmp_path / "blog",
+            "blog",
+            "ClaudeBot\n",
+            "\n[[tool.muru.requests]]\npaths = ['/feed']\n"
+            "match = { client_class = ['fetcher'] }\nmax_body_size = '1MB'\n",
+        )
+        search = node.read_text()
+        node.write_text(search + CLASS.format(name="fetcher", agent="FeedBot"))
+        daemon.muructl("apply", "-f", str(node))
+        deployed = daemon.muructl("deploy", "--python", sys.executable, cwd=blog)
+        assert "defines it" not in deployed.stderr, deployed
+
+        node.write_text(search)
+        pruned = daemon.muructl("apply", "-f", str(node), "--prune")
+        said = pruned.stdout + pruned.stderr
+        assert "warning: blog@r1: client class fetcher is named by the requests rule" in said, said
+        assert "so the rule applies to no request for it" in said, said
+
+        node.write_text("deployment = 'node'\n")
+        refused = daemon.muructl("apply", "-f", str(node), "--prune", check=False)
+        assert refused.returncode == 1
+        assert "client_class search-bot is not removed: " in refused.stdout + refused.stderr
+
+        # With no daemon to ask, the check is of the file alone.
+
+        config.write_text(before + CLASS.format(name="ai-crawler", agent="NodeBot"))
+        daemon.stop()
+        where = {
+            "--config": config,
+            "--state-dir": tmp_path / "state",
+            "--run-dir": daemon.run_dir,
+            "--log-dir": tmp_path / "logs",
+        }
+        alone = subprocess.run(
+            [str(support.muructl_path()), "daemon", "config", "check"]
+            + [str(item) for pair in where.items() for item in pair],
+            capture_output=True,
+            text=True,
+        )
+        assert alone.returncode == 0 and "is valid" in alone.stdout, alone
+        assert "note" not in alone.stderr, alone
+    finally:
+        daemon.stop()

@@ -215,6 +215,10 @@ service Admin {
   // running.
   rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigResponse);
 
+  // What a reload of a configuration file would do to the applications,
+  // from the names of what the file defines. Nothing is changed.
+  rpc PlanReload(PlanReloadRequest) returns (PlanReloadResponse);
+
   // Re-exec the daemon from the installed binary and replace the edge.
   // The daemon answers, then re-executes; the hosts and
   // the edge keep serving and the new image takes them over.
@@ -1752,7 +1756,7 @@ message Release {
   string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
   repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
   repeated string deploy_warnings = 57; // from a deploy: what it warns of, a client class a group or a rule names that nothing defines
-  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"
+  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"; then each class its worker groups and requests rules name that nothing defines, as "NAME (not defined; named by WHAT)"
   repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
   string revision_note = 60;        // set when its templates name ${app:revision} and its metadata records no commit, so the reference is empty: what says so (issue 1246)
 }
@@ -2717,4 +2721,15 @@ message ReloadConfigRequest {}
 message ReloadConfigResponse {
   string message = 1;               // what was reloaded
   repeated string stale = 2;        // settings read at start that differ from what the daemon started with
+  repeated string notes = 3;        // each application's own client class that the reload replaced with the node's, or put back in force
+  repeated string warnings = 4;     // each worker group and requests rule that names a client class nothing defines since the reload
+}
+
+message PlanReloadRequest {
+  repeated string client_classes = 1; // the names of the file's [[client_class]] rules
+}
+
+message PlanReloadResponse {
+  repeated string notes = 1;        // as a reload's
+  repeated string warnings = 2;     // as a reload's
 }

@@ -2518,9 +2518,7 @@ pub(crate) fn examine_store(path: &Path) -> anyhow::Result<StoreReport> {
     match muru_controller::references::dangling(&store) {
         Ok(found) if found.is_empty() => report.pass(
             "rule",
-            "no route, host, overlay, rate limit, worker group or rollout names something \
-             removed"
-                .to_owned(),
+            "no route, overlay or rollout names something removed".to_owned(),
         ),
         Ok(found) => report.fail("rule", found.join("; "), Some("muructl apply")),
         Err(error) => report.fail(

@@ -457,6 +457,9 @@ pub struct Reloaded {
     /// The settings read at start that differ from what the daemon
     /// started with, which a restart applies (issue 940).
     pub stale: Vec<String>,
+    /// What the change to the node's client classes did to the
+    /// applications (issue 1424).
+    pub classes: crate::clients::NodeChange,
 }
 
 /// The flag a daemon re-executes itself with for an upgrade, followed by
@@ -2550,6 +2553,11 @@ struct Daemon {
     app_clients: HashMap<(String, String), crate::clients::ClientPolicies>,
     /// Which rate limits are refusing requests, for the events.
     enforcement: crate::clients::Enforcement,
+    /// The client classes that releases name and nothing defines (issue
+    /// 1425), and whether something may have changed them: a snapshot
+    /// was made since the last look.
+    undefined_classes: crate::clients::UndefinedWatch,
+    classes_due: bool,
     /// The applications in maintenance mode (section 4.12), with when
     /// each was put there.
     maintenance: HashMap<String, u64>,
@@ -3380,6 +3388,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         clients,
         app_clients: HashMap::new(),
         enforcement: crate::clients::Enforcement::default(),
+        undefined_classes: crate::clients::UndefinedWatch::default(),
+        classes_due: true,
         maintenance: HashMap::new(),
         host_maintenance: HashMap::new(),
         warm_ups: BTreeMap::new(),
@@ -3751,6 +3761,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.check_detours().await;
                 daemon.check_clock();
                 daemon.watch_rate_limits(samples.as_deref());
+                daemon.watch_undefined_classes();
             }
         }
 
@@ -5604,7 +5615,20 @@ impl Daemon {
             .write()
             .expect("listener certificates poisoned") = self.listener_certificates.clone();
         self.client_rules = settings.client_rules;
+        let classes_were = self.node_class_names();
         self.clients = clients;
+
+        // Section 4.14 (issues 1424 and 1425): what that did to the
+        // applications, for the answer and the log. The warnings are in
+        // the log as the events of the releases they are about.
+
+        let taking = crate::clients::taking_requests(&self.store, &[]);
+        let classes =
+            crate::clients::node_change(&taking, &classes_were, &taking, &self.node_class_names());
+
+        for note in &classes.notes {
+            tracing::info!("{note}");
+        }
 
         if self.file_conditions != settings.conditions {
             self.file_conditions = settings.conditions;
@@ -5983,7 +6007,11 @@ impl Daemon {
             &report.message(),
         );
         let stale = report.waiting();
-        report.outcome().map(|message| Reloaded { message, stale })
+        report.outcome().map(|message| Reloaded {
+            message,
+            stale,
+            classes,
+        })
     }
 
     /// Section 4.2: read the certificates of the applied TLS hosts and of
@@ -7325,6 +7353,33 @@ impl Daemon {
 
         if let Err(error) = self.push_snapshot().await {
             tracing::error!(%error, "pushing the snapshot with the reloaded lists failed");
+        }
+    }
+
+    /// The names of the node's client classes: the daemon's file's and
+    /// the applied files'.
+    fn node_class_names(&self) -> Vec<String> {
+        self.clients
+            .classes_message
+            .iter()
+            .map(|class| class.name.clone())
+            .collect()
+    }
+
+    /// Section 4.14 (issue 1425): a release that takes requests naming a
+    /// client class nothing defines is an event when it begins and when
+    /// it ends. Whatever can change it ends in a snapshot, and it is
+    /// looked at once the change is whole.
+    fn watch_undefined_classes(&mut self) {
+        if !std::mem::take(&mut self.classes_due) {
+            return;
+        }
+
+        let node = self.node_class_names();
+
+        for event in self.undefined_classes.observe(&self.store, &node) {
+            self.events
+                .emit(event.kind, &event.subject, event.level, &event.message);
         }
     }
 
@@ -11720,12 +11775,7 @@ impl Daemon {
     /// Classes whose list cannot be read stay as the last snapshot had
     /// them.
     fn scoped_classes(&mut self) -> HashMap<(String, String), Vec<pb::ClientClass>> {
-        let node: Vec<String> = self
-            .clients
-            .classes_message
-            .iter()
-            .map(|class| class.name.clone())
-            .collect();
+        let node = self.node_class_names();
         let mut messages = HashMap::new();
         let mut read = HashMap::new();
 
@@ -12306,6 +12356,7 @@ impl Daemon {
     /// without it, and a worker that accepts a connection and never
     /// answers is not going to.
     async fn push_snapshot(&mut self) -> Result<(), String> {
+        self.classes_due = true;
         let snapshot = self.build_snapshot();
         let applied = self
             .edge
@@ -18672,7 +18723,7 @@ fn clock_event(
 /// Section 7.3: a diagnosis as words for an event or a status line.
 /// The applications a route sends requests to: the application, or a
 /// static route's fallback.
-fn route_apps(route: &muru_config::Route) -> Vec<&str> {
+pub(crate) fn route_apps(route: &muru_config::Route) -> Vec<&str> {
     let mut apps = Vec::new();
 
     if !route.app.is_empty() {

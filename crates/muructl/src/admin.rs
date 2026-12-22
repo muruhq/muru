@@ -5008,6 +5008,17 @@ pub async fn daemon_reload(socket: SocketArgs, json: bool) -> anyhow::Result<()>
     }
 
     println!("muru: {}", response.message);
+
+    // Section 4.14: what it did to the applications' client classes.
+
+    for warning in &response.warnings {
+        eprintln!("muru: warning: {warning}");
+    }
+
+    for note in &response.notes {
+        eprintln!("muru: note: {note}");
+    }
+
     Ok(())
 }
 

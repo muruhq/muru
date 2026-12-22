@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 use muru_config::{ClientClass, RateLimit};
 use muru_proto::edge::v1 as pb;
 
+use crate::config::{Action, Change};
+use crate::model::ReleaseSpec;
 use crate::store::Store;
 
 /// How long a limit must have refused nothing before refusing again is a
@@ -216,24 +218,34 @@ pub fn of_app(
     node: &[String],
 ) -> Layered {
     layer(
-        &[
-            Level {
-                classes: own.to_vec(),
-                directory: PathBuf::from("/"),
-                definition: format!("the definition of [[app.{app}.client_class]]"),
-                by: format!("[[app.{app}.client_class]]"),
-            },
-            Level {
-                classes: project.to_vec(),
-                directory: source.to_path_buf(),
-                definition: "the project's definition".to_owned(),
-                by: "the project".to_owned(),
-            },
-        ],
+        &levels_of_app(app, own, project, source),
         node,
         "the node's client class of that name",
         &format!(" of {app}"),
     )
+}
+
+/// The levels [`of_app`] lays over each other.
+fn levels_of_app(
+    app: &str,
+    own: &[ClientClass],
+    project: &[ClientClass],
+    source: &Path,
+) -> [Level; 2] {
+    [
+        Level {
+            classes: own.to_vec(),
+            directory: PathBuf::from("/"),
+            definition: format!("the definition of [[app.{app}.client_class]]"),
+            by: format!("[[app.{app}.client_class]]"),
+        },
+        Level {
+            classes: project.to_vec(),
+            directory: source.to_path_buf(),
+            definition: "the project's definition".to_owned(),
+            by: "the project".to_owned(),
+        },
+    ]
 }
 
 /// The applications that define each client class for themselves (ADR
@@ -300,16 +312,46 @@ pub fn undefined(
     rules: &[muru_config::RequestRule],
     defined: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
-    let mut lines = Vec::new();
+    named_undefined(groups, rules, defined)
+        .iter()
+        .map(|named| undefined_line(&named.class, &named.what, named.takes))
+        .collect()
+}
+
+/// What naming a class nothing defines comes to for a worker group.
+const GROUP_TAKES: &str = "the group takes no requests for it";
+
+/// What it comes to for a requests rule.
+const RULE_TAKES: &str = "the rule applies to no request for it";
+
+/// A class that a worker group or a requests rule names and no level
+/// defines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Named {
+    class: String,
+    /// What names it: `group crawlers`.
+    what: String,
+    /// What that comes to.
+    takes: &'static str,
+}
+
+/// The classes `groups` and `rules` name that are not among `defined`,
+/// each with what names it, the groups first.
+fn named_undefined(
+    groups: &[(String, Vec<String>)],
+    rules: &[muru_config::RequestRule],
+    defined: &dyn Fn(&str) -> bool,
+) -> Vec<Named> {
+    let mut named = Vec::new();
     let missing = |class: &&String| class.as_str() != "default" && !defined(class);
 
     for (name, classes) in groups {
         for class in classes.iter().filter(missing) {
-            lines.push(undefined_line(
-                class,
-                &format!("group {name}"),
-                "the group takes no requests for it",
-            ));
+            named.push(Named {
+                class: class.clone(),
+                what: format!("group {name}"),
+                takes: GROUP_TAKES,
+            });
         }
     }
 
@@ -320,15 +362,462 @@ pub fn undefined(
             .map_or(&[][..], |matches| &matches.client_class[..]);
 
         for class in classes.iter().filter(missing) {
-            lines.push(undefined_line(
-                class,
-                &format!("the requests rule {}", crate::requests::name(rule)),
-                "the rule applies to no request for it",
-            ));
+            named.push(Named {
+                class: class.clone(),
+                what: format!("the requests rule {}", crate::requests::name(rule)),
+                takes: RULE_TAKES,
+            });
         }
     }
 
-    lines
+    named
+}
+
+/// A class that a release names and nothing defines, with everything of
+/// the release that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undefined {
+    /// The class.
+    pub class: String,
+    named: Vec<Named>,
+}
+
+impl Undefined {
+    /// One warning for each group and rule that names the class, as a
+    /// deploy gives them.
+    pub fn lines(&self) -> Vec<String> {
+        self.named
+            .iter()
+            .map(|named| undefined_line(&named.class, &named.what, named.takes))
+            .collect()
+    }
+
+    /// The class as `muructl release show` lists it.
+    pub fn row(&self) -> String {
+        format!("{} (not defined; named by {})", self.class, self.namers())
+    }
+
+    /// The class, what names it and what that comes to, as the event
+    /// says it.
+    pub fn message(&self) -> String {
+        let count = |takes: &str| {
+            self.named
+                .iter()
+                .filter(|named| named.takes == takes)
+                .count()
+        };
+        let mut takes = Vec::new();
+
+        match count(GROUP_TAKES) {
+            0 => {}
+            1 => takes.push(GROUP_TAKES),
+            _ => takes.push("the groups take no requests for it"),
+        }
+
+        match count(RULE_TAKES) {
+            0 => {}
+            1 => takes.push(RULE_TAKES),
+            _ => takes.push("the rules apply to no request for it"),
+        }
+
+        undefined_line(&self.class, &self.namers(), &takes.join(" and "))
+    }
+
+    fn namers(&self) -> String {
+        let names: Vec<&str> = self.named.iter().map(|named| named.what.as_str()).collect();
+
+        match names.as_slice() {
+            [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            names => names.concat(),
+        }
+    }
+}
+
+/// A release with what it takes to tell which classes apply to its
+/// requests: its application's classes on the node, its project's, and
+/// what its worker groups and requests rules name.
+#[derive(Debug, Clone)]
+pub struct Classed {
+    /// The application.
+    pub app: String,
+    /// The release.
+    pub id: String,
+    own: Vec<ClientClass>,
+    spec: ReleaseSpec,
+}
+
+impl Classed {
+    /// The release `id` of `app`, whose table on the node has the
+    /// classes `own`.
+    pub fn new(app: &str, id: &str, own: &[ClientClass], spec: &ReleaseSpec) -> Self {
+        Self {
+            app: app.to_owned(),
+            id: id.to_owned(),
+            own: own.to_vec(),
+            spec: spec.clone(),
+        }
+    }
+
+    /// The application's own classes over each other, on a node that
+    /// defines the classes `node`.
+    pub fn layered(&self, node: &[String]) -> Layered {
+        of_app(
+            &self.app,
+            &self.own,
+            &self.spec.client_classes,
+            &self.spec.source,
+            node,
+        )
+    }
+
+    /// The classes its groups and rules name that nothing defines, on a
+    /// node that defines the classes `node`.
+    pub fn undefined(&self, node: &[String]) -> Vec<Undefined> {
+        let layered = self.layered(node);
+        let groups: Vec<(String, Vec<String>)> = self
+            .spec
+            .groups
+            .iter()
+            .map(|group| (group.name.clone(), group.client_class.clone()))
+            .collect();
+        let named = named_undefined(&groups, &self.spec.requests, &|class| {
+            node.iter().any(|name| name == class) || layered.names().any(|name| name == class)
+        });
+        let mut undefined: Vec<Undefined> = Vec::new();
+
+        for named in named {
+            match undefined
+                .iter_mut()
+                .find(|undefined| undefined.class == named.class)
+            {
+                Some(undefined) => undefined.named.push(named),
+                None => undefined.push(Undefined {
+                    class: named.class.clone(),
+                    named: vec![named],
+                }),
+            }
+        }
+
+        undefined
+    }
+
+    /// The level's definition of `class` as the subject of a line, for
+    /// the level that [`Layered::sources`] names `by`.
+    fn definition(&self, by: &str) -> String {
+        levels_of_app(
+            &self.app,
+            &self.own,
+            &self.spec.client_classes,
+            &self.spec.source,
+        )
+        .into_iter()
+        .find(|level| level.by == by)
+        .map(|level| level.definition)
+        .unwrap_or_default()
+    }
+}
+
+/// The releases that take requests: each application's serving release,
+/// those a route's traffic policy gives a share or a class, with the
+/// active overlays laid over the routes, and the candidates of the
+/// rollouts under way. With planned `changes` made, the serving release
+/// is the one they leave.
+pub fn taking_requests(store: &Store, changes: &[Change]) -> Vec<Classed> {
+    let overlays = store.overlays().unwrap_or_default();
+    let states = store.overlay_states().unwrap_or_default();
+    let mut routes = store.routes().unwrap_or_default();
+    crate::overlays::apply_routes(&mut routes, &crate::overlays::ordered(&overlays, &states));
+
+    let mut named: BTreeSet<(String, String)> = store
+        .rollouts(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rollout| rollout.state.is_active())
+        .map(|rollout| (rollout.app, rollout.candidate))
+        .collect();
+
+    for route in &routes {
+        let Some(traffic) = &route.traffic else {
+            continue;
+        };
+
+        let shares = traffic
+            .split
+            .iter()
+            .filter(|(_, share)| **share > 0)
+            .map(|(release, _)| release);
+
+        for release in shares.chain(traffic.classes.values()) {
+            for app in crate::daemon::route_apps(route) {
+                named.insert((app.to_owned(), release.clone()));
+            }
+        }
+    }
+
+    let mut made: BTreeMap<(String, String), ReleaseSpec> = BTreeMap::new();
+    let mut serving: BTreeMap<String, String> = BTreeMap::new();
+    let mut removed = BTreeSet::new();
+
+    for change in changes {
+        match &change.action {
+            Action::Deploy {
+                app,
+                id,
+                spec,
+                added,
+            } => {
+                made.insert((app.clone(), id.clone()), (**spec).clone());
+
+                if *added == crate::config::Added::Serving {
+                    serving.insert(app.clone(), id.clone());
+                }
+            }
+            Action::Promote { app, id } => {
+                serving.insert(app.clone(), id.clone());
+            }
+            Action::RemoveApp { app } => {
+                removed.insert(app.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let mut taking = Vec::new();
+
+    for app in store.apps().unwrap_or_default() {
+        if removed.contains(&app.name) {
+            continue;
+        }
+
+        let name = app.name.clone();
+        let current = serving.remove(&name).or_else(|| app.current.clone());
+        let after = crate::config::app_after(Some(app), &name, changes);
+        let ids: BTreeSet<String> = named
+            .iter()
+            .filter(|(app, _)| *app == name)
+            .map(|(_, id)| id.clone())
+            .chain(current)
+            .collect();
+
+        for id in ids {
+            let spec = made
+                .get(&(name.clone(), id.clone()))
+                .cloned()
+                .or_else(|| store.release(&name, &id).ok().map(|release| release.spec));
+
+            if let Some(spec) = spec {
+                taking.push(Classed::new(
+                    &name,
+                    &id,
+                    &after.settings.client_classes,
+                    &spec,
+                ));
+            }
+        }
+    }
+
+    taking
+}
+
+/// What a change to the node's classes does to the applications that
+/// have some of the same names or name them (issues 1424 and 1425).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeChange {
+    /// One line for each application's definition that the node's now
+    /// replaces, and for each that is in force again.
+    pub notes: Vec<String>,
+    /// One line for each group and rule that names a class nothing
+    /// defines any more.
+    pub warnings: Vec<String>,
+}
+
+/// What going from the node's classes `before` to those `after` does to
+/// the releases that take requests. `were` are the releases as they
+/// are, and `taking` as they will be, the same when only the node's
+/// classes change. What was so already is not said.
+pub fn node_change(
+    were: &[Classed],
+    before: &[String],
+    taking: &[Classed],
+    after: &[String],
+) -> NodeChange {
+    let mut change = NodeChange::default();
+    let mut note = |line: String| {
+        if !change.notes.contains(&line) {
+            change.notes.push(line);
+        }
+    };
+
+    for release in taking {
+        let app = &release.app;
+
+        for (class, by) in release.layered(before).sources {
+            if after.contains(&class) {
+                note(format!(
+                    "client class {class} of {app}: {} is replaced by the node's client class \
+                     of that name",
+                    release.definition(&by)
+                ));
+            }
+        }
+
+        for (class, by) in release.layered(after).sources {
+            if before.contains(&class) {
+                note(format!(
+                    "client class {class} of {app}: {} is in force again, as the node no \
+                     longer defines a client class of that name",
+                    release.definition(&by)
+                ));
+            }
+        }
+    }
+
+    for release in taking {
+        let already: Vec<String> = were
+            .iter()
+            .filter(|was| was.app == release.app && was.id == release.id)
+            .flat_map(|was| was.undefined(before))
+            .map(|undefined| undefined.class)
+            .collect();
+
+        for undefined in release.undefined(after) {
+            if !already.contains(&undefined.class) {
+                change.warnings.extend(
+                    undefined
+                        .lines()
+                        .iter()
+                        .map(|line| format!("{}@{}: {line}", release.app, release.id)),
+                );
+            }
+        }
+    }
+
+    change
+}
+
+/// The names of the node's classes: those of the daemon's file, `file`,
+/// and the applied ones, with planned `changes` made.
+pub fn node_names(file: &[String], store: &Store, changes: &[Change]) -> Vec<String> {
+    let mut applied: BTreeSet<String> = store
+        .client_classes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, class)| class.name)
+        .collect();
+
+    for change in changes {
+        match &change.action {
+            Action::PutClientClass { class, .. } => {
+                applied.insert(class.name.clone());
+            }
+            Action::RemoveClientClass { name } => {
+                applied.remove(name);
+            }
+            _ => {}
+        }
+    }
+
+    file.iter()
+        .cloned()
+        .chain(applied.into_iter().filter(|name| !file.contains(name)))
+        .collect()
+}
+
+/// The key under which the node remembers the classes that releases
+/// name and nothing defines.
+const REMEMBERED: &str = "client_class.undefined";
+
+/// The classes that releases which take requests name and nothing
+/// defines (issue 1425), as they were when last looked at, which the
+/// store remembers, so that a daemon that starts again says nothing of
+/// one that was there before.
+#[derive(Debug, Default)]
+pub struct UndefinedWatch {
+    /// Each as the application, the release and the class; none until
+    /// the store has been read.
+    seen: Option<BTreeSet<(String, String, String)>>,
+}
+
+/// A class that began or ceased to be named and not defined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndefinedEvent {
+    /// The event's type.
+    pub kind: &'static str,
+    /// `APP@RELEASE`.
+    pub subject: String,
+    /// Its level.
+    pub level: &'static str,
+    /// What it says.
+    pub message: String,
+}
+
+impl UndefinedWatch {
+    /// Look again, on a node that defines the classes `node`: what began
+    /// and what ended since the last look.
+    pub fn observe(&mut self, store: &Store, node: &[String]) -> Vec<UndefinedEvent> {
+        let seen = self.seen.take().unwrap_or_else(|| {
+            store
+                .node_value(REMEMBERED)
+                .ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default()
+        });
+        let taking = taking_requests(store, &[]);
+        let mut now = BTreeSet::new();
+        let mut events = Vec::new();
+
+        for release in &taking {
+            for undefined in release.undefined(node) {
+                let key = (
+                    release.app.clone(),
+                    release.id.clone(),
+                    undefined.class.clone(),
+                );
+
+                if !seen.contains(&key) {
+                    events.push(UndefinedEvent {
+                        kind: "client_class.undefined",
+                        subject: format!("{}@{}", release.app, release.id),
+                        level: "warning",
+                        message: undefined.message(),
+                    });
+                }
+
+                now.insert(key);
+            }
+        }
+
+        for (app, id, class) in seen.difference(&now) {
+            let takes = taking
+                .iter()
+                .any(|release| release.app == *app && release.id == *id);
+
+            events.push(UndefinedEvent {
+                kind: "client_class.resolved",
+                subject: format!("{app}@{id}"),
+                level: "info",
+                message: if takes {
+                    format!("client class {class} is defined now")
+                } else {
+                    format!(
+                        "the release takes no requests any more, and so none are missed for \
+                         want of client class {class}"
+                    )
+                },
+            });
+        }
+
+        if now != seen
+            && let Ok(text) = serde_json::to_string(&now)
+            && let Err(error) = store.set_node_value(REMEMBERED, &text)
+        {
+            tracing::warn!(%error, "the client classes that nothing defines could not be recorded");
+        }
+
+        self.seen = Some(now);
+        events
+    }
 }
 
 /// The classes and limits as the edge gets them, with the list files
@@ -626,6 +1115,179 @@ mod tests {
             "client class ai-crawler is defined only by the applications blog and shop; a rate \
              limit can name only a node-wide class"
         );
+    }
+
+    /// A worker group that takes the client class `class`.
+    fn group(name: &str, class: &str) -> crate::model::GroupSpec {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "paths": [],
+            "client_class": [class],
+            "processes": 1,
+            "threads": 1,
+            "sync_threads": 1,
+            "concurrency": 1,
+        }))
+        .unwrap()
+    }
+
+    /// A store with `shop`, which serves r1: its project defines
+    /// `ai-crawler`, and a group and a rule name it and `search-bot`.
+    fn shop_store() -> Store {
+        let spec = ReleaseSpec {
+            client_classes: vec![ClientClass {
+                name: "ai-crawler".to_owned(),
+                user_agent: vec!["GPTBot".to_owned()],
+                ..ClientClass::default()
+            }],
+            requests: vec![
+                toml::from_str("paths = ['/api']\nmatch = { client_class = ['search-bot'] }")
+                    .unwrap(),
+            ],
+            groups: vec![
+                group("crawlers", "ai-crawler"),
+                group("verified", "search-bot"),
+            ],
+            ..crate::store::tests::spec()
+        };
+
+        let store = Store::in_memory().unwrap();
+        store.ensure_app("shop").unwrap();
+        store.create_release("shop", "r1", &spec).unwrap();
+        store.set_app_releases("shop", Some("r1"), None).unwrap();
+        store
+    }
+
+    #[test]
+    fn a_change_to_the_nodes_classes_says_what_it_does_to_the_applications() {
+        let store = shop_store();
+        let taking = taking_requests(&store, &[]);
+        let change = |before: &[&str], after: &[&str]| {
+            let names =
+                |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.to_owned()).collect() };
+            node_change(&taking, &names(before), &taking, &names(after))
+        };
+
+        // The node's class replaces the project's, and gives it back.
+
+        assert_eq!(
+            change(&["search-bot"], &["search-bot", "ai-crawler"]),
+            NodeChange {
+                notes: vec![
+                    "client class ai-crawler of shop: the project's definition is replaced by \
+                     the node's client class of that name"
+                        .to_owned()
+                ],
+                warnings: Vec::new(),
+            }
+        );
+        assert_eq!(
+            change(&["search-bot", "ai-crawler"], &["search-bot"]).notes,
+            [
+                "client class ai-crawler of shop: the project's definition is in force again, as \
+                 the node no longer defines a client class of that name"
+            ]
+        );
+
+        // What was so already is not said, and neither is a class that
+        // concerns no application.
+
+        for (before, after) in [
+            (&["ai-crawler"][..], &["ai-crawler"][..]),
+            (&[], &[]),
+            (&["search-bot"], &["search-bot", "other"]),
+        ] {
+            assert_eq!(change(before, after), NodeChange::default());
+        }
+
+        // A class taken away that a group and a rule name.
+
+        assert_eq!(
+            change(&["search-bot"], &[]).warnings,
+            [
+                "shop@r1: client class search-bot is named by group verified, but no \
+                 [[client_class]] defines it, so the group takes no requests for it",
+                "shop@r1: client class search-bot is named by the requests rule /api \
+                 client_class search-bot, but no [[client_class]] defines it, so the rule \
+                 applies to no request for it",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_class_nothing_defines_is_an_event_when_it_begins_and_when_it_ends() {
+        let store = shop_store();
+        let node = ["search-bot".to_owned()];
+        let mut watch = UndefinedWatch::default();
+        let kinds = |events: &[UndefinedEvent]| -> Vec<(&'static str, String)> {
+            events
+                .iter()
+                .map(|event| (event.kind, event.subject.clone()))
+                .collect()
+        };
+        let began = [("client_class.undefined", "shop@r1".to_owned())];
+        let ended = [("client_class.resolved", "shop@r1".to_owned())];
+
+        assert_eq!(watch.observe(&store, &node), []);
+
+        let events = watch.observe(&store, &[]);
+        assert_eq!(kinds(&events), began);
+        assert!(
+            events[0]
+                .message
+                .starts_with("client class search-bot is named by group verified and the requests"),
+            "{events:?}"
+        );
+        assert!(events[0].message.ends_with(
+            "so the group takes no requests for it and the rule applies to no request for it"
+        ));
+        assert_eq!(watch.observe(&store, &[]), []);
+
+        // A daemon that starts again knows of it, and of its end.
+
+        let mut watch = UndefinedWatch::default();
+        assert_eq!(watch.observe(&store, &[]), []);
+        assert_eq!(kinds(&watch.observe(&store, &node)), ended);
+
+        // A release that no longer takes requests ends it too, and one
+        // that a route gives a share takes them.
+
+        assert_eq!(kinds(&watch.observe(&store, &[])), began);
+        store
+            .create_release("shop", "r2", &crate::store::tests::spec())
+            .unwrap();
+        store.set_app_releases("shop", Some("r2"), None).unwrap();
+        assert_eq!(kinds(&watch.observe(&store, &[])), ended);
+
+        let route = |share: u32| -> muru_config::Route {
+            toml::from_str(&format!(
+                "host = 'site'\napp = 'shop'\ntraffic = {{ split = {{ r1 = {share} }} }}"
+            ))
+            .unwrap()
+        };
+        store.put_route(&route(0)).unwrap();
+        assert_eq!(watch.observe(&store, &[]), []);
+        store.put_route(&route(10)).unwrap();
+        assert_eq!(kinds(&watch.observe(&store, &[])), began);
+
+        // A planned promotion counts as made.
+
+        store.put_route(&route(0)).unwrap();
+        let promoted = Change {
+            action: Action::Promote {
+                app: "shop".to_owned(),
+                id: "r1".to_owned(),
+            },
+            detail: String::new(),
+        };
+        let taking = |changes: &[Change]| -> Vec<String> {
+            taking_requests(&store, changes)
+                .into_iter()
+                .map(|release| release.id)
+                .collect()
+        };
+        assert_eq!(taking(&[]), ["r2"]);
+        assert_eq!(taking(&[promoted]), ["r1"]);
     }
 
     #[test]

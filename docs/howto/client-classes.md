@@ -166,6 +166,9 @@ seconds, under `muructl run`, `muructl serve` and a daemon.
   muru: note: client class ai-crawler of shop: the project's definition is replaced by [[app.shop.client_class]]
   ```
 
+  A change to the node's classes says it too, for each application that
+  has a class of that name; see [changing them](#changing-them).
+
 - **One application's classes are its own.** Classes at levels 2 and 3
   class only the requests routed to their application. Two applications
   on one daemon may each define `ai-crawler` their own way, and each
@@ -188,6 +191,9 @@ seconds, under `muructl run`, `muructl serve` and a daemon.
   ```text
   muru: warning: client class ai-crawler is named by group crawlers, but no [[client_class]] defines it, so the group takes no requests for it
   ```
+
+  Under the daemon it can be [found afterward](#finding-a-class-nothing-defines)
+  as well.
 
 - **What reports the class.** The access log, the metrics and
   `muru.client_class` give the class the request ended with, whichever
@@ -274,6 +280,38 @@ client classes
   ai-crawler ([[app.shop.client_class]])
   partner (the project)
 ```
+
+### Finding a class nothing defines
+
+While a release that takes requests has a worker group or a `requests`
+rule that names a class nothing defines, `muructl release show` lists
+the class as not defined, with what names it:
+
+```console
+$ muructl release show shop@r4
+client classes
+  ai-crawler ([[app.shop.client_class]])
+  partner (the project)
+  search-bot (not defined; named by group verified)
+```
+
+The daemon records when that begins and when it ends:
+
+| Event | Level | When |
+| --- | --- | --- |
+| `client_class.undefined` | warning | a release that takes requests names a class nothing defines, after a deploy, a rollback, an apply or a reload |
+| `client_class.resolved` | info | the class is defined, or the release takes no requests any more |
+
+```console
+$ muructl events
+    31 14:20:07 warning  client_class.undefined shop@r4      client class search-bot is named by group verified, but no [[client_class]] defines it, so the group takes no requests for it
+```
+
+The subject is the release, and each class has an event of its own. A
+release takes requests when it serves its application, when a route's
+traffic gives it a share or a class, or when it is the candidate of a
+rollout under way. A daemon that starts again records only what changed
+while it was stopped.
 
 ## Routing by class
 
@@ -428,6 +466,38 @@ one route or on every route of an application.
 
 `muructl daemon reload`, or SIGHUP, reads the daemon's file again and
 gives the edge changed classes and limits without a restart.
+
+A class added there or at the top level of an applied file replaces the
+definition of every application that has one of that name, and a class
+taken away puts theirs back in force. The answer says so, for each
+application:
+
+```console
+$ muructl daemon reload
+...
+muru: note: client class ai-crawler of shop: the project's definition is replaced by the node's client class of that name
+```
+
+```text
+muru: note: client class ai-crawler of shop: the project's definition is in force again, as the node no longer defines a client class of that name
+```
+
+When a class taken away leaves a worker group or a `requests` rule with
+a class nothing defines, the answer has a warning that names the
+release:
+
+```text
+muru: warning: shop@r4: client class search-bot is named by group verified, but no [[client_class]] defines it, so the group takes no requests for it
+```
+
+`muructl daemon config check` gives the same notes and warnings before
+the file is loaded, comparing it with what the running daemon has in
+force, and `muructl apply --dry-run` gives them for an applied file.
+With no daemon running, `check` looks at the file alone.
+
+An apply does not remove a class that a worker group of another
+deployment names, unless the group's application defines the class
+itself; see [deployments](daemon.md#deployments).
 
 Classes and limits in applied files reach the edge when they are
 applied, and `muructl deployment export` writes them out. An applied class's
