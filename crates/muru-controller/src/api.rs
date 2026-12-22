@@ -668,7 +668,11 @@ impl Admin for Service {
         let maintenance = app_maintenance(&self.handle.store).map_err(internal)?(&app.name);
         let owners = self.handle.store.ownership().map_err(internal)?;
         Ok(Response::new(pb::App {
-            caps_in_force: self.caps_in_force(&app.name),
+            caps_in_force: self.caps_in_force(&crate::caps::Around::after(
+                &self.handle.store,
+                &app.name,
+                &[],
+            )),
             deployment: owner_of(&owners, Kind::App, &app.name),
             ..app_message(app, maintenance)
         }))
@@ -1075,23 +1079,10 @@ impl Admin for Service {
         // releases from them. A deploy on it works, for an emergency,
         // and its caller is told what the files will do with the release.
 
-        let declared = !self
-            .handle
-            .store
-            .declared_releases(&request.app)
-            .unwrap_or_default()
-            .is_empty();
+        let declared = self.declared_in_files(&request.app);
         let noticed = |release: Release| {
             let notice = if declared {
-                format!(
-                    "{app} is declared in applied files, which do not have {app}@{id}: the next \
-                     apply moves traffic back when the files name the release that serves, and \
-                     an apply with --prune removes {id} once it neither serves nor is the \
-                     release a rollback restores. Add it to the files to keep it; muructl \
-                     deployment export writes it",
-                    app = release.app,
-                    id = release.id
-                )
+                undeclared_release(&release.app, &release.id)
             } else {
                 String::new()
             };
@@ -1244,6 +1235,7 @@ impl Admin for Service {
         // is made against.
 
         let mut file_changes = Vec::new();
+        let mut planned = Vec::new();
         let mut after = None;
 
         if let (Some(file), Some(spec)) = (&file, &spec) {
@@ -1256,6 +1248,7 @@ impl Admin for Service {
             );
             file_changes = plan.changes.iter().map(change_line).collect();
             after = Some(config::app_after(app.clone(), &request.app, &plan.changes));
+            planned = plan.changes;
         }
 
         let after = after.as_ref();
@@ -1339,8 +1332,20 @@ impl Admin for Service {
                 .extend(crate::app_settings::secret_lines(spec));
         }
 
+        // ADR 0082: what applied files would do with the release, which
+        // the deploy's answer gives as its notice (issue 1426).
+
+        if self.declared_in_files(&request.app) {
+            placing.warnings.push(undeclared_release(&request.app, &id));
+        }
+
+        // Section 4.6: the caps as the file leaves them, which are those
+        // the release would come under.
+
+        let around = crate::caps::Around::after(store, &request.app, &planned);
+
         Ok(Response::new(pb::DeployPlan {
-            caps_in_force: self.caps_in_force(&request.app),
+            caps_in_force: self.caps_in_force(&around),
             deployment: placing.name,
             deployment_origin: placing.phrase,
             notes: placing.notes,
@@ -1352,12 +1357,8 @@ impl Admin for Service {
             lowered: spec
                 .as_ref()
                 .map(|spec| {
-                    crate::caps::lowered_for(
-                        &self.handle.store,
-                        &request.app,
-                        spec,
-                        &self.handle.info.limits.read().expect("limits poisoned"),
-                    )
+                    let limits = self.handle.info.limits.read().expect("limits poisoned");
+                    around.lowered(spec, &limits)
                 })
                 .unwrap_or_default(),
             commands,
@@ -4926,6 +4927,17 @@ struct ClassReport {
     warnings: Vec<String>,
 }
 
+/// What applied files that declare the application, and do not have the
+/// release, would do with it (ADR 0082).
+fn undeclared_release(app: &str, id: &str) -> String {
+    format!(
+        "{app} is declared in applied files, which do not have {app}@{id}: the next apply moves \
+         traffic back when the files name the release that serves, and an apply with --prune \
+         removes {id} once it neither serves nor is the release a rollback restores. Add it to \
+         the files to keep it; muructl deployment export writes it"
+    )
+}
+
 /// A planned change as one line, as a deploy's dry run lists what its
 /// file would change.
 fn change_line(change: &config::Change) -> String {
@@ -5115,6 +5127,17 @@ impl Service {
             replaced: layered.replaced,
             warnings,
         }
+    }
+
+    /// Whether applied files declare releases of the application, so that
+    /// a deploy makes one they do not have (ADR 0082).
+    fn declared_in_files(&self, app: &str) -> bool {
+        !self
+            .handle
+            .store
+            .declared_releases(app)
+            .unwrap_or_default()
+            .is_empty()
     }
 
     /// The deployment a deploy puts its application in (ADR 0123, issue
@@ -6951,12 +6974,10 @@ fn app_message(app: crate::model::App, (maintenance, by): (bool, String)) -> pb:
 impl Service {
     /// Issue 1255: the caps in force on what an application may ask
     /// for a request, the node's alone for one that does not exist.
-    fn caps_in_force(&self, app: &str) -> Vec<pb::RequestCap> {
+    fn caps_in_force(&self, around: &crate::caps::Around) -> Vec<pb::RequestCap> {
         let info = &self.handle.info;
 
-        crate::caps::in_force_for(
-            &self.handle.store,
-            app,
+        around.in_force(
             &info.limits.read().expect("limits poisoned"),
             &info.caps_stated.read().expect("caps poisoned"),
         )

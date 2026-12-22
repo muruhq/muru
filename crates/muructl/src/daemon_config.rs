@@ -48,6 +48,11 @@ pub enum DaemonConfigCommand {
         /// The file to check (default: the daemon's own).
         file: Option<PathBuf>,
 
+        /// Exit with 1 when there is any warning, as for a file the
+        /// daemon would refuse.
+        #[arg(long)]
+        strict: bool,
+
         #[command(flatten)]
         output: JsonArgs,
 
@@ -174,8 +179,9 @@ impl Target {
         }
     }
 
-    /// Check `text` as the daemon would were it the file.
-    fn check(&self, text: &str) -> anyhow::Result<()> {
+    /// Check `text` as the daemon would were it the file, for what it
+    /// warns of.
+    fn check(&self, text: &str) -> anyhow::Result<Vec<String>> {
         checked(text, &self.path, &self.secrets, &self.run)
     }
 
@@ -188,11 +194,11 @@ impl Target {
 }
 
 /// Check `text` as the daemon checks its file, as though it were at
-/// `path`. A refusal names the file, which some of the daemon's own
-/// messages leave to whoever started it to know.
-fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Result<()> {
+/// `path`, for what it warns of. A refusal names the file, which some of
+/// the daemon's own messages leave to whoever started it to know.
+fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Result<Vec<String>> {
     NodeSettings::check(text, path, secrets, run, &Overrides::default())
-        .map(drop)
+        .map(|settings| settings.warnings)
         .map_err(|error| {
             let at = path.display().to_string();
 
@@ -249,8 +255,23 @@ async fn target(place: &Where) -> anyhow::Result<Target> {
     })
 }
 
-/// Run one of the subcommands.
-pub async fn run(command: DaemonConfigCommand) -> anyhow::Result<()> {
+/// Run one of the subcommands, for its exit code.
+pub async fn run(command: DaemonConfigCommand) -> anyhow::Result<i32> {
+    if let DaemonConfigCommand::Check {
+        file,
+        strict,
+        output,
+        place,
+    } = command
+    {
+        return check(&target(&place).await?, file, strict, output.json);
+    }
+
+    carry_on(command).await.map(|()| 0)
+}
+
+/// Run one of the subcommands whose exit code is only whether it worked.
+async fn carry_on(command: DaemonConfigCommand) -> anyhow::Result<()> {
     match command {
         DaemonConfigCommand::Path(place) => {
             let target = target(&place).await?;
@@ -268,11 +289,7 @@ pub async fn run(command: DaemonConfigCommand) -> anyhow::Result<()> {
             output,
             place,
         } => show(&target(&place).await?, full, output.json),
-        DaemonConfigCommand::Check {
-            file,
-            output,
-            place,
-        } => check(&target(&place).await?, file, output.json),
+        DaemonConfigCommand::Check { .. } => unreachable!("check is matched on its own"),
         DaemonConfigCommand::Edit { how, place } => edit(&target(&place).await?, &how).await,
         DaemonConfigCommand::Set {
             key,
@@ -351,20 +368,31 @@ fn show(target: &Target, full: bool, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Check the daemon's file, or one named, where it lies.
-fn check(target: &Target, file: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
-    let valid = |path: &Path| {
+/// Check the daemon's file, or one named, where it lies. The exit code
+/// is 0 for a file the daemon would take, and with `strict` 1 when it
+/// warns of anything in it.
+fn check(target: &Target, file: Option<PathBuf>, strict: bool, json: bool) -> anyhow::Result<i32> {
+    let valid = |path: &Path, warnings: &[String]| {
         if json {
-            return crate::admin::print_answer(&serde_json::json!({"path": path, "valid": true}));
+            crate::admin::print_answer(&serde_json::json!({
+                "path": path,
+                "valid": true,
+                "warnings": warnings,
+            }))?;
+        } else {
+            println!("muru: {} is valid", path.display());
+
+            for warning in warnings {
+                eprintln!("muru: warning: {warning}");
+            }
         }
 
-        println!("muru: {} is valid", path.display());
-        Ok(())
+        Ok(crate::admin::strict_code(strict, warnings.len(), 0))
     };
 
     let Some(file) = file else {
-        target.check(&target.text()?)?;
-        return valid(&target.path);
+        let warnings = target.check(&target.text()?)?;
+        return valid(&target.path, &warnings);
     };
 
     // A file named is checked where it is: would a daemon started with
@@ -374,8 +402,8 @@ fn check(target: &Target, file: Option<PathBuf>, json: bool) -> anyhow::Result<(
     let text =
         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     let path = std::fs::canonicalize(&file).unwrap_or(file);
-    checked(&text, &path, &target.secrets, &target.run)?;
-    valid(&path)
+    let warnings = checked(&text, &path, &target.secrets, &target.run)?;
+    valid(&path, &warnings)
 }
 
 /// The file's text with one key set, or taken out when `value` is none,
@@ -510,7 +538,7 @@ async fn edit(target: &Target, how: &How) -> anyhow::Result<()> {
         }
 
         match target.check(&after) {
-            Ok(()) => {
+            Ok(_) => {
                 // Somebody else may have changed the file meanwhile.
 
                 if target.text()? != before {
@@ -591,7 +619,8 @@ struct Installed {
     stale: Vec<String>,
     /// Whether the daemon was restarted.
     restarted: bool,
-    /// Keys the change touched that a start flag stands over.
+    /// What the check of the file warns of, and the keys the change
+    /// touched that a start flag stands over.
     warnings: Vec<String>,
     /// Why a step after the write failed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,6 +628,15 @@ struct Installed {
 }
 
 impl Installed {
+    /// Give a warning.
+    fn warn(&mut self, json: bool, warning: String) {
+        if !json {
+            eprintln!("muru: warning: {warning}");
+        }
+
+        self.warnings.push(warning);
+    }
+
     /// Say something in place of a reload.
     fn note(&mut self, json: bool, note: &str) {
         if !json {
@@ -617,7 +655,9 @@ async fn carry_out(
     json: bool,
     done: &mut Installed,
 ) -> anyhow::Result<()> {
-    target.check(text)?;
+    for warning in target.check(text)? {
+        done.warn(json, warning);
+    }
 
     if how.check {
         done.note(
@@ -643,11 +683,7 @@ async fn carry_out(
     }
 
     for warning in overridden(&before, text, target.start_flags()) {
-        if !json {
-            eprintln!("muru: warning: {warning}");
-        }
-
-        done.warnings.push(warning);
+        done.warn(json, warning);
     }
 
     if how.no_reload {

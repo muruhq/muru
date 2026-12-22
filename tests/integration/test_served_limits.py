@@ -236,7 +236,7 @@ limits = {{ max_body_size = "1MB" }}
         "[limits])"
     )
     deploy = ["deploy", "big", str(project), "--python", sys.executable]
-    assert f"  {asks}" in daemon.muructl(*deploy, "--dry-run").stdout
+    assert f"muru: warning: {asks}" in daemon.muructl(*deploy, "--dry-run").stderr
     assert f"muru: warning: {asks}" in daemon.muructl(*deploy).stderr
 
     # A route's old keys are no keys now.

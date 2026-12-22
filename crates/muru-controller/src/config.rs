@@ -1005,6 +1005,23 @@ pub fn plan_declared_with(
         }
     }
 
+    // Section 4.6 (issue 1428): what a release the apply adds asks for a
+    // request that a cap lowers, the caps being those the apply leaves.
+
+    let mut lowered = Vec::new();
+
+    for change in &plan.changes {
+        if let Action::Deploy { app, id, spec, .. } = &change.action {
+            let around = crate::caps::Around::after(store, app, &plan.changes);
+
+            for line in around.lowered(spec, &defined.limits) {
+                lowered.push(format!("{app}@{id}: {line}"));
+            }
+        }
+    }
+
+    plan.warnings.extend(lowered);
+
     // ADR 0123: an object of `default` that another file declared last,
     // and that this apply changes, is replaced with a warning that names
     // that file.
@@ -1839,6 +1856,9 @@ pub struct Defined {
     pub conditions: BTreeMap<String, muru_config::Condition>,
     /// The node's budget and what its releases hold.
     pub budget: crate::budget::View,
+    /// The node's limits, whose caps bound what a release asks (section
+    /// 4.6).
+    pub limits: muru_edge::Limits,
     /// `[daemon] services`: which services the node runs (issue 1009).
     pub services: muru_config::ServicesAccepted,
     /// The machine-wide named places an upstream's roots may name (issue
@@ -10976,6 +10996,67 @@ mod tests {
                 ("deploy", "shop@r2".to_owned(), "held"),
                 ("deploy", "shop@r3".to_owned(), "held"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_release_that_asks_for_more_than_the_caps_the_plan_leaves_is_warned_of() {
+        // Issue 1428: the caps are the stored ones with the plan's own
+        // changes made, and only a release the plan adds is warned of.
+
+        let source = tempfile::tempdir().unwrap();
+        let store = Store::in_memory().unwrap();
+        let planned = |text: &str, prune: bool| {
+            let text = text.replace("SOURCE", &source.path().display().to_string());
+            let planned = plan_with(&store, &Document::parse(&text).unwrap(), prune, false);
+            assert_eq!(planned.errors, Vec::<String>::new());
+            planned.warnings
+        };
+        let release = "[app.shop.release.r1]\nsource = 'SOURCE'\n\
+                       entrypoint = 'shop.wsgi:application'\npython = '/usr/bin/python3'\n\
+                       max_body_size = '80MB'\n";
+        let host = |cap: &str| format!("[host.api]\nnames = ['api.test']\nlimits = {cap}\n");
+        let route = "[[route]]\nhost = 'api'\napp = 'shop'\n";
+        let asks = "shop@r1: the release asks for max_body_size 80MB; lowered to the cap of";
+
+        assert_eq!(planned(release, false), Vec::<String>::new());
+        assert_eq!(
+            planned(&release.replace("80MB", "200MB"), false),
+            [
+                "shop@r1: the release asks for max_body_size 200MB; lowered to the cap of 100MB \
+                 (the daemon's [limits])"
+            ]
+        );
+        assert_eq!(
+            planned(
+                &format!("[app.shop.limits]\nmax_body_size = '20MB'\n{release}"),
+                false
+            ),
+            [format!("{asks} 20MB (application shop's limits)")]
+        );
+
+        let small = host("{ max_body_size = '10MB' }");
+        let by_host = [format!("{asks} 10MB (host api's limits)")];
+        assert_eq!(
+            planned(&format!("{small}{route}{release}"), false),
+            by_host,
+            "a host and a route of the same files"
+        );
+
+        // A stored host caps a release that only a stored route reaches,
+        // until the files raise the cap or a prune removes them.
+
+        let before = Document::parse(&format!("{small}{route}")).unwrap();
+        store.put_host("api", &before.host["api"]).unwrap();
+        store.put_route(&before.route[0]).unwrap();
+        assert_eq!(planned(release, false), by_host);
+        assert_eq!(planned(release, true), Vec::<String>::new());
+        assert_eq!(
+            planned(
+                &format!("{}{release}", host("{ max_body_size = '90MB' }")),
+                false
+            ),
+            Vec::<String>::new()
         );
     }
 

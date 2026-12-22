@@ -185,6 +185,10 @@ pub struct NodeSettings {
     /// Section 9.10 (issue 123): the named conditions the daemon's own
     /// file declares, checked.
     pub conditions: std::collections::BTreeMap<String, muru_config::Condition>,
+    /// What the file sets that a daemon takes and that is probably not
+    /// what was meant, each as a sentence. `read` logs them, and
+    /// `muructl daemon config check` gives them (issue 1423).
+    pub warnings: Vec<String>,
 }
 
 impl Overrides {
@@ -220,13 +224,20 @@ impl NodeSettings {
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
         };
 
-        Self::check(&text, path, secrets_dir, run_dir, overrides)
+        let settings = Self::check(&text, path, secrets_dir, run_dir, overrides)?;
+
+        for warning in &settings.warnings {
+            tracing::warn!("{warning}");
+        }
+
+        Ok(settings)
     }
 
     /// The settings a file with this text would give were it at `path`,
     /// checked as a start and a reload check it. The text need not be
     /// the file's: a command that changes the file checks what it is
-    /// about to write (issue 894).
+    /// about to write (issue 894). Its `warnings` are left for the
+    /// caller to give.
     pub fn check(
         text: &str,
         path: &Path,
@@ -382,6 +393,9 @@ impl NodeSettings {
             }
         }
 
+        let mut warnings = Vec::new();
+        let conditions = checked_conditions(&document.condition, &mut warnings)?;
+
         Ok(Self {
             listeners,
             listener_sockets,
@@ -448,7 +462,8 @@ impl NodeSettings {
                 limits: document.rate_limit.clone(),
                 directory: config_directory(path),
             },
-            conditions: checked_conditions(&document.condition)?,
+            conditions,
+            warnings,
         })
     }
 }
@@ -1168,14 +1183,14 @@ fn access_log_from(document: &muru_config::Document) -> Result<muru_edge::access
     Ok(filter)
 }
 
-/// The daemon's own file's conditions, each of which must read.
+/// The daemon's own file's conditions, each of which must read, with
+/// what their check warns of added to `warnings`.
 fn checked_conditions(
     conditions: &std::collections::BTreeMap<String, muru_config::Condition>,
+    warnings: &mut Vec<String>,
 ) -> Result<std::collections::BTreeMap<String, muru_config::Condition>, String> {
     for (name, condition) in conditions {
-        for warning in muru_config::condition::check(name, condition)? {
-            tracing::warn!("{warning}");
-        }
+        warnings.extend(muru_config::condition::check(name, condition)?);
     }
 
     Ok(conditions.clone())

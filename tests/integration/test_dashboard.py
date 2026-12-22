@@ -243,10 +243,12 @@ def test_the_development_dashboard_serves_the_history(
     assert 'id="chart-phases"' in page and 'id="chart-waits"' in page
     assert 'id="chart-edge"' not in page, "the edge's chart is the node's"
 
-    # The tiles say what Muru added and what was spent waiting.
+    # The tiles say what Muru added and what was spent waiting, in
+    # microseconds or, on a slow machine, milliseconds.
 
     overview = fetch(port, "/fragment/overview")[2].decode()
-    assert re.search(r'<div class="label">Muru</div><div class="value">\d+ µs</div>', overview)
+    tile = r'<div class="label">Muru</div><div class="value">(\d+ µs|\d+(\.\d)? ms)</div>'
+    assert re.search(tile, overview), overview
     assert '<div class="label">Queued</div>' in overview, overview
     assert '<div class="label">Delayed</div>' in overview, overview
     assert "Throttled" not in overview, overview

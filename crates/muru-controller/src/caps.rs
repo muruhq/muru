@@ -9,10 +9,12 @@
 //! of the route's, the application's and the virtual host's `limits`,
 //! and to the node's, which bounds everything.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use muru_proto::admin::v1 as pb;
 
+use crate::config::{Action, Change};
 use crate::model::{ReleaseSpec, ServedLimits};
 
 /// How many limits there are.
@@ -234,50 +236,129 @@ pub fn table(limits: Option<&muru_config::RequestCaps>) -> Stated {
     ))
 }
 
-/// The contexts an application's requests come by under the daemon:
-/// one for each route to it, with the route's, the application's and
-/// the route's host's caps, or the application's alone when no route
-/// reaches it.
-pub fn contexts(store: &crate::store::Store, app: &str, node: &muru_edge::Limits) -> Vec<Context> {
-    let own = Level {
-        name: format!("application {app}'s limits"),
-        caps: store
-            .app(app)
-            .map_or([None; COUNT], |app| stated(&app.settings.cap())),
-    };
-    let hosts: std::collections::BTreeMap<_, _> =
-        store.hosts().unwrap_or_default().into_iter().collect();
-    let node = Context::node(&node.caps, NODE);
+/// The caps an application's requests come under before the node's:
+/// its own, and those of each route to it with its host's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Around {
+    /// The application's name.
+    pub app: String,
+    /// The application's own caps.
+    pub own: Stated,
+    /// The routes to it.
+    pub routes: Vec<Reaching>,
+}
 
-    let mut contexts: Vec<Context> = store
-        .routes()
-        .unwrap_or_default()
-        .iter()
-        .filter(|route| route.app == app)
-        .map(|route| Context {
-            specific: vec![
-                Level {
-                    name: format!("route {} {}'s limits", route.host, route.key()),
-                    caps: table(route.limits.as_ref()),
-                },
-                own.clone(),
-                Level {
-                    name: format!("host {}'s limits", route.host),
-                    caps: table(hosts.get(&route.host).and_then(|host| host.limits.as_ref())),
-                },
-            ],
-            ..node.clone()
-        })
-        .collect();
+impl Around {
+    /// The caps as the store has them, with planned `changes` made
+    /// (issue 1428), so that a plan says of a release what the daemon
+    /// says of it once the plan is carried out.
+    pub fn after(store: &crate::store::Store, app: &str, changes: &[Change]) -> Self {
+        let own = crate::config::app_after(store.app(app).ok(), app, changes);
+        let mut hosts: BTreeMap<String, Stated> = store
+            .hosts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, host)| (name, table(host.limits.as_ref())))
+            .collect();
+        let mut routes: BTreeMap<(String, String), muru_config::Route> = store
+            .routes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|route| ((route.host.clone(), route.key()), route))
+            .collect();
 
-    if contexts.is_empty() {
-        contexts.push(Context {
-            specific: vec![own],
-            ..node
-        });
+        for change in changes {
+            match &change.action {
+                Action::PutHost { name, host, .. } => {
+                    hosts.insert(name.clone(), table(host.limits.as_ref()));
+                }
+                Action::RemoveHost { name } => {
+                    hosts.remove(name);
+                    routes.retain(|(host, _), _| host != name);
+                }
+                Action::PutRoute { route, .. } => {
+                    routes.insert((route.host.clone(), route.key()), (**route).clone());
+                }
+                Action::RemoveRoute { host, path } => {
+                    routes.remove(&(host.clone(), path.clone()));
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            app: app.to_owned(),
+            own: stated(&own.settings.cap()),
+            routes: routes
+                .into_iter()
+                .filter(|(_, route)| route.app == app)
+                .map(|((host, path), route)| Reaching {
+                    route: table(route.limits.as_ref()),
+                    host_caps: hosts.get(&host).copied().unwrap_or([None; COUNT]),
+                    host,
+                    path,
+                })
+                .collect(),
+        }
     }
 
-    contexts
+    /// The contexts the application's requests come by under the
+    /// daemon: one for each route to it, with the route's, the
+    /// application's and the route's host's caps, or the application's
+    /// alone when no route reaches it.
+    fn contexts(&self, node: &muru_edge::Limits) -> Vec<Context> {
+        let own = Level {
+            name: format!("application {}'s limits", self.app),
+            caps: self.own,
+        };
+        let node = Context::node(&node.caps, NODE);
+
+        if self.routes.is_empty() {
+            return vec![Context {
+                specific: vec![own],
+                ..node
+            }];
+        }
+
+        self.routes
+            .iter()
+            .map(|route| Context {
+                specific: vec![
+                    Level {
+                        name: format!("route {} {}'s limits", route.host, route.path),
+                        caps: route.route,
+                    },
+                    own.clone(),
+                    Level {
+                        name: format!("host {}'s limits", route.host),
+                        caps: route.host_caps,
+                    },
+                ],
+                ..node.clone()
+            })
+            .collect()
+    }
+
+    /// Each limit a release asks that one of these caps or the node's
+    /// lowers.
+    pub fn lowered(&self, spec: &ReleaseSpec, node: &muru_edge::Limits) -> Vec<String> {
+        lowered(&asks(spec), &self.contexts(node))
+    }
+
+    /// The caps in force for the application, as [`in_force`] gives
+    /// them; the node's alone for one that does not exist.
+    pub fn in_force(
+        &self,
+        node: &muru_edge::Limits,
+        stated_by_node: &[bool; COUNT],
+    ) -> Vec<pb::RequestCap> {
+        in_force(
+            &values(&node.caps),
+            &node_from(stated_by_node),
+            &self.own,
+            &self.routes,
+        )
+    }
 }
 
 /// Each limit a release asks that a cap lowers now, under the daemon.
@@ -287,7 +368,7 @@ pub fn lowered_for(
     spec: &ReleaseSpec,
     node: &muru_edge::Limits,
 ) -> Vec<String> {
-    lowered(&asks(spec), &contexts(store, app, node))
+    Around::after(store, app, &[]).lowered(spec, node)
 }
 
 /// What a cap that nothing set is said to come from.
@@ -435,42 +516,6 @@ pub fn in_force(
     }
 
     caps
-}
-
-/// The caps in force for an application under the daemon, as
-/// [`in_force`] gives them; the node's alone for one that does not
-/// exist.
-pub fn in_force_for(
-    store: &crate::store::Store,
-    app: &str,
-    node: &muru_edge::Limits,
-    stated_by_node: &[bool; COUNT],
-) -> Vec<pb::RequestCap> {
-    let own = store
-        .app(app)
-        .map_or([None; COUNT], |app| stated(&app.settings.cap()));
-    let hosts: std::collections::BTreeMap<_, _> =
-        store.hosts().unwrap_or_default().into_iter().collect();
-
-    let routes: Vec<Reaching> = store
-        .routes()
-        .unwrap_or_default()
-        .iter()
-        .filter(|route| route.app == app)
-        .map(|route| Reaching {
-            host: route.host.clone(),
-            path: route.key(),
-            route: table(route.limits.as_ref()),
-            host_caps: table(hosts.get(&route.host).and_then(|host| host.limits.as_ref())),
-        })
-        .collect();
-
-    in_force(
-        &values(&node.caps),
-        &node_from(stated_by_node),
-        &own,
-        &routes,
-    )
 }
 
 #[cfg(test)]

@@ -3033,6 +3033,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             budget: settings.budget,
             ..crate::budget::View::default()
         },
+        limits: settings.limits.clone(),
         conditions: settings.conditions.clone(),
         services: settings.services,
         places: crate::places::shared_named(&settings.places),
@@ -5627,6 +5628,7 @@ impl Daemon {
 
         let mut defined = self.client_rules.defined();
         defined.budget = self.budget_view(self.budget_usage());
+        defined.limits = self.limits.clone();
         defined.conditions = self.file_conditions.clone();
         defined.services = settings.services;
         defined.places = crate::places::shared_named(&settings.places);

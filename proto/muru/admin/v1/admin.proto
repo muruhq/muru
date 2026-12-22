@@ -1301,7 +1301,7 @@ message DeployPlan {
   string deployment = 25;           // the deployment the application would belong to (issue 1223)
   string deployment_origin = 26;    // how it was chosen, as a phrase: the file's key, automatic, or kept from the application's owner
   repeated string notes = 27;       // what else the deploy would do: the application moving out of the deployment default
-  repeated string warnings = 28;    // what the deploy would warn of: a client class a group or a rule names that nothing defines
+  repeated string warnings = 28;    // what the deploy would warn of beside lowered and source_notes: a client class a group or a rule names that nothing defines, and applied files that declare the application and do not have the release
   repeated RequestCap caps_in_force = 29; // the caps in force on what the release may ask for a request, as GetApp gives them, the node's alone for an application not yet created; given whether or not anything is lowered (issue 1255)
 }
 
