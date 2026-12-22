@@ -4074,7 +4074,10 @@ impl Admin for Service {
                     canonical_redirect_permanent: host.canonical_redirect.is_permanent(),
                     max_body_size: cap_text(host.limits.as_ref(), "max_body_size"),
                     timeouts: timeouts_map(host.limits.as_ref()),
-                    access_log: host.access_log.unwrap_or_default(),
+                    access_log: host
+                        .access_log
+                        .map(|names| names.list().join(", "))
+                        .unwrap_or_default(),
                     compression: compression_note(host.compression.as_ref()),
                     request_headers: crate::overlays::describe_request_headers(
                         host.request_headers.as_ref(),

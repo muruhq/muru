@@ -1412,9 +1412,13 @@ fn plan_app(
 
     let access_log = crate::model::AccessLogSpec::from_table(app);
 
-    if let Err(error) =
-        muru_config::check_access_log(access_log.access_log.as_deref(), access_log.slow.as_deref())
-    {
+    if let Err(error) = muru_config::check_access_log(
+        access_log
+            .access_log
+            .as_ref()
+            .map(muru_config::FilterNames::list),
+        &access_log.access_log_exclude,
+    ) {
         plan.errors.push(format!("{name}: {error}"));
     } else if stored.as_ref().map_or(!access_log.is_empty(), |stored| {
         stored.access_log != access_log
@@ -2304,9 +2308,10 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
             valid = false;
         }
 
-        if let Err(error) =
-            muru_config::check_access_log(host.access_log.as_deref(), host.slow.as_deref())
-        {
+        if let Err(error) = muru_config::check_access_log(
+            host.access_log.as_ref().map(muru_config::FilterNames::list),
+            &host.access_log_exclude,
+        ) {
             plan.errors.push(format!("host {name}: {error}"));
             valid = false;
         }
@@ -4133,7 +4138,6 @@ pub fn export(store: &Store, app: Option<&str>) -> Result<Document, StoreError> 
             priority: (app.priority != 0).then_some(app.priority),
             access_log: app.access_log.access_log.clone(),
             access_log_exclude: app.access_log.access_log_exclude.clone(),
-            slow: app.access_log.slow.clone(),
             data_dir: app.data_dir.clone(),
             media_dir: app.media_dir.clone(),
             uploads_dir: app.uploads_dir.clone(),
@@ -9640,9 +9644,8 @@ mod tests {
         let store = store_with_shop(&source);
         let mut document = export(&store, None).unwrap();
         let app = document.app.get_mut("shop").unwrap();
-        app.access_log = Some("errors".to_owned());
-        app.slow = Some("250ms".to_owned());
-        app.access_log_exclude = vec!["/healthz".to_owned()];
+        app.access_log = Some(vec!["errors".to_owned(), "slow:250ms".to_owned()].into());
+        app.access_log_exclude = vec!["path:/healthz".to_owned()];
         let planned = |document: &Document| {
             plan(
                 &store,
@@ -9667,7 +9670,7 @@ mod tests {
         );
         assert_eq!(
             change.detail,
-            "access log errors, slow from 250ms, leaving out /healthz"
+            "access log errors, slow:250ms, leaving out path:/healthz"
         );
 
         // Stored, it is exported as written and applies back unchanged.
@@ -9679,28 +9682,11 @@ mod tests {
         assert_eq!(export(&store, None).unwrap(), document);
         assert!(planned(&document).changes.is_empty());
 
-        // It is laid over the node's filter key by key.
-
-        let node = muru_edge::access::Filter {
-            exclude: vec!["/static/*".to_owned()],
-            ..muru_edge::access::Filter::default()
-        };
-        assert_eq!(
-            access_log.over(&node),
-            muru_edge::access::Filter {
-                mode: muru_edge::access::Mode::Errors,
-                slow: std::time::Duration::from_millis(250),
-                exclude: vec!["/static/*".to_owned(), "/healthz".to_owned()],
-                format: muru_edge::access::Format::Json,
-                query: muru_edge::access::Query::Keep,
-            }
-        );
-
         let app = document.app.get_mut("shop").unwrap();
-        app.access_log = Some("quiet".to_owned());
+        app.access_log = Some(vec!["errors".to_owned(), "none".to_owned()].into());
         assert_eq!(
             planned(&document).errors,
-            ["shop: access_log = \"quiet\" is not on, errors or off"]
+            ["shop: access_log: none goes alone in a list"]
         );
     }
 

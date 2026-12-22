@@ -84,8 +84,8 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | `"on"` | The access log: `on` (the default), `errors` or `off`. |
-| `access_log_exclude` | array of strings |  | Paths left out of the access log. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`. |
+| `access_log_exclude` | array of strings |  | The requests left out of the access log, by request filter. |
 | `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep`, `mask` or `drop`. |
 | `admin_listen` | string | `"0.0.0.0:9090"` | Where the probes and metrics are served, IP:PORT or `off`. |
 | `admin_status` | boolean | `false` | Whether `/status` is served on the admin port. |
@@ -118,7 +118,6 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `services` | array of strings | `all`: those that start automatically | Which of the project's services run in the container: `all`, `none`, or their names. |
 | `shutdown_budget` | string | `"8s"` | How long the whole stop may take, the delay included. |
 | `shutdown_delay` | string | `"0s"` | How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response. |
-| `slow` | string | `"1s"` | How slow a request is to count as an error for `access_log = "errors"`. |
 | `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |

@@ -312,8 +312,8 @@ The `[logs]` table of the daemon's file: how the daemon rotates the log files it
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | `"on"` | Which requests the access log writes: `on` (the default), `errors` (4xx and 5xx responses, requests at least `slow`, and WebSockets that closed other than normally or going away) or `off`. Requests not written are still counted in the metrics and shown on the dashboard. |
-| `access_log_exclude` | array of strings |  | Paths whose requests the access log leaves out: `*` matches any run of characters and `?` one, for example `/static/*`. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters at least, as one name or a list. `errors` is 4xx and 5xx responses and WebSockets that closed badly, `slow` a request of a second or more, `slow:500ms` one of at least that time and `path:/api` a path and what is under it; `all` (the default) and `none` stand alone. Requests not written are still counted in the metrics and shown on the dashboard. |
+| `access_log_exclude` | array of strings |  | The requests the access log leaves out: those that match one of these request filters, for example `path:/healthz`. |
 | `access_log_format` | string | `"json"` | How the access log's records are written: `json` (the default), one object a line, or `combined`, the combined log format of Apache and nginx. |
 | `access_log_query` | string | `"keep"` | What the access log's records keep of each request's query string, in the target and the internal redirects, in either format: `keep` (the default) writes it as it came, `mask` writes the values of secret parameters, such as `token` or `password`, as `***`, and `drop` writes the path alone. |
 | `compress` | string | `"zstd"` | How archives are compressed: `zstd` (the default), `gzip` or `off`. |
@@ -325,7 +325,6 @@ The `[logs]` table of the daemon's file: how the daemon rotates the log files it
 | `reopen_on_rename` | boolean | `true` | Notice that something has renamed a log file away, such as logrotate, and have its writer open it again by name, checking every few seconds, so no `postrotate` command is needed. |
 | `rotate` | string | `"built-in"` | `built-in` (the default) or `external`, for logrotate. With `external` the daemon rotates and removes nothing, and `size`, `every`, `keep`, `max_age` and `compress` are refused. |
 | `size` | string |  | Rotate a file that reaches this size, for example 100MB. |
-| `slow` | string | `"1s"` | How slow a request is to be written under `access_log = "errors"`. |
 | `timestamps` | boolean | `false` | Put the full UTC time in front of every line the daemon writes to standard output and standard error, as `--timestamps` does, for a supervisor that stamps nothing. Files always carry the time. |
 
 (config-daemon-metrics)=

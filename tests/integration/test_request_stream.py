@@ -72,7 +72,7 @@ def test_a_run_streams_each_request_as_it_finishes() -> None:
     runtime = support.short_dir("muru-rt-")
     server = support.start(
         "plain_wsgi:application",
-        args=["--access-log", "off"],
+        args=["--access-log", "none"],
         env={"MURU_RUN_DIR": str(runtime)},
     )
 
@@ -140,7 +140,7 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
     runtime = support.short_dir("muru-rt-")
     server = support.start(
         "plain_wsgi:application",
-        args=["--access-log", "off"],
+        args=["--access-log", "none"],
         env={"MURU_RUN_DIR": str(runtime)},
     )
 

@@ -117,24 +117,24 @@ message Snapshot {
 // snapshot, a virtual host's own on its Host entry and an application's
 // own on its AppWorkers entries.
 message AccessLog {
-  string mode = 1;                      // on, errors or off; on when empty
-  uint64 slow_ms = 2;                   // a request at least this slow is written under errors
-  repeated string exclude = 3;          // path patterns never written, * any run of characters and ? one
+  reserved 1, 2, 3;                     // were mode, slow_ms and exclude, whose entries were globs (issue 1422)
   string format = 4;                    // json or combined, for the file; json when empty
   string query = 5;                     // keep, mask or drop the target's query string; keep when empty
+  repeated string include = 6;          // a record is written when it matches one of these request filters; every one when empty
+  repeated string exclude = 7;          // and none of these
 }
 
 // Section 11.2: a virtual host's or an application's own choice of
 // which access records are written, laid over the node's: a key it
 // leaves out is the level beneath's, the application's over its host's
-// over the node's, and its paths are left out besides theirs.
+// over the node's, and what it leaves out is left out besides theirs.
 message AccessLogChoice {
-  string mode = 1;                      // on, errors or off; the level beneath's when empty
-  optional uint64 slow_ms = 2;          // the level beneath's when absent
-  repeated string exclude = 3;          // path patterns never written, besides the levels' beneath
+  reserved 1, 2, 3;                     // were mode, slow_ms and exclude, whose entries were globs (issue 1422)
   string format = 4;                    // json or combined; the node's when empty (a virtual host's choice only)
   string file = 5;                      // the file that takes the host's records in place of the node's, as a path; the node's when empty
   string query = 6;                     // keep, mask or drop the target's query string; the node's when empty (a virtual host's choice only)
+  repeated string include = 7;          // the request filters a record has to match one of; the level beneath's when empty
+  repeated string exclude = 8;          // the request filters whose records are not written, besides the levels' beneath
 }
 
 // Section 4.6: the limits and timeouts the edge enforces, durations in

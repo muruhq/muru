@@ -4664,23 +4664,26 @@ fn finished_line(request: &pb::FinishedRequest) -> String {
     line
 }
 
-/// The entries of a list of request filters given as an option. One
-/// that is to choose requests and has nothing in it is refused: it reads
-/// as every request, and was likely meant as none.
-fn filter_list(
-    option: &str,
-    list: Option<Vec<String>>,
-    chooses: bool,
-) -> anyhow::Result<Vec<String>> {
-    let given = list.is_some();
-    let mut entries = list.unwrap_or_default();
-
-    if entries.iter().all(String::is_empty) {
-        entries.clear();
+/// The entries of a list of request filters given as an option, none
+/// when it was given with nothing in it.
+pub fn entries(given: &[String]) -> Vec<String> {
+    if given.iter().all(String::is_empty) {
+        return Vec::new();
     }
 
-    if given && chooses && entries.is_empty() {
-        anyhow::bail!("{option} has no request filter in it; leave it out for every request");
+    given.to_vec()
+}
+
+/// The entries of an option that says which requests to take. With
+/// nothing in it, it is refused: it reads as every request, and was
+/// likely meant as none.
+pub fn chosen(option: &str, given: &[String]) -> anyhow::Result<Vec<String>> {
+    let entries = entries(given);
+
+    if entries.is_empty() {
+        anyhow::bail!(
+            "{option} has no request filter in it; all is every request and none is no request"
+        );
     }
 
     Ok(entries)
@@ -4714,9 +4717,8 @@ async fn next_batch(
 /// What the stream passed over, what sampling left out and which filters
 /// are not defined is said on standard error.
 async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
-    let any_of = filter_list("--any-of", args.any_of, true)?;
-    let all_of = filter_list("--all-of", args.all_of, true)?;
-    let none_of = filter_list("--none-of", args.none_of, false)?;
+    let any_of = args.any_of.map(|list| chosen("--any-of", &list));
+    let all_of = args.all_of.map(|list| chosen("--all-of", &list));
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let mut batches = client
         .watch_requests(pb::WatchRequestsRequest {
@@ -4727,9 +4729,9 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             one_in: args.one_in.unwrap_or_default(),
             max_per_second: args.max_per_second.unwrap_or_default(),
             query: args.query.unwrap_or_default(),
-            any_of,
-            all_of,
-            none_of,
+            any_of: any_of.transpose()?.unwrap_or_default(),
+            all_of: all_of.transpose()?.unwrap_or_default(),
+            none_of: entries(&args.none_of.unwrap_or_default()),
             strict: args.strict,
         })
         .await

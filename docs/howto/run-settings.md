@@ -28,10 +28,9 @@ reload = true                   # the default in development mode
 reload_dirs = ["shop", "templates"]
 reload_include = ["**/*.html"]
 reload_exclude = ["**/*.py"]
-access_log = "errors"           # on (the default), errors or off
+access_log = ["errors", "slow"] # the request filters whose requests are written
 access_log_file = "errors.jsonl" # JSON lines in place of the terminal
-access_log_exclude = ["/static/*"]
-slow = "500ms"
+access_log_exclude = ["path:/static"]
 dashboard = "127.0.0.1:8082"    # or "off"
 compression = false
 toolbar = true                  # the debug toolbar on HTML pages
@@ -57,7 +56,7 @@ the table above, `muructl run` on its own is the whole command in place
 of:
 
 ```
-muructl run shop.wsgi:application --https --host shop.localhost --port 9000 --reload-include '**/*.html' --access-log errors
+muructl run shop.wsgi:application --https --host shop.localhost --port 9000 --reload-include '**/*.html' --access-log errors,slow
 ```
 
 A key belongs in the table when it describes how this checkout serves

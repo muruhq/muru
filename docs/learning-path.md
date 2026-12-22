@@ -102,6 +102,8 @@ failing one, and look into a worker while it runs.
   a debugger.
 
 - [Logging](howto/logging.md): application output and access logs.
+- [Request filters](howto/request-filters.md): saying which requests the
+  access log writes.
 
 - [Check Muru itself](howto/doctor.md): what is wrong with Muru rather
   than your application.

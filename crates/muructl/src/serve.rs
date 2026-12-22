@@ -204,13 +204,20 @@ pub struct ServeArgs {
     #[arg(long)]
     no_compression: bool,
 
-    /// The access log: on (the default), errors or off.
-    #[arg(long, value_name = "WHAT")]
-    access_log: Option<String>,
+    /// Which requests the access log writes, as a list of request
+    /// filters separated by commas: errors, http-errors,
+    /// websocket-errors, slow (a second or more), slow:DURATION or
+    /// path:PATTERN, or all (the default) or none alone.
+    #[arg(long, value_name = "FILTERS", value_delimiter = ',')]
+    access_log: Option<Vec<String>>,
 
-    /// Leave requests whose path matches the pattern out of the access
-    /// log. Repeatable.
-    #[arg(long = "access-log-exclude", value_name = "PATTERN")]
+    /// Leave the requests that match these request filters out of the
+    /// access log, for example path:/healthz. Repeatable.
+    #[arg(
+        long = "access-log-exclude",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
     access_log_exclude: Vec<String>,
 
     /// What the access log keeps of each request's query string: keep (the
@@ -218,11 +225,6 @@ pub struct ServeArgs {
     /// ***) or drop (the path alone).
     #[arg(long, value_name = "WHAT")]
     access_log_query: Option<String>,
-
-    /// Requests at least this slow count as errors for --access-log
-    /// errors (default 1s).
-    #[arg(long, value_name = "DURATION")]
-    slow: Option<String>,
 
     /// The lines on standard output: text (the default), or json for a
     /// log collector.
@@ -455,10 +457,9 @@ const KEYS: &[(&str, Kind)] = &[
     ("max_requests_per_connection", Kind::Text),
     ("static", Kind::List),
     ("no_compression", Kind::Flag),
-    ("access_log", Kind::Text),
+    ("access_log", Kind::List),
     ("access_log_exclude", Kind::List),
     ("access_log_query", Kind::Text),
-    ("slow", Kind::Text),
     ("log_format", Kind::Text),
     ("timestamps", Kind::Flag),
     ("python", Kind::Text),
@@ -700,9 +701,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         "max_requests_per_connection",
         &args.max_requests_per_connection,
     );
-    text("access_log", &args.access_log);
     text("access_log_query", &args.access_log_query);
-    text("slow", &args.slow);
     text("log_format", &args.log_format);
     text("python", &args.python);
     text("run_dir", &args.run_dir);
@@ -719,7 +718,6 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         ("timeout", &args.timeout),
         ("memory", &args.memory),
         ("static", &args.static_dirs),
-        ("access_log_exclude", &args.access_log_exclude),
         ("trusted_proxy", &args.trusted_proxy),
         ("services", &args.services),
         ("pass_env", &args.pass_env),
@@ -727,6 +725,18 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         if !items.is_empty() {
             layer.insert(key, Value::List(items.clone()));
         }
+    }
+
+    // The lists of request filters: one given with nothing in it is a
+    // list, which leaves nothing out, or is refused where it is read.
+
+    if let Some(given) = &args.access_log {
+        layer.insert("access_log", Value::List(crate::admin::entries(given)));
+    }
+
+    if !args.access_log_exclude.is_empty() {
+        let given = crate::admin::entries(&args.access_log_exclude);
+        layer.insert("access_log_exclude", Value::List(given));
     }
 
     for (key, on) in [
@@ -757,6 +767,13 @@ fn from_environment(
         let Some(raw) = read(&name) else {
             continue;
         };
+
+        // A variable that is there and empty says nothing of which
+        // requests to write.
+
+        if *key == "access_log" && raw.trim().is_empty() {
+            continue;
+        }
 
         let value = match kind {
             Kind::Text => Value::Text(raw),
@@ -803,7 +820,7 @@ fn from_table(table: &muru_config::ServeSettings) -> BTreeMap<&'static str, Valu
             continue;
         }
 
-        let Some((key, _)) = KEYS
+        let Some((key, kind)) = KEYS
             .iter()
             .find(|(key, _)| *key == name && *key != "static")
         else {
@@ -811,6 +828,7 @@ fn from_table(table: &muru_config::ServeSettings) -> BTreeMap<&'static str, Valu
         };
 
         let value = match value {
+            serde_json::Value::String(text) if *kind == Kind::List => Value::List(vec![text]),
             serde_json::Value::String(text) => Value::Text(text),
             serde_json::Value::Number(number) => Value::Text(number.to_string()),
             serde_json::Value::Bool(on) => Value::Flag(on),
@@ -1815,7 +1833,6 @@ fn prepare(
             "max_requests_per_connection",
             "--max-requests-per-connection",
         ),
-        ("slow", "--slow"),
     ] {
         if let Some(value) = layered.text(key) {
             argv.extend([flag.to_owned(), value.to_owned()]);
@@ -1824,13 +1841,6 @@ fn prepare(
 
     if let Some(count) = layered.text("processes") {
         argv.extend(["--processes".to_owned(), count.to_owned()]);
-    }
-
-    match layered.text("access_log").unwrap_or("on") {
-        what @ ("on" | "errors" | "off") => {
-            argv.extend(["--access-log".to_owned(), what.to_owned()]);
-        }
-        other => anyhow::bail!("--access-log {other:?} is not on, errors or off"),
     }
 
     match layered.text("access_log_query").unwrap_or("keep") {
@@ -1843,7 +1853,6 @@ fn prepare(
     for (key, flag) in [
         ("timeout", "--timeout"),
         ("memory", "--memory"),
-        ("access_log_exclude", "--access-log-exclude"),
         ("pass_env", "--pass-env"),
     ] {
         for item in layered.list(key) {
@@ -1881,6 +1890,22 @@ fn prepare(
     // them, so the layer of each goes with them, for the status.
 
     run_args.cap_sources = layered.cap_sources();
+
+    // The lists of request filters go as they are, since an entry may
+    // have a comma in it, which an option would take for two.
+
+    if let Some((Value::List(include), source)) = layered.values.get("access_log") {
+        muru_config::check_access_log(Some(include), &[])
+            .map_err(|error| anyhow::anyhow!("{source}: {error}"))?;
+        run_args.access_log = Some(include.clone());
+    }
+
+    if let Some((Value::List(exclude), source)) = layered.values.get("access_log_exclude") {
+        muru_config::check_access_log(None, exclude)
+            .map_err(|error| anyhow::anyhow!("{source}: {error}"))?;
+        run_args.access_log_exclude.clone_from(exclude);
+    }
+
     Ok((run_args, mode, layered))
 }
 
@@ -1928,9 +1953,8 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
         ("admin_status", false.into()),
         ("min_ready", 1.into()),
         ("compression", true.into()),
-        ("access_log", "on".into()),
+        ("access_log", "all".into()),
         ("access_log_query", "keep".into()),
-        ("slow", "1s".into()),
         ("log_format", "text".into()),
         ("timestamps", false.into()),
         ("clean_env", false.into()),
@@ -1965,6 +1989,9 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
                 let value = match value {
                     Value::Flag(on) if *key == "no_compression" => toml::Value::Boolean(!on),
                     Value::Flag(on) => toml::Value::Boolean(*on),
+                    Value::List(items) if *key == "access_log" && items.len() == 1 => {
+                        items[0].clone().into()
+                    }
                     Value::List(items) => items.clone().into(),
                     Value::Text(text) => match text.parse::<i64>() {
                         Ok(number) if NUMBER_KEYS.contains(key) => number.into(),
@@ -2569,7 +2596,7 @@ mod tests {
              [[static]]\npath = '/assets/'\ndir = 'assets'\n\
              [serve]\nthreads = 2\nmin_ready = 2\n\
              timeout = ['hard=30s', 'start=20s']\nmemory = ['hard_limit=1GB']\n\
-             pass_env = ['TZ']\naccess_log_exclude = ['/healthz']\n\
+             pass_env = ['TZ']\naccess_log_exclude = ['path:/healthz']\n\
              trusted_proxy = ['10.0.0.1']\nservices = ['worker']\n\
              [[serve.static]]\npath = '/docs/'\ndir = 'docs'\ncache = { max_age = '1h' }\n",
         )
@@ -2580,7 +2607,7 @@ mod tests {
             &mounted,
             "tracing = true\n\
              [serve]\nthreads = 6\ntimeout = ['hard=60s']\nmemory = ['soft_limit=512MB']\n\
-             pass_env = ['AWS_*']\naccess_log_exclude = ['/metrics']\n\
+             pass_env = ['AWS_*']\naccess_log_exclude = ['path:/metrics']\n\
              trusted_proxy = ['10.0.0.2']\nservices = ['none']\n\
              [[static]]\npath = '/docs'\ndir = '/srv/docs'\nfallback = 'index.html'\n\
              [[static]]\npath = '/extra/'\ndir = 'extra'\n",
@@ -2626,7 +2653,7 @@ mod tests {
         );
         assert_eq!(
             layered.list("access_log_exclude"),
-            ["/healthz".to_owned(), "/metrics".to_owned()]
+            ["path:/healthz".to_owned(), "path:/metrics".to_owned()]
         );
         assert_eq!(layered.list("trusted_proxy"), ["10.0.0.2".to_owned()]);
         assert_eq!(layered.values["trusted_proxy"].1, in_file);
@@ -2744,7 +2771,7 @@ mod tests {
         let environment = |name: &str| match name {
             "MURU_SERVE_THREADS" => Some("2".to_owned()),
             "MURU_SERVE_LISTEN" => Some("0.0.0.0:9000".to_owned()),
-            "MURU_SERVE_ACCESS_LOG_EXCLUDE" => Some("/healthz, /static/*".to_owned()),
+            "MURU_SERVE_ACCESS_LOG_EXCLUDE" => Some("path:/healthz, path:/static".to_owned()),
             "MURU_SERVE_TIMESTAMPS" => Some("true".to_owned()),
             _ => None,
         };
@@ -2757,7 +2784,7 @@ mod tests {
         assert_eq!(layered.values["listen"].1, "MURU_SERVE_LISTEN");
         assert_eq!(
             layered.list("access_log_exclude"),
-            ["/healthz".to_owned(), "/static/*".to_owned()]
+            ["path:/healthz".to_owned(), "path:/static".to_owned()]
         );
         assert!(layered.flag("timestamps"));
         assert_eq!(run.threads, Some(8));
@@ -2767,6 +2794,50 @@ mod tests {
             Some("0.0.0.0:9090".parse().expect("address"))
         );
         assert_eq!(mode.run_dir, PathBuf::from(DEFAULT_RUN_DIR));
+    }
+
+    #[test]
+    fn a_list_of_what_to_log_with_nothing_in_it_is_refused_but_not_from_a_variable() {
+        let logged = |flags: &[&str], variable: &'static str, value: &'static str| {
+            let mut arguments = vec!["app:application"];
+            arguments.extend(flags);
+            let read = |name: &str| (name == variable).then(|| value.to_owned());
+
+            prepare(&parse(&arguments), None, read)
+                .map(|(run, ..)| (run.access_log, run.access_log_exclude))
+                .map_err(|error| error.to_string())
+        };
+        let list = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|&text| text.to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let include = "MURU_SERVE_ACCESS_LOG";
+        let exclude = "MURU_SERVE_ACCESS_LOG_EXCLUDE";
+        assert_eq!(logged(&[], include, ""), Ok((None, Vec::new())));
+        assert_eq!(
+            logged(&[], include, "errors, slow:2s"),
+            Ok((Some(list(&["errors", "slow:2s"])), Vec::new()))
+        );
+        assert_eq!(
+            logged(&["--access-log-exclude", ""], exclude, "path:/healthz"),
+            Ok((None, Vec::new())),
+            "the option's list, with nothing in it, takes the place of the variable's"
+        );
+        assert_eq!(logged(&[], exclude, ""), Ok((None, Vec::new())));
+
+        let refused = logged(&["--access-log", ""], "", "").expect_err("refused");
+        assert!(
+            refused.starts_with("command line: access_log has nothing in it"),
+            "{refused}"
+        );
+        let refused = logged(&[], include, "off:1").expect_err("refused");
+        assert!(
+            refused.starts_with("MURU_SERVE_ACCESS_LOG: access_log: "),
+            "{refused}"
+        );
     }
 
     #[test]

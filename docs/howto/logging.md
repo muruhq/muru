@@ -304,25 +304,29 @@ received from the client and sent to it:
 05:47:26.402 101 GET /ws/chat/42 12kB 5m03s websocket=closed by=client code=1000 received=12 sent=40 worker=0 id=01M5P6WZD3740HFT2N80MAV4YV
 ```
 
-`--access-log` chooses which requests get a line:
+`--access-log` chooses which requests get a line, as a list of [request
+filters](request-filters.md) separated by commas. A request that matches
+one of them gets its line:
 
 | Value | Effect |
 | --- | --- |
-| `on` (default) | every request |
-| `errors` | only 4xx and 5xx responses, requests slower than `--slow` (default `1s`), and WebSockets that closed other than normally or going away |
-| `off` | nothing |
+| `all` (default) | every request |
+| `errors` | 4xx and 5xx responses, and WebSockets that closed other than normally or going away |
+| `slow` | requests that took a second or more |
+| `errors,slow:200ms` | the errors, and requests that took 200 milliseconds or more |
+| `none` | nothing |
 
 `--access-log-file PATH` writes the lines to that file in place of the
 terminal, as JSON lines appended one object per request. The two go
 together, so `--access-log errors --access-log-file errors.jsonl` keeps
-only the requests that need attention, in a file you can read after a
-long session or a load test.
+only the requests that failed, in a file you can read after a long
+session or a load test.
 
-`--access-log-exclude PATTERN`, repeatable, hides requests whose path
-matches: `*` matches any run of characters and `?` one, so
-`--access-log-exclude '/static/*' --access-log-exclude '/healthz'` keeps
-assets and probes out of the terminal. Under the daemon the `[logs]`
-table makes the same choices, as [what the daemon's access log
+`--access-log-exclude FILTERS` leaves out the requests that match any of
+its filters, whatever `--access-log` says, so
+`--access-log-exclude path:/static,path:/healthz` keeps assets and
+probes out of the terminal. Under the daemon the `[logs]` table makes the
+same choices, as [what the daemon's access log
 writes](#what-the-daemons-access-log-writes) describes.
 
 `--access-log-query WHAT`, or `access_log_query` in the run table,
@@ -571,14 +575,14 @@ The daemon's access log writes a line for every request unless its
 
 ```toml
 [logs]
-access_log = 'errors'                            # on (the default), errors or off
-slow = '500ms'                                   # what errors counts as slow, 1s by default
-access_log_exclude = ['/healthz', '/static/*']
+access_log = ['errors', 'slow:500ms']
+access_log_exclude = ['path:/healthz', 'path:/static']
 ```
 
-`errors` writes 4xx and 5xx responses, requests at least `slow`, and
-WebSockets that closed other than normally or going away, and `off`
-writes nothing. A request that is not written is still counted in the
+Both are lists of [request filters](request-filters.md). A request is
+written when it matches an entry of `access_log`, which is `all` when not
+given, and no entry of `access_log_exclude`. `access_log = 'none'` writes
+nothing. A request that is not written is still counted in the
 [metrics](metrics.md) and shown among the dashboard's recent requests;
 `muructl logs --access` reads the file, so it shows only what was
 written.
@@ -589,24 +593,23 @@ quiet while the rest are logged:
 
 ```toml
 [app.shop]
-access_log = 'off'
+access_log = 'none'
 ```
 
 A [virtual host](virtual-hosts.md#settings-for-a-hosts-routes) takes the
-same three keys for the requests it serves, whatever application
+same two keys for the requests it serves, whatever application
 answers them:
 
 ```toml
 [host.intranet]
 names = ["intranet.example.com"]
-access_log = "errors"
-slow = "2s"
-access_log_exclude = ["/healthz"]
+access_log = ["errors", "slow:2s"]
+access_log_exclude = ["path:/healthz"]
 ```
 
-For a request, `access_log` and `slow` are the application's when it
-sets them, else the host's, else the `[logs]` table's, and the paths
-all three leave out are left out. A request the edge answers before an
+For a request, `access_log` is the application's when it sets one, else
+the host's, else the `[logs]` table's, and what any of the three
+`access_log_exclude` lists matches is left out. A request the edge answers before an
 application is chosen, such as a 404 for a path with no route, is
 written by its host's choice.
 
@@ -655,7 +658,7 @@ the request line, the status, the bytes sent, and the request's
 `Referer` and `User-Agent`, with `-` for what is absent; a WebSocket has
 one line, for its handshake. The file name is a plain name, not a path.
 Hosts may share a file when they give the same format. Which records
-are written is chosen as before, by `access_log`, `slow` and
+are written is chosen as before, by `access_log` and
 `access_log_exclude`. A host's files are
 [rotated](#rotation) and reopened with `access.log`.
 

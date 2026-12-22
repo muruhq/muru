@@ -141,7 +141,7 @@ def test_what_the_access_log_writes_follows_a_reload_and_an_apply(tmp_path: Path
         # A reload turns every request's line on, for the edge running.
 
         config = tmp_path / "muru.toml"
-        config.write_text(config.read_text().replace("'errors'", "'on'"))
+        config.write_text(config.read_text().replace("'errors'", "'all'"))
         reloaded = daemon.muructl("daemon", "reload").stdout
         assert "[logs] access_log (the edge has it)" in reloaded, reloaded
         assert daemon.request("/loud").status == 200
@@ -152,11 +152,11 @@ def test_what_the_access_log_writes_follows_a_reload_and_an_apply(tmp_path: Path
         # between.
 
         applied = tmp_path / "shop.toml"
-        applied.write_text("[app.shop]\naccess_log = 'off'\n")
+        applied.write_text("[app.shop]\naccess_log = 'none'\n")
         daemon.muructl("apply", "-f", str(applied))
         assert daemon.request("/hushed").status == 200
         assert daemon.request("/status/500").status == 500
-        applied.write_text("[app.shop]\naccess_log = 'on'\n")
+        applied.write_text("[app.shop]\naccess_log = 'all'\n")
         daemon.muructl("apply", "-f", str(applied))
         assert daemon.request("/marker").status == 200
         wait_for(lambda: "/marker" in access_log.read_text())

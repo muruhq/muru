@@ -32,8 +32,8 @@ An application's table and its releases.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | the `[logs]` table's | Which of the application's requests the access log writes, over the `[logs]` table's choice: `on`, `errors` or `off`. |
-| `access_log_exclude` | array of strings |  | Paths whose requests to the application the access log leaves out, besides those the `[logs]` table names. |
+| `access_log` | string or array of strings | its virtual host's, or the `[logs]` table's | Which of the application's requests the access log writes: those that match one of these request filters, in place of its virtual host's and the `[logs]` table's. A `path:` entry is compared with the path the application sees. |
+| `access_log_exclude` | array of strings |  | The application's requests the access log leaves out, by request filter, besides those its virtual host and the `[logs]` table leave out. |
 | `client_class` | array of tables, {ref}`[[client_class]] <config-deployment-client-class>` |  | Client classes for this application alone: rules tried, before the project's own, for a request to it that the node's rules left `default`. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes. |
 | `concurrency` | integer | the source's, else 1000 | Requests an ASGI worker's event loop takes at once, for every release, over the source's. |
 | `data_dir` | string | STATE/data/APP | The application's data directory, shared by every release, an absolute path; its media and uploads parts are made in it. |
@@ -55,7 +55,6 @@ An application's table and its releases.
 | `secrets` | table of tables, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` |  | Where the secrets the application's project names are kept on this node, by the secret's name: a store of the daemon's file and a key in it. Every release deployed after this is applied takes them. A secret with no entry here is found by the daemon's `[secrets.default]`, and with neither the release is refused. |
 | `service` | table of tables, {ref}`[app.NAME.service.NAME] <config-deployment-app-name-service-name>` |  | What this node changes of the services the application's releases declare, by the service's name: every release deployed after this is applied takes them over its own. |
 | `serving` | string | the one release an apply adds, else the one that serves | The release that serves the application's traffic, a declared one or one the daemon has. The other releases an apply adds are started held, and naming a release the daemon has promotes it. An apply that adds more than one release of the application needs it. |
-| `slow` | string | the `[logs]` table's | How slow one of the application's requests is to be written under `access_log = "errors"`. |
 | `sync_threads` | integer | the source's, else 8 | Threads for synchronous code called from an ASGI application, for every release, over the source's. |
 | `threads` | integer | the source's, else 4 | Application threads per worker for every release, over the source's. |
 | `timeouts` | table, {ref}`[app.NAME.timeouts] <config-deployment-app-name-timeouts>` |  | The host's timeouts for every release, each over the source's. |
@@ -613,8 +612,8 @@ A virtual host, the `[host.NAME]` table.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | `access_log` in `[logs]` | Which of the host's requests the access log writes: `on`, `errors` or `off`, replacing the `[logs]` table's. An application's own replaces it. |
-| `access_log_exclude` | array of strings |  | Paths whose requests the access log leaves out, besides those the `[logs]` table leaves out. |
+| `access_log` | string or array of strings | `access_log` in `[logs]` | Which of the host's requests the access log writes: those that match one of these request filters, in place of the `[logs]` table's. An application's own replaces it. |
+| `access_log_exclude` | array of strings |  | The requests the access log leaves out, by request filter, besides those the `[logs]` table leaves out. |
 | `access_log_file` | string |  | A file in the daemon's log directory that takes the host's records in place of `access.log`, for example `shop.log`. |
 | `access_log_format` | string | `access_log_format` in `[logs]` | How the host's records are written: `json` or `combined`. |
 | `access_log_query` | string | `access_log_query` in `[logs]` | What the host's records keep of the query string: `keep`, `mask` or `drop`. |
@@ -632,7 +631,6 @@ A virtual host, the `[host.NAME]` table.
 | `rate_limits` | array of strings |  | The `[rate_limit.NAME]` tables applied to every request for the host, before a route's. |
 | `request_headers` | table, {ref}`[host.NAME.request_headers] <config-deployment-host-name-request-headers>` |  | Headers removed from, and set on, the host's requests before anything is asked to serve them. A route's own are applied after them. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to every response to the host's requests. A route's own are applied after them. |
-| `slow` | string | `slow` in `[logs]` | How slow a request is to be written under `access_log = "errors"`. |
 | `tls` | string or table, {ref}`[host.NAME.tls] <config-deployment-host-name-tls>` |  | Its certificate, for TLS listeners: `"certs:NAME"`, the entry `NAME` of the daemon's certificate store, or a `{ certificate, key }` table of PEM files. |
 | `use_canonical_name` | boolean | `false` | Give the application the canonical name as SERVER_NAME rather than the name matched. |
 

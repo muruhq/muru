@@ -5,12 +5,12 @@
       "description": "An application's table and its releases.",
       "properties": {
         "access_log": {
-          "description": "Which of the application's requests the access log writes, over the `[logs]` table's choice: `on`, `errors` or `off`.",
-          "type": "string",
-          "x-default": "the `[logs]` table's"
+          "$ref": "#/$defs/FilterNames",
+          "description": "Which of the application's requests the access log writes: those that match one of these request filters, in place of its virtual host's and the `[logs]` table's. A `path:` entry is compared with the path the application sees.",
+          "x-default": "its virtual host's, or the `[logs]` table's"
         },
         "access_log_exclude": {
-          "description": "Paths whose requests to the application the access log leaves out, besides those the `[logs]` table names.",
+          "description": "The application's requests the access log leaves out, by request filter, besides those its virtual host and the `[logs]` table leave out.",
           "items": {
             "type": "string"
           },
@@ -146,11 +146,6 @@
           "description": "The release that serves the application's traffic, a declared one or one the daemon has. The other releases an apply adds are started held, and naming a release the daemon has promotes it. An apply that adds more than one release of the application needs it.",
           "type": "string",
           "x-default": "the one release an apply adds, else the one that serves"
-        },
-        "slow": {
-          "description": "How slow one of the application's requests is to be written under `access_log = \"errors\"`.",
-          "type": "string",
-          "x-default": "the `[logs]` table's"
         },
         "sync_threads": {
           "description": "Threads for synchronous code called from an ASGI application, for every release, over the source's.",
@@ -993,6 +988,22 @@
       },
       "type": "object"
     },
+    "FilterNames": {
+      "anyOf": [
+        {
+          "description": "One entry.",
+          "type": "string"
+        },
+        {
+          "description": "Entries, any of which a request may match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A list of request filters, of which one alone may be written as a string."
+    },
     "Group": {
       "additionalProperties": false,
       "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings. What a group's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule with the same `paths` and `match`.",
@@ -1153,12 +1164,12 @@
       "description": "A virtual host, the `[host.NAME]` table.",
       "properties": {
         "access_log": {
-          "description": "Which of the host's requests the access log writes: `on`, `errors` or `off`, replacing the `[logs]` table's. An application's own replaces it.",
-          "type": "string",
+          "$ref": "#/$defs/FilterNames",
+          "description": "Which of the host's requests the access log writes: those that match one of these request filters, in place of the `[logs]` table's. An application's own replaces it.",
           "x-default": "`access_log` in `[logs]`"
         },
         "access_log_exclude": {
-          "description": "Paths whose requests the access log leaves out, besides those the `[logs]` table leaves out.",
+          "description": "The requests the access log leaves out, by request filter, besides those the `[logs]` table leaves out.",
           "items": {
             "type": "string"
           },
@@ -1248,11 +1259,6 @@
         "response_headers": {
           "$ref": "#/$defs/ResponseHeaders",
           "description": "Headers removed from, set on and added to every response to the host's requests. A route's own are applied after them."
-        },
-        "slow": {
-          "description": "How slow a request is to be written under `access_log = \"errors\"`.",
-          "type": "string",
-          "x-default": "`slow` in `[logs]`"
         },
         "tls": {
           "$ref": "#/$defs/Certificate",

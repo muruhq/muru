@@ -546,10 +546,17 @@ struct ServeStaticArgs {
     #[arg(long)]
     no_compression: bool,
 
-    /// Which requests the access log writes: on (the default), errors
-    /// (4xx and 5xx responses and requests slower than a second) or off.
-    #[arg(long, value_name = "WHAT", default_value = "on")]
-    access_log: String,
+    /// Which requests the access log writes, as a list of request
+    /// filters separated by commas: errors, http-errors,
+    /// websocket-errors, slow (a second or more), slow:DURATION or
+    /// path:PATTERN, or all (the default) or none alone.
+    #[arg(
+        long,
+        value_name = "FILTERS",
+        value_delimiter = ',',
+        default_value = "all"
+    )]
+    access_log: Vec<String>,
 
     /// Write the access log to this file, as JSON lines, in place of the
     /// terminal; a relative path is taken from the directory the command
@@ -582,9 +589,10 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         muru_edge::compression::Compression::default()
     };
     let access_log = access_log_config(
-        &args.access_log,
+        &admin::chosen("--access-log", &args.access_log)?,
+        &[],
         args.access_log_file.as_deref(),
-        muru_edge::access::Filter::default(),
+        muru_edge::access::Query::Keep,
     )?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .context("installing the SIGINT handler")?;
@@ -730,19 +738,25 @@ struct RunArgs {
     #[arg(long)]
     hooks: Option<String>,
 
-    /// Which requests the access log writes: on (the default), errors
-    /// (4xx and 5xx responses and requests slower than --slow) or off.
-    #[arg(long, value_name = "WHAT")]
-    access_log: Option<String>,
+    /// Which requests the access log writes, as a list of request
+    /// filters separated by commas: errors, http-errors,
+    /// websocket-errors, slow (a second or more), slow:DURATION or
+    /// path:PATTERN, or all (the default) or none alone.
+    #[arg(long, value_name = "FILTERS", value_delimiter = ',')]
+    access_log: Option<Vec<String>>,
 
     /// Write the access log to this file, as JSON lines, in place of the
     /// terminal; a relative path is the project's.
     #[arg(long, value_name = "PATH")]
     access_log_file: Option<PathBuf>,
 
-    /// Hide requests whose path matches the pattern from the access log
-    /// (`*` matches anything, `?` one character). Repeatable.
-    #[arg(long = "access-log-exclude", value_name = "PATTERN")]
+    /// Leave the requests that match these request filters out of the
+    /// access log, for example path:/healthz. Repeatable.
+    #[arg(
+        long = "access-log-exclude",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
     access_log_exclude: Vec<String>,
 
     /// What the access log keeps of each request's query string: keep (the
@@ -750,11 +764,6 @@ struct RunArgs {
     /// ***) or drop (the path alone).
     #[arg(long, value_name = "WHAT")]
     access_log_query: Option<String>,
-
-    /// Requests at least this slow count as errors for --access-log errors,
-    /// for example 500ms or 2s (default 1s).
-    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
-    slow: Option<Duration>,
 
     /// The largest request body the application may ask for, for
     /// example 1GB or 512KB (KB, MB and GB are powers of 1024): a cap,
@@ -2748,36 +2757,47 @@ fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
     limits
 }
 
-/// The access log a development run's `--access-log` and
-/// `--access-log-file` name: which requests are written (on, errors or
-/// off), to the terminal or as JSON lines to the file, with the rest of
-/// the filter as given.
+/// The access log of a server of one application: the request filters
+/// that say which requests are written and which are left out, whose
+/// `path:` entries are compared with the path the application sees, to
+/// the terminal or as JSON lines to the file.
 fn access_log_config(
-    access_log: &str,
+    include: &[String],
+    exclude: &[String],
     file: Option<&Path>,
-    filter: muru_edge::access::Filter,
+    query: muru_edge::access::Query,
 ) -> anyhow::Result<muru_edge::access::Config> {
-    use muru_edge::access::{Config, Destination, Filter, Mode};
+    use muru_common::filters::{PathOf, Reach};
+    use muru_edge::access::{Config, Destination, Node, listed};
 
-    let mode = match access_log {
-        "on" => Mode::On,
-        "errors" => Mode::Errors,
-        "off" => {
-            return Ok(Config {
-                destination: Destination::Off,
-                filter,
-            });
-        }
-        other => anyhow::bail!("--access-log {other:?} is not on, errors or off"),
+    // A table's lists were checked when it was read, so what is wrong here
+    // was given as an option.
+
+    muru_config::check_access_log(Some(include), exclude).map_err(|error| {
+        anyhow::anyhow!(
+            "--{}",
+            error
+                .replacen("access_log_exclude", "access-log-exclude", 1)
+                .replacen("access_log", "access-log", 1)
+        )
+    })?;
+
+    // A log that is to write nothing opens no file.
+
+    let destination = match file {
+        _ if include == ["none"] => Destination::Off,
+        Some(path) => Destination::File(path.to_path_buf()),
+        None => Destination::Terminal,
     };
-
-    let destination = file.map_or(Destination::Terminal, |path| {
-        Destination::File(path.to_path_buf())
-    });
 
     Ok(Config {
         destination,
-        filter: Filter { mode, ..filter },
+        node: Node {
+            include: listed(include, Reach::Every, PathOf::Application),
+            exclude: listed(exclude, Reach::Every, PathOf::Application),
+            query,
+            ..Node::default()
+        },
     })
 }
 
@@ -2803,15 +2823,15 @@ struct Serving {
     reload_dirs: Vec<PathBuf>,
     reload_include: Vec<String>,
     reload_exclude: Vec<String>,
-    /// on, errors or off.
-    access_log: String,
+    /// The request filters whose requests the access log writes.
+    access_log: Vec<String>,
     /// The file the access log goes to in place of the terminal,
     /// relative to the project.
     access_log_file: Option<PathBuf>,
+    /// The request filters whose requests it leaves out.
     access_log_exclude: Vec<String>,
     /// What the access log keeps of the query string.
     access_log_query: muru_edge::access::Query,
-    slow: Duration,
     /// The dashboard's address, off, or none for the default.
     dashboard: Option<String>,
     compression: bool,
@@ -2889,11 +2909,10 @@ impl Serving {
             settings.reload.unwrap_or(true)
         };
 
-        let slow = match (args.slow, &settings.slow) {
-            (Some(slow), _) => slow,
-            (None, Some(text)) => muru_config::parse_duration(text)
-                .map_err(|error| anyhow::anyhow!("[run] slow: {error}"))?,
-            (None, None) => Duration::from_secs(1),
+        let access_log = match (&args.access_log, &settings.access_log) {
+            (Some(given), _) => admin::chosen("--access-log", given)?,
+            (None, Some(names)) => names.list().to_vec(),
+            (None, None) => vec!["all".to_owned()],
         };
 
         let query = args
@@ -2958,18 +2977,16 @@ impl Serving {
                 .collect(),
             reload_include: strings(&settings.reload_include, &args.reload_include),
             reload_exclude: strings(&settings.reload_exclude, &args.reload_exclude),
-            access_log: args
-                .access_log
-                .clone()
-                .or_else(|| settings.access_log.clone())
-                .unwrap_or_else(|| "on".to_owned()),
+            access_log,
             access_log_file: args
                 .access_log_file
                 .clone()
                 .or_else(|| settings.access_log_file.as_deref().map(PathBuf::from)),
-            access_log_exclude: strings(&settings.access_log_exclude, &args.access_log_exclude),
+            access_log_exclude: strings(
+                &settings.access_log_exclude,
+                &admin::entries(&args.access_log_exclude),
+            ),
             access_log_query,
-            slow,
             dashboard: args
                 .dashboard
                 .clone()
@@ -5797,13 +5814,9 @@ async fn run_with(
         .map(|file| resolved.project.join(file));
     let access_log = access_log_config(
         &resolved.serving.access_log,
+        &resolved.serving.access_log_exclude,
         access_log_file.as_deref(),
-        muru_edge::access::Filter {
-            slow: resolved.serving.slow,
-            exclude: resolved.serving.access_log_exclude.clone(),
-            query: resolved.serving.access_log_query,
-            ..muru_edge::access::Filter::default()
-        },
+        resolved.serving.access_log_query,
     )?;
     let timeouts = worker_timeouts(&args.timeouts, resolved.timeouts.as_ref())?;
     let requests_budget = timeouts.shutdown + timeouts.websocket_drain_grace;

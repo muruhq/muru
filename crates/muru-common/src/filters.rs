@@ -234,6 +234,39 @@ pub enum PathOf {
     Application,
 }
 
+/// An entry of a list with where the list is written, which says what a
+/// name in it may mean and which path a pattern in it is compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// The entry.
+    pub entry: Entry,
+    /// What it may name.
+    pub reach: Reach,
+    /// The path a `path:` entry is compared with.
+    pub path_of: PathOf,
+}
+
+impl Listed {
+    /// The entries of one list, all written in one place.
+    pub fn all(entries: Vec<Entry>, reach: Reach, path_of: PathOf) -> Vec<Self> {
+        entries
+            .into_iter()
+            .map(|entry| Self {
+                entry,
+                reach,
+                path_of,
+            })
+            .collect()
+    }
+
+    /// The entries as they were written.
+    pub fn texts(list: &[Self]) -> Vec<String> {
+        list.iter()
+            .map(|listed| listed.entry.text.clone())
+            .collect()
+    }
+}
+
 /// A filter, as it is defined. Every key given has to hold, and a key
 /// with several entries holds when any of them does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -620,13 +653,17 @@ impl Set {
             .flatten()
     }
 
-    /// Resolve a list written with `reach`, whose `path:` entries are
-    /// compared with `path_of`.
-    pub fn list(&self, entries: &[Entry], reach: Reach, path_of: PathOf) -> List {
+    /// Resolve a list.
+    pub fn list(&self, entries: &[Listed]) -> List {
         let mut list = List::default();
 
-        for entry in entries {
-            let item = self.item(entry, reach, path_of);
+        for Listed {
+            entry,
+            reach,
+            path_of,
+        } in entries
+        {
+            let item = self.item(entry, *reach, *path_of);
 
             let names: Vec<String> = match (&item, &entry.asks) {
                 (Item::Filter(place), _) => self.filters[*place].missing.iter().cloned().collect(),
@@ -829,7 +866,7 @@ mod tests {
     }
 
     fn any(set: &Set, texts: &[&str], reach: Reach, of: PathOf, facts: Facts<'_>) -> bool {
-        set.list(&entries(texts), reach, of)
+        set.list(&Listed::all(entries(texts), reach, of))
             .any(&mut Tried::new(set, facts))
     }
 
@@ -1053,7 +1090,9 @@ mod tests {
             (Level::Operator, &node),
             (Level::Application, &own),
         ]);
-        let list = |text: &str, reach| set.list(&entries(&[text]), reach, PathOf::Application);
+        let list = |text: &str, reach| {
+            set.list(&Listed::all(entries(&[text]), reach, PathOf::Application))
+        };
         let missing = |text: &str, reach| -> Vec<String> {
             list(text, reach)
                 .missing

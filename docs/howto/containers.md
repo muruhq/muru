@@ -263,7 +263,7 @@ environment variable:
 ```toml
 [tool.muru.serve]
 processes = 4
-access_log_exclude = ["/static/*"]
+access_log_exclude = ["path:/static"]
 ```
 
 ```
@@ -296,7 +296,7 @@ threads = 4                             # default
 
 [serve]
 listen = "0.0.0.0:8080"                 # default
-access_log_exclude = ["/static/*"]      # [tool.muru.serve] in /app/pyproject.toml
+access_log_exclude = ["path:/static"]   # [tool.muru.serve] in /app/pyproject.toml
 ...
 
 # The interpreter is Python 3.13.2 (cp313) at /app/.venv/bin/python (from the image's /app/.venv).
@@ -335,7 +335,7 @@ processes = 4                           # [serve] in /etc/shop/serve.toml
 ```
 
 The `[run]` table is `muructl run`'s and is not read here, so a setting
-both commands have, such as `access_log` or `slow`, is set again under
+both commands have, such as `access_log` or `timestamps`, is set again under
 `[serve]`.
 
 ### A clean environment
@@ -506,8 +506,8 @@ caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIM
 | `--processes N` | 1 | worker processes in the default group; see [container limits](#container-limits) |
 | `--threads N` | 4 | threads per WSGI worker |
 | `--python PATH` | as above | the interpreter; no key in the serve table |
-| `--access-log WHAT` | `on` | `on`, `errors` (4xx and 5xx responses and requests slower than `--slow`) or `off` |
-| `--access-log-exclude PATTERN` | | paths left out of the access log, repeatable |
+| `--access-log FILTERS` | `all` | which requests the access log writes, as a list of [request filters](request-filters.md) such as `errors,slow`, or `none` |
+| `--access-log-exclude FILTERS` | | the request filters whose requests it leaves out, such as `path:/healthz`, repeatable |
 | `--access-log-query WHAT` | `keep` | what the access log keeps of each [query string](logging.md#the-query-string): `keep`, `mask` or `drop` |
 | `--log-format FORMAT` | `text` | `text`, or `json` for a log collector |
 | `--timestamps` | off | the full UTC time in front of every line |

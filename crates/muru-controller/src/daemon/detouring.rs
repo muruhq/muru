@@ -447,7 +447,7 @@ impl Daemon {
                     .app(&app)
                     .ok()
                     .filter(|record| !record.access_log.is_empty())
-                    .map(|record| record.access_log.choice().to_message());
+                    .map(|record| record.access_log.of_app().to_message());
 
                 pb::AppWorkers {
                     maintenance: Some(super::maintenance_message(maintained.contains(&app), None)),

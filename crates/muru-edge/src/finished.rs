@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::Stream;
-use muru_common::filters::{Entry, Kind, List, MAX_ENTRIES, PathOf, Reach, Set, Tried, parse_list};
+use muru_common::filters::{
+    Kind, List, Listed, MAX_ENTRIES, PathOf, Reach, Set, Tried, parse_list,
+};
 use muru_proto::admin::v1 as pb;
 use tokio::sync::broadcast;
 
@@ -29,10 +31,12 @@ pub struct Watch {
     one_in: u64,
     max_per_second: u32,
     query: Query,
-    any_of: Vec<Entry>,
-    all_of: Vec<Entry>,
-    none_of: Vec<Entry>,
+    any_of: Vec<Listed>,
+    all_of: Vec<Listed>,
+    none_of: Vec<Listed>,
     strict: bool,
+    /// What the lists may name.
+    reach: Reach,
 }
 
 /// The lists of a watch with their names resolved.
@@ -60,6 +64,16 @@ impl Watch {
                 .ok_or_else(|| format!("query = {word:?} is not keep, mask or drop"))?,
         };
 
+        // A watch of one application may name its filters and compares the
+        // path its releases see; one of the whole node, the node's and the
+        // client's.
+
+        let (reach, path_of) = if request.app.is_empty() {
+            (Reach::Operator, PathOf::Client)
+        } else {
+            (Reach::Every, PathOf::Application)
+        };
+
         let list = |name: &str, texts: &[String], kind| {
             if texts.len() > MAX_ENTRIES {
                 return Err(format!(
@@ -68,7 +82,9 @@ impl Watch {
                 ));
             }
 
-            parse_list(texts, kind).map_err(|error| format!("{name}: {error}"))
+            parse_list(texts, kind)
+                .map(|entries| Listed::all(entries, reach, path_of))
+                .map_err(|error| format!("{name}: {error}"))
         };
 
         Ok(Self {
@@ -76,6 +92,7 @@ impl Watch {
             all_of: list("all_of", &request.all_of, Kind::Other)?,
             none_of: list("none_of", &request.none_of, Kind::Other)?,
             strict: request.strict,
+            reach,
             app: request.app.clone(),
             release: request.release.clone(),
             group: request.group.clone(),
@@ -86,25 +103,12 @@ impl Watch {
         })
     }
 
-    /// What the lists may name and which path they compare. A watch of
-    /// one application may name its filters and compares the path its
-    /// releases see; one of the whole node, the node's and the client's.
-    fn scope(&self) -> (Reach, PathOf) {
-        if self.app.is_empty() {
-            (Reach::Operator, PathOf::Client)
-        } else {
-            (Reach::Every, PathOf::Application)
-        }
-    }
-
     /// The lists with their names resolved in `set`.
     fn lists(&self, set: &Set) -> Lists {
-        let (reach, path_of) = self.scope();
-
         Lists {
-            any_of: set.list(&self.any_of, reach, path_of),
-            all_of: set.list(&self.all_of, reach, path_of),
-            none_of: set.list(&self.none_of, reach, path_of),
+            any_of: set.list(&self.any_of),
+            all_of: set.list(&self.all_of),
+            none_of: set.list(&self.none_of),
         }
     }
 
@@ -112,7 +116,6 @@ impl Watch {
     /// with its warning.
     pub fn unresolved(&self, set: &Set) -> Vec<pb::UnresolvedFilter> {
         let lists = self.lists(set);
-        let (reach, _) = self.scope();
 
         [
             ("any_of", &lists.any_of),
@@ -128,7 +131,7 @@ impl Watch {
             message: format!(
                 "{list} {}; the filters are {}",
                 missing.describe(),
-                set.names(reach).join(", ")
+                set.names(self.reach).join(", ")
             ),
         })
         .collect()
@@ -427,15 +430,12 @@ mod tests {
 
     use super::*;
     use crate::access::tests::record;
-    use crate::access::{Config, Filter, Filters, Mode, WebSocketEnd, json_line};
+    use crate::access::{Config, WebSocketEnd, json_line, tests::writing_nothing};
 
     fn log() -> AccessLog {
         let log = AccessLog::new(Config::default()).expect("no file to open");
 
-        log.set_filters(Filters::node(Filter {
-            mode: Mode::Off,
-            ..Filter::default()
-        }));
+        log.set_choices(writing_nothing());
 
         log
     }

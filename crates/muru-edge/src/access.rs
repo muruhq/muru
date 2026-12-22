@@ -6,10 +6,11 @@
 //! response head arrived) and total, and the application, release, host,
 //! group and mount that served it. Records are kept in a bounded ring in
 //! memory for the dashboard and the CLI, and written to the terminal as
-//! compact lines or to a file as JSON lines. A filter says which are
-//! written: all of them, only errors and slow requests, or none, less the
-//! paths it leaves out. The node has one, an application may have its
-//! own, and both change while the edge runs, from the daemon's snapshots.
+//! compact lines or to a file as JSON lines. Two lists of request filters
+//! say which are written: those that match an entry of the one, less
+//! those that match an entry of the other. The node has them, a virtual
+//! host and an application may have their own, and all change while the
+//! edge runs, from the daemon's snapshots.
 //!
 //! Lines are written by a thread of their own, fed through a bounded
 //! queue, so a slow disk or a reader of standard error that has stopped
@@ -30,6 +31,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use muru_common::filters::{Entry, List, Listed, PathOf, Reach, Set, Tried};
 
 use crate::metrics::{Metrics, SocketKey};
 
@@ -53,7 +56,7 @@ pub enum Destination {
     Terminal,
     /// JSON lines appended to a file.
     File(PathBuf),
-    /// Nowhere, whatever the filter says; records are still counted and
+    /// Nowhere, whatever the lists say; records are still counted and
     /// kept in memory.
     Off,
 }
@@ -132,87 +135,48 @@ impl Query {
     }
 }
 
-/// Which records are written.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Mode {
-    /// Every record.
-    #[default]
-    On,
-    /// 4xx and 5xx responses, requests at least as slow as the threshold,
-    /// and WebSockets that closed other than normally or going away.
-    Errors,
-    /// None; records are still counted and kept in memory.
-    Off,
-}
-
-impl Mode {
-    /// The mode a configuration names: `on`, `errors` or `off`.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "on" => Some(Self::On),
-            "errors" => Some(Self::Errors),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-
-    /// The mode's name, as the configuration writes it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::On => "on",
-            Self::Errors => "errors",
-            Self::Off => "off",
-        }
-    }
-}
-
-/// Which records are written: the mode, the threshold `errors` counts a
-/// request as slow from, and the paths never written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Filter {
-    /// Which records are written.
-    pub mode: Mode,
-    /// Requests at least this slow are written under `Mode::Errors`.
-    pub slow: Duration,
-    /// Path patterns whose requests are not written (`*` matches anything,
-    /// `?` one character); they are still kept in memory.
-    pub exclude: Vec<String>,
+/// The node's choice of which records are written and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Node {
+    /// The records written are those that match an entry of this list;
+    /// with none, every one.
+    pub include: Vec<Listed>,
+    /// Those that match an entry of this one are not.
+    pub exclude: Vec<Listed>,
     /// How records are written to a file.
     pub format: Format,
     /// What records keep of the query string.
     pub query: Query,
 }
 
-impl Default for Filter {
-    fn default() -> Self {
-        Self {
-            mode: Mode::On,
-            slow: Duration::from_secs(1),
-            exclude: Vec::new(),
-            format: Format::Json,
-            query: Query::Keep,
-        }
-    }
+/// The entries of a list that was checked where it was written, with
+/// what they may name and which path they compare. One that does not
+/// read, which a snapshot of a later version may have, is passed over.
+pub fn listed(texts: &[String], reach: Reach, path_of: PathOf) -> Vec<Listed> {
+    let entries = texts
+        .iter()
+        .filter_map(|text| Entry::parse(text).ok())
+        .collect();
+
+    Listed::all(entries, reach, path_of)
 }
 
-impl Filter {
-    /// The filter a snapshot carries.
+impl Node {
+    /// The choice a snapshot carries.
     pub fn from_message(message: &muru_proto::edge::v1::AccessLog) -> Self {
         Self {
-            mode: Mode::parse(&message.mode).unwrap_or_default(),
-            slow: Duration::from_millis(message.slow_ms),
-            exclude: message.exclude.clone(),
+            include: listed(&message.include, Reach::Operator, PathOf::Client),
+            exclude: listed(&message.exclude, Reach::Operator, PathOf::Client),
             format: Format::parse(&message.format).unwrap_or_default(),
             query: Query::parse(&message.query).unwrap_or_default(),
         }
     }
 
-    /// The filter as a snapshot carries it.
+    /// The choice as a snapshot carries it.
     pub fn to_message(&self) -> muru_proto::edge::v1::AccessLog {
         muru_proto::edge::v1::AccessLog {
-            mode: self.mode.as_str().to_owned(),
-            slow_ms: u64::try_from(self.slow.as_millis()).unwrap_or(u64::MAX),
-            exclude: self.exclude.clone(),
+            include: Listed::texts(&self.include),
+            exclude: Listed::texts(&self.exclude),
             format: self.format.as_str().to_owned(),
             query: self.query.as_str().to_owned(),
         }
@@ -220,18 +184,17 @@ impl Filter {
 }
 
 /// A virtual host's or an application's own choice of which records are
-/// written, laid over the node's filter: a key it leaves out is the
-/// level beneath's, and its paths are left out besides theirs.
+/// written, laid over the node's: a key it leaves out is the level
+/// beneath's, and what its second list matches is left out besides what
+/// theirs do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Choice {
-    /// Which records are written, when the level says.
-    pub mode: Option<Mode>,
-    /// Requests at least this slow are written under `Mode::Errors`,
-    /// when the level says.
-    pub slow: Option<Duration>,
-    /// Path patterns whose requests are not written, besides those of
+    /// The records written are those that match an entry of this list,
+    /// when the level gives one, in place of the list beneath.
+    pub include: Vec<Listed>,
+    /// Those that match an entry of this one are not, besides those of
     /// the levels beneath.
-    pub exclude: Vec<String>,
+    pub exclude: Vec<Listed>,
     /// How a virtual host's records are written, when the host says.
     pub format: Option<Format>,
     /// The file that takes a virtual host's records in place of the
@@ -243,12 +206,16 @@ pub struct Choice {
 }
 
 impl Choice {
-    /// The choice a snapshot carries.
-    pub fn from_message(message: &muru_proto::edge::v1::AccessLogChoice) -> Self {
+    /// The choice a snapshot carries, of a virtual host or an
+    /// application.
+    fn from_message(
+        message: &muru_proto::edge::v1::AccessLogChoice,
+        reach: Reach,
+        path_of: PathOf,
+    ) -> Self {
         Self {
-            mode: Mode::parse(&message.mode),
-            slow: message.slow_ms.map(Duration::from_millis),
-            exclude: message.exclude.clone(),
+            include: listed(&message.include, reach, path_of),
+            exclude: listed(&message.exclude, reach, path_of),
             format: Format::parse(&message.format),
             file: (!message.file.is_empty()).then(|| Arc::from(Path::new(&message.file))),
             query: Query::parse(&message.query),
@@ -258,11 +225,8 @@ impl Choice {
     /// The choice as a snapshot carries it.
     pub fn to_message(&self) -> muru_proto::edge::v1::AccessLogChoice {
         muru_proto::edge::v1::AccessLogChoice {
-            mode: self.mode.map_or("", Mode::as_str).to_owned(),
-            slow_ms: self
-                .slow
-                .map(|slow| u64::try_from(slow.as_millis()).unwrap_or(u64::MAX)),
-            exclude: self.exclude.clone(),
+            include: Listed::texts(&self.include),
+            exclude: Listed::texts(&self.exclude),
             format: self.format.map_or("", Format::as_str).to_owned(),
             file: self
                 .file
@@ -279,77 +243,56 @@ impl Choice {
     }
 }
 
-/// Whether a record is written under a mode, a slow threshold and the
-/// paths each level leaves out.
-fn writes(mode: Mode, slow: Duration, exclude: &[&[String]], record: &Record) -> bool {
-    // A WebSocket's close is shown with the errors when it ended other
-    // than in order; its lifetime is not a slow request.
-
-    match (mode, &record.websocket) {
-        (Mode::Off, _) => return false,
-        (Mode::Errors, Some(end)) if matches!(end.close, "normal" | "going_away") => {
-            return false;
-        }
-        (Mode::Errors, None) if record.status < 400 && record.total < slow => {
-            return false;
-        }
-        _ => {}
-    }
-
-    let path = record.path();
-    !exclude
-        .iter()
-        .flat_map(|level| level.iter())
-        .any(|pattern| glob_matches(pattern, path))
-}
-
-/// The filters in force: the node's, and the choices of the virtual
-/// hosts and the applications that have their own, an application's
-/// over its host's over the node's.
+/// The choices in force: the node's, and those of the virtual hosts and
+/// the applications that have their own, an application's over its
+/// host's over the node's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Filters {
-    /// The filter for every request no host or application chooses for.
-    pub node: Filter,
+pub struct Choices {
+    /// The choice for every request no host or application chooses for.
+    pub node: Node,
     /// Virtual hosts' own choices, by configured name.
     pub hosts: BTreeMap<String, Choice>,
     /// Applications' own choices, by name.
     pub apps: BTreeMap<String, Choice>,
 }
 
-impl Filters {
-    /// The filters with one for the node and no host's or application's
-    /// own.
-    pub fn node(filter: Filter) -> Self {
+impl Choices {
+    /// The node's choice, and no host's or application's own.
+    pub fn node(node: Node) -> Self {
         Self {
-            node: filter,
+            node,
             hosts: BTreeMap::new(),
             apps: BTreeMap::new(),
         }
     }
 
-    /// The filters a snapshot carries, or none when it carries no
+    /// The choices a snapshot carries, or none when it carries no
     /// choice, which leaves the current ones in force.
     pub fn from_snapshot(snapshot: &muru_proto::edge::v1::Snapshot) -> Option<Self> {
         let node = snapshot.access_log.as_ref()?;
+
         let hosts = snapshot
             .hosts
             .iter()
             .filter_map(|entry| {
                 let choice = entry.access_log.as_ref()?;
-                Some((entry.name.clone(), Choice::from_message(choice)))
+                let choice = Choice::from_message(choice, Reach::Operator, PathOf::Client);
+                Some((entry.name.clone(), choice))
             })
             .collect();
+
         let apps = snapshot
             .apps
             .iter()
             .filter_map(|entry| {
                 let choice = entry.access_log.as_ref()?;
-                Some((entry.app.clone(), Choice::from_message(choice)))
+                let choice = Choice::from_message(choice, Reach::Every, PathOf::Application);
+                Some((entry.app.clone(), choice))
             })
             .collect();
 
         Some(Self {
-            node: Filter::from_message(node),
+            node: Node::from_message(node),
             hosts,
             apps,
         })
@@ -364,48 +307,95 @@ impl Filters {
                 .values()
                 .any(|choice| choice.format == Some(Format::Combined))
     }
+}
+
+/// The two lists of one level with their names resolved.
+struct Lists {
+    include: List,
+    exclude: List,
+}
+
+impl Lists {
+    fn new(set: &Set, include: &[Listed], exclude: &[Listed]) -> Self {
+        Self {
+            include: set.list(include),
+            exclude: set.list(exclude),
+        }
+    }
+}
+
+/// The choices in force with the filters their lists name.
+struct InForce {
+    choices: Choices,
+    set: Set,
+    node: Lists,
+    hosts: HashMap<String, Lists>,
+    apps: HashMap<String, Lists>,
+}
+
+impl InForce {
+    fn new(choices: Choices) -> Self {
+        let set = Set::default();
+
+        let own = |choices: &BTreeMap<String, Choice>| {
+            choices
+                .iter()
+                .map(|(name, choice)| {
+                    (
+                        name.clone(),
+                        Lists::new(&set, &choice.include, &choice.exclude),
+                    )
+                })
+                .collect()
+        };
+
+        Self {
+            node: Lists::new(&set, &choices.node.include, &choices.node.exclude),
+            hosts: own(&choices.hosts),
+            apps: own(&choices.apps),
+            set,
+            choices,
+        }
+    }
 
     /// What a record keeps of the query string: its virtual host's
     /// choice, else the node's.
     fn query(&self, record: &Record) -> Query {
-        self.hosts
+        self.choices
+            .hosts
             .get(&record.virtual_host)
             .and_then(|choice| choice.query)
-            .unwrap_or(self.node.query)
+            .unwrap_or(self.choices.node.query)
     }
 
     /// How a record is written to a file, and to which: its virtual
     /// host's format and file, else the node's.
     fn target(&self, record: &Record) -> (Format, Option<Arc<Path>>) {
-        let host = self.hosts.get(&record.virtual_host);
+        let host = self.choices.hosts.get(&record.virtual_host);
+
         (
             host.and_then(|choice| choice.format)
-                .unwrap_or(self.node.format),
+                .unwrap_or(self.choices.node.format),
             host.and_then(|choice| choice.file.clone()),
         )
     }
 
-    /// Whether a record is written, by the filter of its application over
-    /// its host's over the node's.
+    /// Whether a record is written: when it matches the list of its
+    /// application, else its host's, else the node's, and nothing that
+    /// any of the three leaves out.
     fn shows(&self, record: &Record) -> bool {
-        let host = self.hosts.get(&record.virtual_host);
-        let app = self.apps.get(&record.app);
-        let levels = [app, host];
-        let mode = levels
-            .iter()
-            .find_map(|level| level.and_then(|choice| choice.mode))
-            .unwrap_or(self.node.mode);
-        let slow = levels
-            .iter()
-            .find_map(|level| level.and_then(|choice| choice.slow))
-            .unwrap_or(self.node.slow);
-        let exclude = [
-            &self.node.exclude[..],
-            host.map_or(&[][..], |choice| &choice.exclude),
-            app.map_or(&[][..], |choice| &choice.exclude),
+        let levels = [
+            self.apps.get(&record.app),
+            self.hosts.get(&record.virtual_host),
+            Some(&self.node),
         ];
+        let given = || levels.iter().flatten();
+        let mut tried = Tried::new(&self.set, record.facts());
 
-        writes(mode, slow, &exclude, record)
+        given()
+            .find(|lists| !lists.include.is_empty())
+            .is_none_or(|lists| lists.include.any(&mut tried))
+            && !given().any(|lists| lists.exclude.any(&mut tried))
     }
 }
 
@@ -415,14 +405,14 @@ pub struct Config {
     /// Where lines go.
     pub destination: Destination,
     /// Which records are written until a snapshot says otherwise.
-    pub filter: Filter,
+    pub node: Node,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             destination: Destination::Terminal,
-            filter: Filter::default(),
+            node: Node::default(),
         }
     }
 }
@@ -948,9 +938,9 @@ pub struct Minute {
 /// last minute, the request metrics, and the configured output.
 pub struct AccessLog {
     destination: Destination,
-    /// Which records are written, swapped whole by `set_filters`.
-    filters: RwLock<Filters>,
-    /// Whether the filters write any record in the combined format, kept
+    /// Which records are written, swapped whole by `set_choices`.
+    in_force: RwLock<Arc<InForce>>,
+    /// Whether the choices write any record in the combined format, kept
     /// beside them so a request asks without taking their lock.
     agent: AtomicBool,
     ring: Mutex<VecDeque<Record>>,
@@ -1207,8 +1197,8 @@ impl AccessLog {
 
         Ok(Self {
             destination: config.destination,
-            agent: AtomicBool::new(config.filter.format == Format::Combined),
-            filters: RwLock::new(Filters::node(config.filter)),
+            agent: AtomicBool::new(config.node.format == Format::Combined),
+            in_force: RwLock::new(Arc::new(InForce::new(Choices::node(config.node)))),
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             minute: Mutex::new([Bucket::default(); MINUTE]),
             metrics,
@@ -1225,19 +1215,21 @@ impl AccessLog {
         })
     }
 
-    /// The filters in force.
-    pub fn filters(&self) -> Filters {
-        self.filters
-            .read()
-            .expect("access log filters poisoned")
-            .clone()
+    fn in_force(&self) -> Arc<InForce> {
+        Arc::clone(&self.in_force.read().expect("access log choices poisoned"))
     }
 
-    /// Put new filters in force: every record completed from now on is
+    /// The choices in force.
+    pub fn choices(&self) -> Choices {
+        self.in_force().choices.clone()
+    }
+
+    /// Put new choices in force: every record completed from now on is
     /// written by them.
-    pub fn set_filters(&self, filters: Filters) {
-        self.agent.store(filters.wants_agent(), Ordering::Relaxed);
-        *self.filters.write().expect("access log filters poisoned") = filters;
+    pub fn set_choices(&self, choices: Choices) {
+        self.agent.store(choices.wants_agent(), Ordering::Relaxed);
+        let in_force = Arc::new(InForce::new(choices));
+        *self.in_force.write().expect("access log choices poisoned") = in_force;
     }
 
     /// Whether a request's referrer and user agent are kept for its
@@ -1320,11 +1312,8 @@ impl AccessLog {
         // the record itself, so what is written, followed and kept in
         // memory are alike.
 
-        let query = self
-            .filters
-            .read()
-            .expect("access log filters poisoned")
-            .query(&record);
+        let in_force = self.in_force();
+        let query = in_force.query(&record);
 
         if query != Query::Keep {
             record.target = query.apply(&record.target);
@@ -1342,8 +1331,8 @@ impl AccessLog {
             let _ = self.finished.send(Arc::new(record.clone()));
         }
 
-        if self.shows(&record) {
-            self.write(&record);
+        if self.destination != Destination::Off && in_force.shows(&record) {
+            self.write(&record, &in_force);
         }
 
         // A follower that is behind by more than the channel holds skips
@@ -1550,20 +1539,9 @@ impl AccessLog {
         ring.iter().rev().take(limit).rev().cloned().collect()
     }
 
-    fn shows(&self, record: &Record) -> bool {
-        if self.destination == Destination::Off {
-            return false;
-        }
-
-        self.filters
-            .read()
-            .expect("access log filters poisoned")
-            .shows(record)
-    }
-
     /// Queue a record's line for the writer, or drop and count it when
     /// the writer is too far behind (section 11.2).
-    fn write(&self, record: &Record) {
+    fn write(&self, record: &Record, in_force: &InForce) {
         let Some(writer) = &self.writer else {
             return;
         };
@@ -1579,11 +1557,7 @@ impl AccessLog {
                 // one line a request, so a WebSocket's closing record
                 // is left to its handshake's line.
 
-                let (format, file) = self
-                    .filters
-                    .read()
-                    .expect("access log filters poisoned")
-                    .target(record);
+                let (format, file) = in_force.target(record);
 
                 match format {
                     Format::Json => (json_line(record), file),
@@ -1770,22 +1744,6 @@ fn write_others(others: &mut HashMap<Arc<Path>, Other>) {
 
         other.batch.clear();
     }
-}
-
-/// Whether a path matches a pattern where `*` matches any run of characters
-/// and `?` exactly one.
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    fn step(pattern: &[char], path: &[char]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some(('*', rest)) => (0..=path.len()).any(|skip| step(rest, &path[skip..])),
-            Some(('?', rest)) => !path.is_empty() && step(rest, &path[1..]),
-            Some((literal, rest)) => path.first() == Some(literal) && step(rest, &path[1..]),
-        }
-    }
-    let pattern: Vec<char> = pattern.chars().collect();
-    let path: Vec<char> = path.chars().collect();
-    step(&pattern, &path)
 }
 
 /// The group and mount name left out of the compact form.
@@ -2457,18 +2415,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn globs() {
-        assert!(glob_matches("/static/*", "/static/app.css"));
-        assert!(glob_matches("/static/*", "/static/"));
-        assert!(!glob_matches("/static/*", "/other"));
-        assert!(glob_matches("*.png", "/images/logo.png"));
-        assert!(glob_matches("/healthz", "/healthz"));
-        assert!(!glob_matches("/healthz", "/healthz/x"));
-        assert!(glob_matches("/item/?", "/item/7"));
-        assert!(!glob_matches("/item/?", "/item/77"));
-    }
-
-    #[test]
     fn dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_000), (2022, 1, 8));
@@ -2530,106 +2476,157 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn errors_mode_shows_failures_and_slow_requests() {
-        let log = AccessLog::new(Config {
-            destination: Destination::Terminal,
-            filter: Filter {
-                mode: Mode::Errors,
-                slow: Duration::from_millis(500),
-                exclude: vec!["/health*".to_owned()],
-                format: Format::Json,
-                query: Query::Keep,
-            },
+    /// A list of the node or a virtual host, or of an application.
+    fn node_list(texts: &[&str]) -> Vec<Listed> {
+        let texts: Vec<String> = texts.iter().map(|&text| text.to_owned()).collect();
+        listed(&texts, Reach::Operator, PathOf::Client)
+    }
+
+    fn app_list(texts: &[&str]) -> Vec<Listed> {
+        let texts: Vec<String> = texts.iter().map(|&text| text.to_owned()).collect();
+        listed(&texts, Reach::Every, PathOf::Application)
+    }
+
+    pub(crate) fn writing_nothing() -> Choices {
+        Choices::node(Node {
+            include: node_list(&["none"]),
+            ..Node::default()
         })
-        .expect("no file to open");
-        let quick = Duration::from_millis(10);
-        let slow = Duration::from_millis(900);
-        assert!(!log.shows(&record("", 200, "/", quick)));
-        assert!(log.shows(&record("", 500, "/", quick)));
-        assert!(log.shows(&record("", 200, "/", slow)));
-        assert!(!log.shows(&record("", 500, "/healthz?x=1", slow)));
+    }
+
+    fn shows(choices: &Choices, record: &Record) -> bool {
+        InForce::new(choices.clone()).shows(record)
     }
 
     #[test]
-    fn filters_are_swapped_whole_and_an_application_may_have_its_own() {
+    fn errors_and_slow_requests_are_written_together_or_apart() {
+        let quick = Duration::from_millis(10);
+        let slow = Duration::from_millis(900);
+
+        let choice = |include: &[&str]| {
+            Choices::node(Node {
+                include: node_list(include),
+                exclude: node_list(&["path:/healthz"]),
+                ..Node::default()
+            })
+        };
+
+        let closed = |close: &'static str| Record {
+            websocket: Some(WebSocketEnd {
+                by: "client",
+                code: 1000,
+                close,
+                received: 0,
+                sent: 0,
+                received_bytes: 0,
+            }),
+            ..record("", 101, "/", slow)
+        };
+
+        let both = choice(&["errors", "slow:500ms"]);
+        assert!(!shows(&both, &record("", 200, "/", quick)));
+        assert!(shows(&both, &record("", 500, "/", quick)));
+        assert!(shows(&both, &record("", 404, "/", quick)));
+        assert!(shows(&both, &record("", 200, "/", slow)));
+        assert!(!shows(&both, &record("", 500, "/healthz?x=1", slow)));
+        assert!(!shows(&both, &record("", 500, "/healthz/deep", slow)));
+        assert!(shows(&both, &record("", 500, "/healthzz", slow)));
+        assert!(!shows(&both, &closed("normal")));
+        assert!(!shows(&both, &closed("going_away")));
+        assert!(shows(&both, &closed("abnormal")));
+
+        assert!(!shows(&choice(&["errors"]), &record("", 200, "/", slow)));
+        assert!(!shows(
+            &choice(&["slow:500ms"]),
+            &record("", 500, "/", quick)
+        ));
+        assert!(!shows(&choice(&["bots"]), &record("", 500, "/", slow)));
+        assert!(shows(&choice(&["all"]), &record("", 200, "/", quick)));
+        assert!(shows(&choice(&[]), &record("", 200, "/", quick)));
+        assert!(!shows(&choice(&["none"]), &record("", 500, "/", slow)));
+    }
+
+    #[test]
+    fn choices_are_swapped_whole_and_an_application_may_have_its_own() {
         let log = AccessLog::new(Config::default()).expect("no file to open");
         let quick = Duration::from_millis(10);
-        assert!(log.shows(&record("shop", 200, "/", quick)));
+        assert!(shows(&log.choices(), &record("shop", 200, "/", quick)));
 
-        // The node's filter turns lines off, and one application keeps
-        // its errors.
+        // The node writes nothing, and one application keeps its errors.
 
         let errors = Choice {
-            mode: Some(Mode::Errors),
+            include: app_list(&["errors"]),
             ..Choice::default()
         };
-        let mut filters = Filters::node(Filter {
-            mode: Mode::Off,
-            ..Filter::default()
-        });
-        filters.apps.insert("shop".to_owned(), errors.clone());
-        log.set_filters(filters.clone());
-        assert_eq!(log.filters(), filters);
-        assert!(!log.shows(&record("blog", 500, "/", quick)));
-        assert!(!log.shows(&record("shop", 200, "/", quick)));
-        assert!(log.shows(&record("shop", 500, "/", quick)));
+        let mut choices = writing_nothing();
+        choices.apps.insert("shop".to_owned(), errors.clone());
+        log.set_choices(choices.clone());
+        assert_eq!(log.choices(), choices);
+        assert!(!shows(&choices, &record("blog", 500, "/", quick)));
+        assert!(!shows(&choices, &record("shop", 200, "/", quick)));
+        assert!(shows(&choices, &record("shop", 500, "/", quick)));
 
-        // A virtual host chooses for its requests, key by key over the
-        // node's, and an application's own choice is laid over its
-        // host's. The paths each level leaves out add up.
+        // A virtual host's list takes the place of the node's, and an
+        // application's that of its host's. What each leaves out adds up,
+        // an application's paths being the ones it sees.
 
         let on = |host: &str, app: &str, status: u16, target: &str, total: Duration| Record {
             virtual_host: host.to_owned(),
+            app_path: target.strip_prefix("/mounted").map(str::to_owned),
             ..record(app, status, target, total)
         };
         let three = Duration::from_secs(3);
-        let mut layered = Filters::node(Filter {
-            exclude: vec!["/healthz".to_owned()],
-            ..Filter::default()
+        let mut layered = Choices::node(Node {
+            exclude: node_list(&["path:/healthz"]),
+            ..Node::default()
         });
         layered.hosts.insert(
             "intranet".to_owned(),
             Choice {
-                mode: Some(Mode::Errors),
-                slow: Some(Duration::from_secs(2)),
-                exclude: vec!["/static/*".to_owned()],
+                include: node_list(&["errors", "slow:2s"]),
+                exclude: node_list(&["path:/static"]),
                 ..Choice::default()
             },
         );
         layered.apps.insert(
             "reports".to_owned(),
             Choice {
-                slow: Some(Duration::from_secs(5)),
-                exclude: vec!["/poll".to_owned()],
+                exclude: app_list(&["path:/poll"]),
                 ..Choice::default()
             },
         );
         layered.apps.insert(
             "wiki".to_owned(),
             Choice {
-                mode: Some(Mode::On),
+                include: app_list(&["all"]),
                 ..Choice::default()
             },
         );
-        log.set_filters(layered.clone());
-        assert!(log.shows(&on("shop", "shop", 200, "/", quick)));
-        assert!(!log.shows(&on("intranet", "home", 200, "/", quick)));
-        assert!(log.shows(&on("intranet", "home", 500, "/", quick)));
-        assert!(log.shows(&on("intranet", "home", 200, "/", three)));
-        assert!(!log.shows(&on("intranet", "reports", 200, "/", three)));
-        assert!(log.shows(&on("intranet", "wiki", 200, "/", quick)));
-        assert!(!log.shows(&on("intranet", "home", 500, "/static/a.css", quick)));
-        assert!(!log.shows(&on("intranet", "reports", 500, "/poll", quick)));
-        assert!(!log.shows(&on("intranet", "wiki", 200, "/healthz", quick)));
-        assert!(log.shows(&on("shop", "shop", 200, "/static/a.css", quick)));
-        log.set_filters(filters.clone());
+        let shown = |record: Record| shows(&layered, &record);
+        assert!(shown(on("shop", "shop", 200, "/", quick)));
+        assert!(!shown(on("intranet", "home", 200, "/", quick)));
+        assert!(shown(on("intranet", "home", 500, "/", quick)));
+        assert!(shown(on("intranet", "home", 200, "/", three)));
+        assert!(shown(on("intranet", "reports", 200, "/", three)));
+        assert!(shown(on("intranet", "wiki", 200, "/", quick)));
+        assert!(!shown(on("intranet", "home", 500, "/static/a.css", quick)));
+        assert!(!shown(on("intranet", "reports", 500, "/poll", quick)));
+        assert!(!shown(on(
+            "intranet",
+            "reports",
+            500,
+            "/mounted/poll",
+            quick
+        )));
+        assert!(shown(on("intranet", "home", 500, "/mounted/static", quick)));
+        assert!(!shown(on("intranet", "wiki", 200, "/healthz", quick)));
+        assert!(shown(on("shop", "shop", 200, "/static/a.css", quick)));
 
         // A snapshot carries the same, and one without a choice changes
         // nothing.
 
         let snapshot = muru_proto::edge::v1::Snapshot {
-            access_log: Some(filters.node.to_message()),
+            access_log: Some(choices.node.to_message()),
             apps: vec![muru_proto::edge::v1::AppWorkers {
                 app: "shop".to_owned(),
                 access_log: Some(errors.to_message()),
@@ -2642,12 +2639,12 @@ pub(crate) mod tests {
             }],
             ..Default::default()
         };
-        filters
+        choices
             .hosts
             .insert("intranet".to_owned(), layered.hosts["intranet"].clone());
-        assert_eq!(Filters::from_snapshot(&snapshot), Some(filters));
+        assert_eq!(Choices::from_snapshot(&snapshot), Some(choices));
         assert_eq!(
-            Filters::from_snapshot(&muru_proto::edge::v1::Snapshot::default()),
+            Choices::from_snapshot(&muru_proto::edge::v1::Snapshot::default()),
             None
         );
     }
@@ -2689,16 +2686,16 @@ pub(crate) mod tests {
         let node = directory.join("access.log");
         let log = AccessLog::new(Config {
             destination: Destination::File(node.clone()),
-            filter: Filter::default(),
+            node: Node::default(),
         })
         .expect("log");
 
         // The node masks; each host that says otherwise replaces it, in
         // the format it writes.
 
-        let mut filters = Filters::node(Filter {
+        let mut choices = Choices::node(Node {
             query: Query::Mask,
-            ..Filter::default()
+            ..Node::default()
         });
 
         for (host, format, query) in [
@@ -2708,7 +2705,7 @@ pub(crate) mod tests {
             ("combined-masked", Format::Combined, None),
             ("combined-dropped", Format::Combined, Some(Query::Drop)),
         ] {
-            filters.hosts.insert(
+            choices.hosts.insert(
                 host.to_owned(),
                 Choice {
                     format: Some(format),
@@ -2718,7 +2715,7 @@ pub(crate) mod tests {
             );
         }
 
-        log.set_filters(filters);
+        log.set_choices(choices);
 
         let target = "/books?token=abc&page=2";
         let on = |host: &str| Record {
@@ -2805,13 +2802,13 @@ pub(crate) mod tests {
         let shop = directory.join("shop.log");
         let log = AccessLog::new(Config {
             destination: Destination::File(node.clone()),
-            filter: Filter::default(),
+            node: Node::default(),
         })
         .expect("log");
         assert!(!log.wants_agent());
 
-        let mut filters = Filters::node(Filter::default());
-        filters.hosts.insert(
+        let mut choices = Choices::node(Node::default());
+        choices.hosts.insert(
             "shop".to_owned(),
             Choice {
                 format: Some(Format::Combined),
@@ -2819,14 +2816,14 @@ pub(crate) mod tests {
                 ..Choice::default()
             },
         );
-        filters.hosts.insert(
+        choices.hosts.insert(
             "blog".to_owned(),
             Choice {
                 format: Some(Format::Combined),
                 ..Choice::default()
             },
         );
-        log.set_filters(filters);
+        log.set_choices(choices);
         assert!(log.wants_agent());
 
         let on = |host: &str, target: &str| Record {
@@ -2886,7 +2883,7 @@ pub(crate) mod tests {
         };
         let config = Config {
             destination: Destination::File(path.clone()),
-            filter: Filter::default(),
+            node: Node::default(),
         };
         let log = AccessLog::with_output(config, Some(held)).expect("log");
 

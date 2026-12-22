@@ -129,11 +129,28 @@ impl Webhook {
             || self
                 .types
                 .iter()
-                .any(|pattern| muru_edge::access::glob_matches(pattern, &event.kind));
+                .any(|pattern| glob_matches(pattern, &event.kind));
         let level_matches =
             self.levels.is_empty() || self.levels.iter().any(|level| level == event.level);
         type_matches && level_matches
     }
+}
+
+/// Whether an event's type matches a pattern where `*` matches any run
+/// of characters and `?` exactly one.
+fn glob_matches(pattern: &str, kind: &str) -> bool {
+    fn step(pattern: &[char], kind: &[char]) -> bool {
+        match pattern.split_first() {
+            None => kind.is_empty(),
+            Some(('*', rest)) => (0..=kind.len()).any(|skip| step(rest, &kind[skip..])),
+            Some(('?', rest)) => !kind.is_empty() && step(rest, &kind[1..]),
+            Some((literal, rest)) => kind.first() == Some(literal) && step(rest, &kind[1..]),
+        }
+    }
+
+    let pattern: Vec<char> = pattern.chars().collect();
+    let kind: Vec<char> = kind.chars().collect();
+    step(&pattern, &kind)
 }
 
 /// An event as the CloudEvents 1.0 JSON a delivery carries: the type
@@ -479,6 +496,17 @@ mod tests {
             types: types.iter().map(|&type_| type_.to_owned()).collect(),
             levels: levels.iter().map(|&level| level.to_owned()).collect(),
         }
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob_matches("worker.*", "worker.exited"));
+        assert!(glob_matches("*.failed", "release.failed"));
+        assert!(glob_matches("release.ready", "release.ready"));
+        assert!(!glob_matches("release.ready", "release.ready.again"));
+        assert!(!glob_matches("worker.*", "release.ready"));
+        assert!(glob_matches("overlay.?nded", "overlay.ended"));
+        assert!(!glob_matches("overlay.?", "overlay.ended"));
     }
 
     #[tokio::test]

@@ -106,7 +106,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | maintenance (exempt_paths, exempt_addresses, bypass_cookie, retry_after) | release, host | none, none, none, 60s | 4.12 |
 | accept_redirects_from, internal | route, mount | none, false | 4.10 |
 | names, listeners, tls, canonical, https_redirect, use_canonical_name, canonical_redirect | host | none, all, none, none, false, false, false; the two redirects also take "temporary" (307, as true) or "permanent" (308) | 4.3 |
-| access_log, slow, access_log_exclude | `[logs]`, host, application | on, 1s, none | 11.2 |
+| access_log, access_log_exclude (lists of request filters) | `[logs]`, host, application, run table, serve table | all, none left out | 11.2 |
 | access_log_format | `[logs]`, host | json | 11.2 |
 | access_log_file | host | none (`access.log`) | 11.2 |
 | traffic: split, sticky, hash_key, salt, sticky_grace, classes | route | 100% to newest ready release, off, cookie, per route, 10m, none | 9.4, 4.14 |

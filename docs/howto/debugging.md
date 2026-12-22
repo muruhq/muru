@@ -180,7 +180,7 @@ The application is optional, and these options narrow what is printed:
 | `--one-in N` | One request of every N |
 | `--max-per-second N` | About N requests a second at most, chosen evenly from each quarter of a second |
 | `--query mask` or `--query drop` | Less of each query string than [the access log's setting](logging.md#the-query-string) keeps |
-| `--any-of FILTERS` | Only the requests that match at least one of these [request filters](#choosing-requests-with-filters) |
+| `--any-of FILTERS` | Only the requests that match at least one of these [request filters](request-filters.md) |
 | `--all-of FILTERS` | Only the requests that match every one of these request filters |
 | `--none-of FILTERS` | Only the requests that match none of these request filters |
 | `--for DURATION` | What finishes in this long, such as `15s` or `10m`; then the command ends |
@@ -227,26 +227,10 @@ $ muructl requests --follow --any-of errors,slow:200ms --none-of path:/healthz
 $ muructl requests shop --follow --all-of errors,path:/api --for 10m
 ```
 
-An entry of a list is one of these:
-
-| Entry | Matches |
-| --- | --- |
-| `http-errors` | A response with a 4xx or 5xx status |
-| `websocket-errors` | A WebSocket that closed in any way but `normal` or `going_away` |
-| `errors` | What `http-errors` or `websocket-errors` matches |
-| `slow` | A request that took a second or more |
-| `slow:DURATION` | A request that took at least this long, such as `slow:200ms` |
-| `path:PATTERN` | A path the pattern covers |
-| `all`, `none` | Every request, or none; alone, and in `--any-of` only |
-
-A path pattern covers a path and everything under it, on whole segments,
-and a `*` stands for one segment: `path:/sites/*/deploys` matches
-`/sites/a/deploys` and `/sites/a/deploys/3`. With an application named,
-the path compared is the one the application sees, without the mount it
-is served at. With none named, it is the path the client asked for.
-
-`slow` never matches the line of a WebSocket closing, whose time is how
-long it was open.
+[Request filters](request-filters.md) has what an entry can be: `errors`,
+`http-errors`, `websocket-errors`, `slow`, `slow:DURATION` and
+`path:PATTERN`. With an application named, a path is the one the
+application sees. With none named, it is the path the client asked for.
 
 The lists are applied on the server, before `--one-in` and
 `--max-per-second`. A sample of a busy server's errors is a sample of the

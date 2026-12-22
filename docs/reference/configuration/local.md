@@ -85,8 +85,8 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | `"on"` | Which requests the access log writes: `on` (the default), `errors` or `off`. |
-| `access_log_exclude` | array of strings |  | Paths left out of the access log. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`. |
+| `access_log_exclude` | array of strings |  | The requests left out of the access log, by request filter. |
 | `access_log_file` | string |  | A file the access log's JSON lines go to in place of the terminal, relative to the project. |
 | `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep` (the default), `mask` (secret parameters' values as `***`) or `drop` (the path alone). |
 | `clean_env` | boolean | `false` | Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything `muructl run` was started with. |
@@ -108,7 +108,6 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `reload_exclude` | array of strings |  | Patterns that never trigger a reload. |
 | `reload_include` | array of strings |  | Patterns watched besides `**/*.py`. |
 | `services` | boolean | `true` | Start the project's services that start automatically beside the application. |
-| `slow` | string | `"1s"` | How long a request may take before `errors` shows it. |
 | `timestamps` | boolean | `false` | Whether every line on the terminal carries the full UTC time. |
 | `tls_cert` | string |  | A certificate chain to serve, relative to the project, with `tls_key`; or `"certs:NAME"`, an entry of the certificate store in the user state directory, alone. Not used by a detour. |
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |

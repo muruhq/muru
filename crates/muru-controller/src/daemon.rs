@@ -2621,7 +2621,7 @@ struct Daemon {
     limits: muru_edge::Limits,
     /// Which records the access log writes, from the `[logs]` table
     /// (section 11.2), for every snapshot.
-    access_log: muru_edge::access::Filter,
+    access_log: muru_edge::access::Node,
     /// The command line's settings, laid over the file on every reload.
     overrides: crate::settings::Overrides,
     /// The settings read only at start, as this daemon started with
@@ -11886,7 +11886,7 @@ impl Daemon {
                     .app(name)
                     .ok()
                     .filter(|app| !app.access_log.is_empty())
-                    .map(|app| app.access_log.choice().to_message());
+                    .map(|app| app.access_log.of_app().to_message());
 
                 // Section 4.6: the limits the release and its rules set
                 // on the requests it serves, and its groups' queues.
@@ -12101,7 +12101,7 @@ impl Daemon {
             let limits = muru_config::check_request_caps(host.limits.as_ref())
                 .ok()
                 .and_then(|limits| request_limits_message(&limits));
-            let mut choice = AccessLogSpec::from_host(&host).choice();
+            let mut choice = AccessLogSpec::from_host(&host).of_host();
             choice.format = host
                 .access_log_format
                 .as_deref()

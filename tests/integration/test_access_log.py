@@ -135,8 +135,8 @@ def test_a_reader_that_stops_holds_up_no_request() -> None:
             process.wait()
 
 
-def test_off_writes_nothing() -> None:
-    server = support.start("wsgi_conformance:application", workers=1, args=["--access-log", "off"])
+def test_none_writes_nothing() -> None:
+    server = support.start("wsgi_conformance:application", workers=1, args=["--access-log", "none"])
 
     try:
         server.mark_log()
@@ -148,11 +148,11 @@ def test_off_writes_nothing() -> None:
         server.stop()
 
 
-def test_errors_mode_shows_failures_and_slow_requests() -> None:
+def test_errors_and_slow_requests_are_shown() -> None:
     server = support.start(
         "wsgi_conformance:application",
         workers=1,
-        args=["--access-log", "errors", "--slow", "100ms"],
+        args=["--access-log", "errors,slow:100ms"],
     )
 
     try:
@@ -169,22 +169,29 @@ def test_errors_mode_shows_failures_and_slow_requests() -> None:
         server.stop()
 
 
-def test_excluded_paths_are_hidden() -> None:
+def test_excluded_requests_are_hidden() -> None:
     server = support.start(
         "wsgi_conformance:application",
         workers=1,
-        args=["--access-log-exclude", "/environ/*", "--access-log-exclude", "/method/?cho"],
+        args=[
+            "--access-log-exclude",
+            "path:/environ,http-errors",
+            "--access-log-exclude",
+            "path:/method",
+        ],
     )
 
     try:
         server.mark_log()
         hidden = server.get("/environ/get?key=PATH_INFO")
         hidden_too = server.get("/method/echo")
+        failed = server.get("/response/raise-first")
         shown = server.get("/response/list")
         assert server.wait_for_log(f"id={shown.header('X-Request-ID')}")
         ids = {line["id"] for line in access_lines(server)}
         assert hidden.header("X-Request-ID") not in ids
         assert hidden_too.header("X-Request-ID") not in ids
+        assert failed.header("X-Request-ID") not in ids
         assert shown.header("X-Request-ID") in ids
     finally:
         server.stop()
@@ -511,7 +518,7 @@ def test_errors_alone_can_go_to_a_file(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("flags", "refusal"),
     [
-        (["--access-log", "terminal"], '--access-log "terminal" is not on, errors or off'),
+        (["--access-log", "/api"], '--access-log: "/api" is not a request filter\'s name'),
         (["--reload", "--reload-include", "[a"], 'invalid pattern "[a"'),
     ],
     ids=["access-log", "reload-include"],

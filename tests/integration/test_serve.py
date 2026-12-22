@@ -489,13 +489,15 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     config = project / "muru.toml"
     config.write_text(
         "entrypoint = 'plain_wsgi:application'\nsync_threads = 2\n"
-        "\n[serve]\naccess_log = 'errors'\nthreads = 3\nslow = '2s'\ntimeout = ['hard=30s']\n"
+        "\n[serve]\naccess_log = 'errors'\nthreads = 3\nmax_connections = 90\n"
+        "timeout = ['hard=30s']\n"
         "\n[[serve.static]]\npath = '/docs/'\ndir = 'docs'\n"
         "\n[run]\nport = 9\n"
     )
     mounted = tmp_path / "mounted.toml"
     mounted.write_text(
-        "import_report = false\n\n[serve]\nslow = '3s'\nmin_ready = 1\ntimeout = ['start=20s']\n"
+        "import_report = false\n\n[serve]\nmax_connections = 80\nmin_ready = 1\n"
+        "timeout = ['start=20s']\n"
         "\n[serve.limits]\nmax_body_size = '50MB'\nrequest_deadline = '90s'\n"
         f"\n[[static]]\npath = '/assets/'\ndir = '{tmp_path}'\n"
     )
@@ -527,7 +529,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     assert source("threads") == "MURU_SERVE_THREADS"
     assert source("processes") == "command line"
     assert source("access_log") == f"[serve] in {config}"
-    assert source("slow") == f"[serve] in {mounted}"
+    assert source("max_connections") == f"[serve] in {mounted}"
     assert source("min_ready") == f"[serve] in {mounted}"
     assert source("timeout") == (
         f"[serve] in {config}, [serve] in {mounted}, [serve.limits] in {mounted}"
@@ -557,7 +559,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
         f"request_deadline 90s ([serve.limits] in {mounted})"
     ) in output, output
 
-    config.write_text(config.read_text().replace("slow = '2s'", "max_body_size = '1MB'"))
+    config.write_text(config.read_text().replace("max_connections = 90", "max_body_size = '1MB'"))
     refused = subprocess.run(
         [str(support.muructl_path()), "serve", "--chdir", str(project), "--print-config"],
         capture_output=True,
@@ -595,7 +597,7 @@ def test_the_file_config_names_is_read_over_the_projects_settings(tmp_path: Path
         "\n[[tool.muru.static]]\npath = '/kept'\ndir = 'public'\n"
         "\n[tool.muru.commands.where]\n"
         "run = ['python', '-c', 'import os; print(os.environ[\"WHERE\"])']\n"
-        "\n[tool.muru.serve]\naccess_log = 'off'\n"
+        "\n[tool.muru.serve]\naccess_log = 'none'\n"
     )
     mounted = tmp_path / "mounted"
     mounted.mkdir()

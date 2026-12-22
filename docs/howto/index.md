@@ -145,6 +145,8 @@ Recipes for specific tasks, assuming you already know the basics. The
 
 - [Logging](logging.md): application output, access logs and Python
   logging.
+- [Request filters](request-filters.md): saying which requests the
+  access log writes and `muructl requests --follow` prints.
 - [Metrics](metrics.md): Prometheus metrics from the edge and the
   workers.
 - [Events and webhooks](events.md): every change of state, and sinks
@@ -255,6 +257,7 @@ timeouts
 recycling
 memory
 logging
+request-filters
 metrics
 events
 dashboard

@@ -544,8 +544,8 @@ impl EdgeControl for Control {
         // Section 11.2: so do the access log's filters, for the records
         // completed from now on.
 
-        if let Some(filters) = muru_edge::access::Filters::from_snapshot(&snapshot) {
-            self.access_log.set_filters(filters);
+        if let Some(choices) = muru_edge::access::Choices::from_snapshot(&snapshot) {
+            self.access_log.set_choices(choices);
         }
 
         self.resolver.replace(certificates);

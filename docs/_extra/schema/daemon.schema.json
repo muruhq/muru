@@ -473,6 +473,22 @@
       },
       "type": "object"
     },
+    "FilterNames": {
+      "anyOf": [
+        {
+          "description": "One entry.",
+          "type": "string"
+        },
+        {
+          "description": "Entries, any of which a request may match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A list of request filters, of which one alone may be written as a string."
+    },
     "ForwardedHeaders": {
       "description": "How forwarding headers are left after they have been applied.",
       "oneOf": [
@@ -819,12 +835,12 @@
       "description": "The `[logs]` table of the daemon's file: how the daemon rotates the log files it and its processes write, which records the access log writes, and whether its standard streams carry the time.",
       "properties": {
         "access_log": {
-          "default": "on",
-          "description": "Which requests the access log writes: `on` (the default), `errors` (4xx and 5xx responses, requests at least `slow`, and WebSockets that closed other than normally or going away) or `off`. Requests not written are still counted in the metrics and shown on the dashboard.",
-          "type": "string"
+          "$ref": "#/$defs/FilterNames",
+          "default": "all",
+          "description": "Which requests the access log writes: those that match one of these request filters at least, as one name or a list. `errors` is 4xx and 5xx responses and WebSockets that closed badly, `slow` a request of a second or more, `slow:500ms` one of at least that time and `path:/api` a path and what is under it; `all` (the default) and `none` stand alone. Requests not written are still counted in the metrics and shown on the dashboard."
         },
         "access_log_exclude": {
-          "description": "Paths whose requests the access log leaves out: `*` matches any run of characters and `?` one, for example `/static/*`.",
+          "description": "The requests the access log leaves out: those that match one of these request filters, for example `path:/healthz`.",
           "items": {
             "type": "string"
           },
@@ -884,11 +900,6 @@
         },
         "size": {
           "description": "Rotate a file that reaches this size, for example 100MB.",
-          "type": "string"
-        },
-        "slow": {
-          "default": "1s",
-          "description": "How slow a request is to be written under `access_log = \"errors\"`.",
           "type": "string"
         },
         "timestamps": {

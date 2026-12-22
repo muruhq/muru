@@ -174,6 +174,22 @@
         }
       ]
     },
+    "FilterNames": {
+      "anyOf": [
+        {
+          "description": "One entry.",
+          "type": "string"
+        },
+        {
+          "description": "Entries, any of which a request may match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A list of request filters, of which one alone may be written as a string."
+    },
     "Instrumentation": {
       "additionalProperties": false,
       "description": "One instrumentation module of a release: a tool such as an import timer or an APM agent, imported before the application and set up apart from it, with settings that only it is given.",
@@ -250,12 +266,12 @@
       "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
       "properties": {
         "access_log": {
-          "default": "on",
-          "description": "The access log: `on` (the default), `errors` or `off`.",
-          "type": "string"
+          "$ref": "#/$defs/FilterNames",
+          "default": "all",
+          "description": "Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`."
         },
         "access_log_exclude": {
-          "description": "Paths left out of the access log.",
+          "description": "The requests left out of the access log, by request filter.",
           "items": {
             "type": "string"
           },
@@ -437,11 +453,6 @@
         "shutdown_delay": {
           "default": "0s",
           "description": "How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response.",
-          "type": "string"
-        },
-        "slow": {
-          "default": "1s",
-          "description": "How slow a request is to count as an error for `access_log = \"errors\"`.",
           "type": "string"
         },
         "spool_quota": {

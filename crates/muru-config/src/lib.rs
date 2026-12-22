@@ -2599,22 +2599,20 @@ pub struct Logs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub timestamps: Option<bool>,
-    /// Which requests the access log writes: `on` (the default), `errors`
-    /// (4xx and 5xx responses, requests at least `slow`, and WebSockets
-    /// that closed other than normally or going away) or `off`. Requests
-    /// not written are still counted in the metrics and shown on the
-    /// dashboard.
+    /// Which requests the access log writes: those that match one of
+    /// these request filters at least, as one name or a list. `errors`
+    /// is 4xx and 5xx responses and WebSockets that closed badly, `slow`
+    /// a request of a second or more, `slow:500ms` one of at least that
+    /// time and `path:/api` a path and what is under it; `all` (the
+    /// default) and `none` stand alone. Requests not written are still
+    /// counted in the metrics and shown on the dashboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "on"))]
-    pub access_log: Option<String>,
-    /// Paths whose requests the access log leaves out: `*` matches any
-    /// run of characters and `?` one, for example `/static/*`.
+    #[schemars(extend("default" = "all"))]
+    pub access_log: Option<FilterNames>,
+    /// The requests the access log leaves out: those that match one of
+    /// these request filters, for example `path:/healthz`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
-    /// How slow a request is to be written under `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "1s"))]
-    pub slow: Option<String>,
     /// How the access log's records are written: `json` (the default),
     /// one object a line, or `combined`, the combined log format of
     /// Apache and nginx.
@@ -2675,18 +2673,64 @@ pub fn check_access_log_file(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check the access log keys a table shares (section 11.2): the mode is
-/// `on`, `errors` or `off`, and `slow` is a duration.
-pub fn check_access_log(access_log: Option<&str>, slow: Option<&str>) -> Result<(), String> {
-    if let Some(mode) = access_log
-        && !matches!(mode, "on" | "errors" | "off")
-    {
-        return Err(format!("access_log = {mode:?} is not on, errors or off"));
+/// A list of request filters (section 11.2), of which one alone may be
+/// written as a string.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FilterNames {
+    /// One entry.
+    One(String),
+    /// Entries, any of which a request may match.
+    Many(Vec<String>),
+}
+
+impl FilterNames {
+    /// The entries.
+    pub fn list(&self) -> &[String] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
+/// Two are equal when they ask for the same, however each is written.
+impl PartialEq for FilterNames {
+    fn eq(&self, other: &Self) -> bool {
+        self.list() == other.list()
+    }
+}
+
+impl Eq for FilterNames {}
+
+impl From<Vec<String>> for FilterNames {
+    fn from(entries: Vec<String>) -> Self {
+        match <[String; 1]>::try_from(entries) {
+            Ok([entry]) => Self::One(entry),
+            Err(entries) => Self::Many(entries),
+        }
+    }
+}
+
+/// Check the two lists that say what the access log writes (section
+/// 11.2), which a table gives as `access_log` and `access_log_exclude`:
+/// what is wrong in an entry itself. A name that nothing defines is no
+/// mistake here.
+pub fn check_access_log(include: Option<&[String]>, exclude: &[String]) -> Result<(), String> {
+    use muru_common::filters::{Kind, parse_list};
+
+    if let Some(include) = include {
+        if include.is_empty() {
+            return Err(
+                "access_log has nothing in it; 'all' is every request and 'none' is no request"
+                    .to_owned(),
+            );
+        }
+
+        parse_list(include, Kind::Include).map_err(|error| format!("access_log: {error}"))?;
     }
 
-    if let Some(slow) = slow {
-        parse_duration(slow).map_err(|error| format!("slow: {error}"))?;
-    }
+    parse_list(exclude, Kind::Other).map_err(|error| format!("access_log_exclude: {error}"))?;
 
     Ok(())
 }
@@ -3803,18 +3847,14 @@ pub struct Host {
     /// in their place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RequestCaps>,
-    /// Which of the host's requests the access log writes: `on`,
-    /// `errors` or `off`, replacing the `[logs]` table's (section 11.2).
-    /// An application's own replaces it.
+    /// Which of the host's requests the access log writes: those that
+    /// match one of these request filters, in place of the `[logs]`
+    /// table's (section 11.2). An application's own replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`access_log` in `[logs]`"))]
-    pub access_log: Option<String>,
-    /// How slow a request is to be written under `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`slow` in `[logs]`"))]
-    pub slow: Option<String>,
-    /// Paths whose requests the access log leaves out, besides those the
-    /// `[logs]` table leaves out.
+    pub access_log: Option<FilterNames>,
+    /// The requests the access log leaves out, by request filter, besides
+    /// those the `[logs]` table leaves out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
     /// How the host's records are written: `json` or `combined`.
@@ -8238,20 +8278,18 @@ pub struct App {
     /// no new release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RequestCaps>,
-    /// Which of the application's requests the access log writes, over
-    /// the `[logs]` table's choice: `on`, `errors` or `off`.
+    /// Which of the application's requests the access log writes: those
+    /// that match one of these request filters, in place of its virtual
+    /// host's and the `[logs]` table's. A `path:` entry is compared with
+    /// the path the application sees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the `[logs]` table's"))]
-    pub access_log: Option<String>,
-    /// Paths whose requests to the application the access log leaves
-    /// out, besides those the `[logs]` table names.
+    #[schemars(extend("x-default" = "its virtual host's, or the `[logs]` table's"))]
+    pub access_log: Option<FilterNames>,
+    /// The application's requests the access log leaves out, by request
+    /// filter, besides those its virtual host and the `[logs]` table
+    /// leave out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
-    /// How slow one of the application's requests is to be written under
-    /// `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the `[logs]` table's"))]
-    pub slow: Option<String>,
     /// The application's data directory, shared by every release, an
     /// absolute path; its media and uploads parts are made in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8510,7 +8548,6 @@ impl App {
             limits,
             access_log,
             access_log_exclude,
-            slow,
             data_dir,
             media_dir,
             uploads_dir,
@@ -8541,7 +8578,6 @@ impl App {
             || limits.is_some()
             || access_log.is_some()
             || !access_log_exclude.is_empty()
-            || slow.is_some()
             || data_dir.is_some()
             || media_dir.is_some()
             || uploads_dir.is_some()
@@ -8578,7 +8614,6 @@ impl App {
             limits,
             access_log,
             access_log_exclude,
-            slow,
             data_dir,
             media_dir,
             uploads_dir,
@@ -8609,7 +8644,6 @@ impl App {
         self.limits = limits;
         self.access_log = access_log;
         self.access_log_exclude = access_log_exclude;
-        self.slow = slow;
         self.data_dir = data_dir;
         self.media_dir = media_dir;
         self.uploads_dir = uploads_dir;
@@ -9360,16 +9394,17 @@ pub struct RunSettings {
     /// Patterns that never trigger a reload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reload_exclude: Vec<String>,
-    /// Which requests the access log writes: `on` (the default), `errors`
-    /// or `off`.
+    /// Which requests the access log writes: those that match one of
+    /// these request filters, such as `errors`, `slow` or `path:/api`, or
+    /// `all` (the default) or `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "on"))]
-    pub access_log: Option<String>,
+    #[schemars(extend("default" = "all"))]
+    pub access_log: Option<FilterNames>,
     /// A file the access log's JSON lines go to in place of the terminal,
     /// relative to the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_log_file: Option<String>,
-    /// Paths left out of the access log.
+    /// The requests left out of the access log, by request filter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access_log_exclude: Vec<String>,
     /// What the access log keeps of each request's query string: `keep`
@@ -9378,10 +9413,6 @@ pub struct RunSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "keep"))]
     pub access_log_query: Option<String>,
-    /// How long a request may take before `errors` shows it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "1s"))]
-    pub slow: Option<String>,
     /// The dashboard's address, or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`127.0.0.1:8081`; off under `--public`"))]
@@ -9930,7 +9961,6 @@ impl RunSettings {
                 .access_log_query
                 .clone()
                 .or_else(|| self.access_log_query.clone()),
-            slow: over.slow.clone().or_else(|| self.slow.clone()),
             dashboard: over.dashboard.clone().or_else(|| self.dashboard.clone()),
             compression: over.compression.or(self.compression),
             toolbar: over.toolbar.or(self.toolbar),
@@ -9999,7 +10029,10 @@ impl RunSettings {
             _ => {}
         }
 
-        check_access_log(self.access_log.as_deref(), self.slow.as_deref())?;
+        check_access_log(
+            self.access_log.as_ref().map(FilterNames::list),
+            &self.access_log_exclude,
+        )?;
         check_access_log_query(self.access_log_query.as_deref())?;
 
         if let Some(dashboard) = &self.dashboard
@@ -10207,11 +10240,13 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub compression: Option<bool>,
-    /// The access log: `on` (the default), `errors` or `off`.
+    /// Which requests the access log writes: those that match one of
+    /// these request filters, such as `errors`, `slow` or `path:/api`, or
+    /// `all` (the default) or `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "on"))]
-    pub access_log: Option<String>,
-    /// Paths left out of the access log.
+    #[schemars(extend("default" = "all"))]
+    pub access_log: Option<FilterNames>,
+    /// The requests left out of the access log, by request filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_log_exclude: Option<Vec<String>>,
     /// What the access log keeps of each request's query string: `keep`,
@@ -10219,10 +10254,6 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "keep"))]
     pub access_log_query: Option<String>,
-    /// How slow a request is to count as an error for `access_log = "errors"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "1s"))]
-    pub slow: Option<String>,
     /// The lines on standard output: `text` (the default), or `json` for a
     /// log collector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -12515,7 +12546,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                     request_deadline: Some("30s".to_owned()),
                     ..RequestCaps::default()
                 }),
-                access_log: Some("errors".to_owned()),
+                access_log: Some(FilterNames::One("errors".to_owned())),
                 ..Host::default()
             },
         );
@@ -12708,7 +12739,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         // settings its releases take were dropped here.
 
         let own = Document::parse(
-            "[app.shop]\naccess_log = 'errors'\nslow = '2s'\naccess_log_exclude = ['/a']\n\
+            "[app.shop]\naccess_log = ['errors', 'slow:2s']\naccess_log_exclude = ['path:/a']\n\
              data_dir = '/srv/shop'\nmedia_dir = 'files'\nserving = 'r2'\npriority = 3\n\
              user = 'shop'\nprocesses = 4\nthreads = 2\nsync_threads = 6\nconcurrency = 50\n\
              max_requests = 1000\nmax_lifetime = '1h'\n\
@@ -12731,7 +12762,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         // to replace the earlier one's.
 
         for text in [
-            "[app.shop]\naccess_log = 'off'\n",
+            "[app.shop]\naccess_log = 'none'\n",
             "[app.shop]\npriority = 5\n",
             "[app.shop.env]\nB = '2'\n",
             "[app.shop.memory]\nhard_limit = '300MB'\n",
@@ -12858,7 +12889,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert_eq!(run.port, Some(RunPort::Number(9000)));
         assert_eq!(run.https, Some(true));
         assert_eq!(run.hosts, vec!["shop.localhost".to_owned()]);
-        assert_eq!(run.access_log.as_deref(), Some("errors"));
+        assert_eq!(run.access_log.unwrap().list(), ["errors"]);
         let top = parse_muru_toml("entrypoint = 'a:b'\n[run]\nport = 'auto'\n").unwrap();
         assert!(top.run.unwrap().port.unwrap().is_auto());
         let error = parse_pyproject("[tool.muru.run]\nbind = '0.0.0.0'\n").unwrap_err();
@@ -12905,8 +12936,11 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         };
         assert!(bad("port = 'free'").contains("not a port number or auto"));
         assert!(bad("tls_cert = 'x.pem'").contains("go together"));
-        assert!(bad("slow = 'soon'").starts_with("slow:"));
-        assert!(bad("access_log = 'terminal'").contains("not on, errors or off"));
+        assert!(bad("access_log = 'slow:soon'").starts_with("access_log: slow:soon:"));
+        assert!(bad("access_log = []").starts_with("access_log has nothing in it"));
+        assert!(bad("access_log = ['none', 'errors']").contains("goes alone"));
+        assert!(bad("access_log_exclude = ['/healthz']").contains("written path:/healthz"));
+        assert!(bad("access_log_exclude = ['all']").starts_with("access_log_exclude: all"));
         assert!(bad("dashboard = 'yes'").contains("127.0.0.1:8081, or off"));
     }
 
