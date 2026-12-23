@@ -555,9 +555,9 @@ struct ServeStaticArgs {
 
     /// Which requests the access log writes, as a list of request
     /// filters separated by commas: errors, http-errors,
-    /// websocket-errors, errors:4xx, errors:5xx, slow (a second or
-    /// more), slow:DURATION or path:PATTERN, or all (the default) or none
-    /// alone.
+    /// http-errors:STATUS (4xx, 5xx or one such as 404),
+    /// websocket-errors, slow (a second or more), slow:DURATION or
+    /// path:PATTERN, or all (the default) or none alone.
     #[arg(
         long,
         value_name = "FILTERS",
@@ -749,9 +749,9 @@ struct RunArgs {
 
     /// Which requests the access log writes, as a list of request
     /// filters separated by commas: errors, http-errors,
-    /// websocket-errors, errors:4xx, errors:5xx, slow (a second or
-    /// more), slow:DURATION or path:PATTERN, or all (the default) or none
-    /// alone.
+    /// http-errors:STATUS (4xx, 5xx or one such as 404),
+    /// websocket-errors, slow (a second or more), slow:DURATION or
+    /// path:PATTERN, or all (the default) or none alone.
     #[arg(long, value_name = "FILTERS", value_delimiter = ',')]
     access_log: Option<Vec<String>>,
 

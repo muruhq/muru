@@ -87,7 +87,7 @@ A `[[request_filter]]` table: a name for some requests, which the access log's l
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `all_of` | string or array of strings |  | Request filters that all have to match. |
-| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `errors:4xx`, `errors:5xx`, `slow:DURATION` and `path:PATTERN`. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `http-errors:STATUS`, `slow:DURATION` and `path:PATTERN`. |
 | `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
 | `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
 | `group` | string or array of strings |  | The worker group that served the request, or a list of them. |

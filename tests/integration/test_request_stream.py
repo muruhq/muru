@@ -170,14 +170,14 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
         socket,
         "--json",
         "--any-of",
-        "errors,bots",
+        "http-errors:404,bots",
         "--none-of",
         "path:/item/*/hidden",
         "--for",
         "4s",
     )
     counted = Following(socket, "--json", "--all-of", "http-errors,path:/item", "--count", "2")
-    marked = Following(socket, "--mark", "errors,slow,path:/item/8")
+    marked = Following(socket, "--mark", "http-errors,errors,path:/item/8")
 
     try:
 
@@ -192,7 +192,7 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
 
         wait_for(lambda: any(" /item/8 " in line for line in marked.lines))
         line = next(line for line in marked.lines if " /item/8 " in line)
-        assert line.endswith(" marked=errors,path:/item/8"), line
+        assert line.endswith(" marked=http-errors,path:/item/8"), line
 
         # A count ends the command at once, and a period when it is over,
         # each with status 0.

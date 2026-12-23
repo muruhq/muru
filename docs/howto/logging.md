@@ -311,8 +311,9 @@ one of them gets its line:
 | Value | Effect |
 | --- | --- |
 | `all` (default) | every request |
-| `errors` | 4xx and 5xx responses, and WebSockets that closed other than normally or going away |
-| `errors:4xx`, `errors:5xx` | the responses with a 4xx status, or those with a 5xx status |
+| `errors` | 4xx and 5xx responses except 404, and WebSockets that closed other than normally or going away |
+| `http-errors` | every 4xx and 5xx response |
+| `http-errors:5xx`, `http-errors:404` | the responses with a status of that class, or with that one status |
 | `slow` | requests that took a second or more |
 | `errors,slow:200ms` | the errors, and requests that took 200 milliseconds or more |
 | `none` | nothing |

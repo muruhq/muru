@@ -81,9 +81,9 @@ pub enum Asks {
     Named(String),
     /// The filter `slow`, with this time in place of its own.
     Slow(Duration),
-    /// The filter `errors`, narrowed to the responses with a status of
-    /// this class: `errors:4xx` and `errors:5xx`.
-    Errors(RangeInclusive<u16>),
+    /// The filter `http-errors`, narrowed to these statuses: a class, as
+    /// in `http-errors:5xx`, or one, as in `http-errors:404`.
+    HttpErrors(RangeInclusive<u16>),
     /// The requests whose path the pattern covers.
     Path(Pattern),
 }
@@ -99,19 +99,23 @@ pub struct Entry {
 
 impl Entry {
     /// Read an entry: `all`, `none`, a filter's name, `slow:DURATION`,
-    /// `errors:4xx`, `errors:5xx` or `path:PATTERN`.
+    /// `http-errors:STATUS` or `path:PATTERN`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let asks = match text.split_once(':') {
             Some(("slow", value)) => {
                 Asks::Slow(parse_duration(value).map_err(|error| format!("{text}: {error}"))?)
             }
-            Some(("errors", "4xx")) => Asks::Errors(400..=499),
-            Some(("errors", "5xx")) => Asks::Errors(500..=599),
-            Some(("errors", _)) => {
-                return Err(format!(
-                    "{text:?}: errors takes 4xx or 5xx alone; for any other status, define a \
-                     request filter with a status key and name it"
-                ));
+            Some(("http-errors", value)) => {
+                let statuses = parse_status(value)
+                    .ok()
+                    .filter(|statuses| !value.contains('-') && *statuses.start() >= 400)
+                    .ok_or_else(|| {
+                        format!(
+                            "{text:?}: http-errors takes 4xx, 5xx or one status from 400 to 599; \
+                             for any other, define a request filter with a status key and name it"
+                        )
+                    })?;
+                Asks::HttpErrors(statuses)
             }
             Some(("path", value)) => {
                 crate::paths::check_text(value)?;
@@ -122,8 +126,8 @@ impl Entry {
             }
             Some((name, _)) => {
                 return Err(format!(
-                    "{text:?}: {name:?} takes no value; only slow:DURATION, errors:4xx, \
-                     errors:5xx and path:PATTERN do"
+                    "{text:?}: {name:?} takes no value; only slow:DURATION, \
+                     http-errors:STATUS and path:PATTERN do"
                 ));
             }
             None => match text {
@@ -140,8 +144,8 @@ impl Entry {
                 }
                 other => {
                     return Err(format!(
-                        "{other:?} is not a request filter's name, slow:DURATION, errors:4xx, \
-                         errors:5xx or path:PATTERN"
+                        "{other:?} is not a request filter's name, slow:DURATION, \
+                         http-errors:STATUS or path:PATTERN"
                     ));
                 }
             },
@@ -432,8 +436,8 @@ pub fn parse_status(text: &str) -> Result<RangeInclusive<u16>, String> {
 }
 
 /// The filters Muru defines. `access_log = ['errors', 'slow']` is every
-/// response with a 4xx or 5xx status, every WebSocket that ended other
-/// than in order, and every request of a second or more.
+/// response with a 4xx or 5xx status but 404, every WebSocket that ended
+/// other than in order, and every request of a second or more.
 fn builtin() -> Vec<Filter> {
     let named = |name: &str| Entry {
         text: name.to_owned(),
@@ -458,6 +462,10 @@ fn builtin() -> Vec<Filter> {
         Filter {
             name: "errors".to_owned(),
             any_of: vec![named("http-errors"), named("websocket-errors")],
+            none_of: vec![Entry {
+                text: "http-errors:404".to_owned(),
+                asks: Asks::HttpErrors(404..=404),
+            }],
             ..Filter::default()
         },
         Filter {
@@ -741,7 +749,7 @@ impl Set {
             Asks::All => Item::Always(true),
             Asks::None => Item::Always(false),
             Asks::Slow(time) => Item::Slow(*time),
-            Asks::Errors(class) => Item::Status(class.clone()),
+            Asks::HttpErrors(statuses) => Item::Status(statuses.clone()),
             Asks::Path(pattern) => Item::Path(pattern.clone(), path_of),
             Asks::Named(name) => self
                 .place(name, reach)
@@ -1186,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_is_a_name_a_slow_time_a_class_of_errors_or_a_path() {
+    fn an_entry_is_a_name_a_slow_time_a_status_of_an_error_or_a_path() {
         assert_eq!(
             Entry::parse("slow:250ms").unwrap().asks,
             Asks::Slow(Duration::from_millis(250))
@@ -1200,17 +1208,30 @@ mod tests {
             Asks::Named("bots".to_owned())
         );
 
+        for (text, statuses) in [
+            ("http-errors:4xx", 400..=499),
+            ("http-errors:5xx", 500..=599),
+            ("http-errors:400", 400..=400),
+            ("http-errors:404", 404..=404),
+            ("http-errors:599", 599..=599),
+        ] {
+            assert_eq!(Entry::parse(text).unwrap().asks, Asks::HttpErrors(statuses));
+        }
+
         for (text, says) in [
             ("", "is not a request filter's name"),
             ("Bots", "is not a request filter's name"),
             ("/healthz", "written path:/healthz"),
             ("status:404", "takes no value"),
-            ("http-errors:5xx", "takes no value"),
-            ("errors:404", "takes 4xx or 5xx alone"),
-            ("errors:404", "a status key"),
-            ("errors:400-499", "takes 4xx or 5xx alone"),
-            ("errors:3xx", "takes 4xx or 5xx alone"),
-            ("errors:", "takes 4xx or 5xx alone"),
+            ("errors:5xx", "takes no value"),
+            ("errors:5xx", "http-errors:STATUS"),
+            ("http-errors:399", "one status from 400 to 599"),
+            ("http-errors:600", "one status from 400 to 599"),
+            ("http-errors:3xx", "one status from 400 to 599"),
+            ("http-errors:500-503", "one status from 400 to 599"),
+            ("http-errors:500-503", "a status key"),
+            ("http-errors:404-404", "one status from 400 to 599"),
+            ("http-errors:", "one status from 400 to 599"),
             ("slow:soon", "is not a duration"),
             ("path", "needs a pattern"),
             ("path:api", "is not a path from /"),
@@ -1264,9 +1285,22 @@ mod tests {
         let matches =
             |text: &str, facts| any(&set, &[text], Reach::Operator, PathOf::Client, facts);
 
-        for (status, is) in [(200, false), (399, false), (404, true), (502, true)] {
-            assert_eq!(matches("errors", request(status, 5)), is, "{status}");
-            assert_eq!(matches("http-errors", request(status, 5)), is);
+        // A 404 is an HTTP error and the one that `errors` leaves out.
+
+        for (status, http, errors) in [
+            (200, false, false),
+            (399, false, false),
+            (403, true, true),
+            (404, true, false),
+            (405, true, true),
+            (502, true, true),
+        ] {
+            assert_eq!(matches("errors", request(status, 5)), errors, "{status}");
+            assert_eq!(matches("http-errors", request(status, 5)), http);
+            assert_eq!(
+                matches("http-errors:404", request(status, 5)),
+                status == 404
+            );
             assert!(!matches("websocket-errors", request(status, 5)));
         }
 
@@ -1277,8 +1311,8 @@ mod tests {
             (500, false, true),
             (599, false, true),
         ] {
-            assert_eq!(matches("errors:4xx", request(status, 5)), client);
-            assert_eq!(matches("errors:5xx", request(status, 5)), server);
+            assert_eq!(matches("http-errors:4xx", request(status, 5)), client);
+            assert_eq!(matches("http-errors:5xx", request(status, 5)), server);
         }
 
         // A request that has no status yet is no error of either kind.
@@ -1287,14 +1321,14 @@ mod tests {
             status: None,
             ..request(500, 5)
         };
-        assert!(!matches("errors:5xx", waiting));
+        assert!(!matches("http-errors:5xx", waiting));
 
         for close in CLOSES {
             let is = !matches!(close, "normal" | "going_away");
             assert_eq!(matches("errors", closed(close)), is, "{close}");
             assert!(!matches("http-errors", closed(close)));
-            assert!(!matches("errors:4xx", closed(close)));
-            assert!(!matches("errors:5xx", closed(close)));
+            assert!(!matches("http-errors:4xx", closed(close)));
+            assert!(!matches("http-errors:5xx", closed(close)));
 
             // How long a socket was open is no slow request.
 

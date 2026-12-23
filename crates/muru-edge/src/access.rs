@@ -2991,7 +2991,9 @@ pub(crate) mod tests {
         let both = choice(&["errors", "slow:500ms"]);
         assert!(!shows(&both, &record("", 200, "/", quick)));
         assert!(shows(&both, &record("", 500, "/", quick)));
-        assert!(shows(&both, &record("", 404, "/", quick)));
+        assert!(shows(&both, &record("", 403, "/", quick)));
+        assert!(!shows(&both, &record("", 404, "/", quick)));
+        assert!(shows(&both, &record("", 404, "/", slow)));
         assert!(shows(&both, &record("", 200, "/", slow)));
         assert!(!shows(&both, &record("", 500, "/healthz?x=1", slow)));
         assert!(!shows(&both, &record("", 500, "/healthz/deep", slow)));

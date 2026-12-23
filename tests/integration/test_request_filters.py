@@ -367,13 +367,15 @@ def test_the_two_kinds_of_error_are_told_apart_with_no_filter_defined(tmp_path: 
         "statusapp:application",
         chdir=tmp_path,
         workers=1,
-        args=["--access-log", "errors:5xx,slow:30s"],
+        args=["--access-log", "http-errors:5xx,slow:30s"],
         env={"MURU_RUN_DIR": str(support.short_dir("muru-rt-"))},
     )
     assert server.wait_for_log("admin socket"), server.log()
     socket = server.admin_socket()
-    broken = Following(socket, "--json", "--any-of", "errors:5xx", "--mark", "errors:4xx")
-    marked = Following(socket, "--json", "--mark", "errors:4xx,errors:5xx")
+    broken = Following(socket, "--json", "--any-of", "http-errors:5xx", "--mark", "http-errors:4xx")
+    marked = Following(
+        socket, "--json", "--mark", "errors,http-errors:404,http-errors:4xx,http-errors:5xx"
+    )
 
     try:
 
@@ -383,24 +385,25 @@ def test_the_two_kinds_of_error_are_told_apart_with_no_filter_defined(tmp_path: 
 
         assert eventually(started), server.log()
 
-        for path in ("/200/a", "/404/b", "/503/c"):
+        for path in ("/200/a", "/403/d", "/404/b", "/503/c"):
             server.get(path)
 
         assert eventually(lambda: "/503/c" in broken.targets()), broken.lines
         assert eventually(lambda: "/503/c" in marked.targets()), marked.lines
-        assert not {"/200/a", "/404/b"} & set(broken.targets())
+        assert not {"/200/a", "/403/d", "/404/b"} & set(broken.targets())
         marks = {record["target"]: record["marked"] for record in marked.records()}
         assert marks["/200/a"] == []
-        assert marks["/404/b"] == ["errors:4xx"]
-        assert marks["/503/c"] == ["errors:5xx"]
+        assert marks["/403/d"] == ["errors", "http-errors:4xx"]
+        assert marks["/404/b"] == ["http-errors:404", "http-errors:4xx"]
+        assert marks["/503/c"] == ["errors", "http-errors:5xx"]
 
         assert eventually(lambda: "/503/c" in server.log()), server.log()
         assert "/404/b" not in server.log() and "/200/a" not in server.log()
 
-        refused = Following(socket, "--any-of", "errors:404")
+        refused = Following(socket, "--any-of", "http-errors:500-503")
         status, said = refused.ended()
         assert status != 0
-        assert "takes 4xx or 5xx alone" in said and "status key" in said, said
+        assert "one status from 400 to 599" in said and "status key" in said, said
     finally:
         broken.stop()
         marked.stop()

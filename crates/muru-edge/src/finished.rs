@@ -1640,7 +1640,7 @@ mod tests {
             &log,
             asking(pb::WatchRequestsRequest {
                 any_of: vec!["missing-pages".to_owned()],
-                mark: vec!["errors".to_owned(), "missing-pages".to_owned()],
+                mark: vec!["http-errors".to_owned(), "missing-pages".to_owned()],
                 ..Default::default()
             }),
         ));
@@ -1666,7 +1666,7 @@ mod tests {
         let batch = batches.next().await.expect("a batch");
         assert_eq!((batch.finished, batch.matched), (2, 1));
         assert!(batch.unresolved.is_empty());
-        assert_eq!(batch.requests[0].marked, ["errors", "missing-pages"]);
+        assert_eq!(batch.requests[0].marked, ["http-errors", "missing-pages"]);
 
         // And it is gone again.
 

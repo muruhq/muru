@@ -840,14 +840,14 @@ fn level(level: Level) -> &'static str {
 }
 
 /// The filters a list names; `slow:500ms` is a use of `slow`, and
-/// `errors:5xx` one of `errors`.
+/// `http-errors:5xx` one of `http-errors`.
 fn named(entries: &[Listed]) -> Vec<(&str, Reach)> {
     entries
         .iter()
         .filter_map(|listed| match &listed.entry.asks {
             Asks::Named(name) => Some((name.as_str(), listed.reach)),
             Asks::Slow(_) => Some(("slow", listed.reach)),
-            Asks::Errors(_) => Some(("errors", listed.reach)),
+            Asks::HttpErrors(_) => Some(("http-errors", listed.reach)),
             _ => None,
         })
         .collect()
@@ -1040,7 +1040,7 @@ mod tests {
                  match = { method = ['POST'], host = ['shop.example.com'], client_class = ['bots'] }\n\
                  virtual_host = 'main'\ngroup = 'api'\nstatus = ['4xx', 503, '500-502']\n\
                  slower_than = '1500ms'\nreason = 'queue_timeout'\n\
-                 websocket_close = ['abnormal']\nany_of = ['slow:2s', 'errors:5xx', 'path:/x']\n\
+                 websocket_close = ['abnormal']\nany_of = ['slow:2s', 'http-errors:5xx', 'path:/x']\n\
                  all_of = 'probes'\nnone_of = 'errors'",
                 PROBES,
             ],
@@ -1257,7 +1257,7 @@ mod tests {
         let store = shop_store();
         store
             .put_request_filter(&filter(
-                "name = 'noise'\nany_of = ['probes', 'slow:5s', 'errors:5xx']",
+                "name = 'noise'\nany_of = ['probes', 'slow:5s', 'http-errors:5xx']",
             ))
             .unwrap();
         let listed =
@@ -1283,7 +1283,7 @@ mod tests {
         assert_eq!(of("noise").used_by, ["[app.shop] access_log_exclude"]);
         assert_eq!(of("slow").used_by, ["request filter noise"]);
         assert!(
-            of("errors")
+            of("http-errors")
                 .used_by
                 .contains(&"request filter noise".to_owned())
         );

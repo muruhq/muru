@@ -699,7 +699,7 @@ message WatchRequestsRequest {
   uint32 one_in = 5;                // send one of every this many of the requests that pass the filters; 0 or 1 for every one
   uint32 max_per_second = 6;        // send at most this many records a second, chosen evenly among those of each batch's interval; 0 for no limit
   string query = 7;                 // what the records keep of the query string, mask or drop, on top of what the access log's own setting kept: it can only ask for less; as the access log has it when empty or keep
-  repeated string any_of = 8;       // only the requests that match one of these entries at least, each a request filter's name, errors:4xx, errors:5xx, slow:DURATION or path:PATTERN, or all or none alone; every request when empty. A path is compared with the one the application sees when app is set, and else with the client's
+  repeated string any_of = 8;       // only the requests that match one of these entries at least, each a request filter's name, http-errors:STATUS, slow:DURATION or path:PATTERN, or all or none alone; every request when empty. A path is compared with the one the application sees when app is set, and else with the client's
   repeated string all_of = 9;       // only those that match every one of these entries
   repeated string none_of = 10;     // only those that match none of these entries
   repeated string mark = 11;        // entries as those of none_of, which choose nothing: each request says which of them it matches, and each batch counts them

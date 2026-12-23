@@ -37,11 +37,11 @@ themselves.
 | Entry | Matches |
 | --- | --- |
 | the name of a filter | what the filter [is defined](#defining-a-filter) to match |
-| `http-errors` | a response with a 4xx or 5xx status |
+| `http-errors` | a response with a 4xx or 5xx status, Muru's own among them, such as the 503 of a queue timeout |
+| `http-errors:4xx`, `http-errors:5xx` | a response with a status of that class |
+| `http-errors:STATUS` | a response with this one status, from 400 to 599, such as `http-errors:404` |
 | `websocket-errors` | a WebSocket that closed in any way but `normal` or `going_away` |
-| `errors` | what `http-errors` or `websocket-errors` matches |
-| `errors:4xx` | a response with a 4xx status |
-| `errors:5xx` | a response with a 5xx status, Muru's own among them, such as the 503 of a queue timeout |
+| `errors` | what `http-errors` or `websocket-errors` matches, except a 404 |
 | `slow` | a request that took a second or more |
 | `slow:DURATION` | a request that took at least this long, such as `slow:200ms` |
 | `path:PATTERN` | a request whose path the pattern covers, such as `path:/api` |
@@ -53,9 +53,14 @@ matches at least one of its entries, and is refused when it has nothing
 in it. In a configuration file a list of one entry can be written as a
 string: `access_log = "errors"`.
 
-`errors:4xx` and `errors:5xx` match by the status alone, so a WebSocket
-that closed badly is in neither, and one whose handshake was refused is
-in the one its status belongs to. For any other status or range, define a
+`errors` leaves out the 404s. To have them as well, list
+`http-errors:404` beside it:
+`access_log = ["errors", "http-errors:404"]`. To leave out another status
+too, name it in the list of what to leave out:
+`access_log_exclude = ["http-errors:401"]`.
+
+A WebSocket whose handshake was refused matches by the status it was
+refused with. For a range of statuses, or one outside 400 to 599, define a
 filter with a [`status`](#defining-a-filter) key.
 
 `slow` never matches the record of a WebSocket closing, whose time is how

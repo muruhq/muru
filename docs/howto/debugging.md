@@ -264,7 +264,7 @@ $ muructl requests shop --follow --all-of errors,path:/api --for 10m
 ```
 
 [Request filters](request-filters.md) has what an entry can be: `errors`,
-`errors:4xx`, `errors:5xx`, `http-errors`, `websocket-errors`, `slow`,
+`http-errors`, `http-errors:STATUS`, `websocket-errors`, `slow`,
 `slow:DURATION`, `path:PATTERN` and the name of a [filter you
 define](request-filters.md#defining-a-filter), which `muructl filters`
 lists. With an application named, a path is the one the
@@ -296,7 +296,7 @@ how many there were also says how many of them each entry matched.
 printed beside a sample of the rest:
 
 ```console
-$ muructl requests --follow --max-per-second 50 --keep errors:5xx,slow
+$ muructl requests --follow --max-per-second 50 --keep http-errors:5xx,slow
 2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
 2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 kept
 muructl: 14 of 1250 requests shown, 1 of the 1 that match --keep
