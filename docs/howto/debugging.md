@@ -217,6 +217,8 @@ The application is optional, and these options narrow what is printed:
 | `--all-of FILTERS` | Only the requests that match every one of these request filters |
 | `--none-of FILTERS` | Only the requests that match none of these request filters |
 | `--mark FILTERS` | Every request, with the names of those of these request filters it matches |
+| `--keep FILTERS` | With `--one-in` or `--max-per-second`, every request that matches at least one of these request filters, and a sample of the others |
+| `--keep-per-second N` | About N of those that `--keep` matches a second at most |
 | `--for DURATION` | What finishes in this long, such as `15s` or `10m`; then the command ends |
 | `--count N` | N requests; then the command ends |
 
@@ -287,6 +289,27 @@ $ muructl requests shop --follow --mark errors,slow:200ms
 When sampling leaves requests out, the line on standard error that says
 how many there were also says how many of them each entry matched.
 
+### Keeping some requests out of the sampling
+
+`--keep` takes a list of the requests that `--one-in` and
+`--max-per-second` do not hold for, so that the few that matter are
+printed beside a sample of the rest:
+
+```console
+$ muructl requests --follow --max-per-second 50 --keep errors:5xx,slow
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
+2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 kept
+muructl: 14 of 1250 requests shown, 1 of the 1 that match --keep
+```
+
+It chooses nothing by itself: a request has to pass the other options
+first. `--keep-per-second` bounds these requests, and
+`--max-per-second` then bounds the others alone. With neither `--one-in`
+nor `--max-per-second` every request is printed, and `--keep` only marks
+those it matches with `kept`.
+
+### Names that are not defined
+
 A name that is not defined matches no request, and a warning on standard
 error says so. When a reload, an apply or a deploy defines it, the
 stream uses the definition from then on. With `--strict` the command
@@ -298,15 +321,16 @@ The command reads `WatchRequests`, a streaming call of the admin API,
 which a program can call directly with the definitions `muructl proto
 export` writes. Its request, `WatchRequestsRequest`, has `app`,
 `release`, `group`, `virtual_host`, `one_in`, `max_per_second`,
-`query`, `any_of`, `all_of`, `none_of`, `mark` and `strict`, as the options
-above, and `in_flight_limit` and `in_flight_min_age_ms`, which ask for the
+`query`, `any_of`, `all_of`, `none_of`, `mark`, `keep`,
+`keep_per_second` and `strict`, as the options above, and `in_flight_limit` and `in_flight_min_age_ms`, which ask for the
 [requests in flight](#the-requests-in-flight-in-the-stream) too. It answers with a `RequestBatch` about
 every quarter of a second, including one with no requests when none
 finished, so a reader can tell a quiet server from a stream that
 stopped. A batch is sent sooner when it reaches about 2 MiB of finished
 requests, which keeps it under the 4 MiB that a gRPC client accepts by
-default; with `max_per_second` it holds a smaller sample instead. A batch
-has:
+default; with `max_per_second` it holds a smaller sample instead. With
+`keep` as well, the others are left out before the requests kept, and
+when nothing limits those it is sent sooner. A batch has:
 
 | Field | Meaning |
 | --- | --- |
@@ -314,14 +338,27 @@ has:
 | `finished` | How many requests of the application, release, worker group and virtual host asked for finished in the interval, before the three lists |
 | `matched` | How many of those passed the lists, before `one_in` and `max_per_second` |
 | `marked` | For each entry of `mark`, its `entry` and how many of the matched `requests` it matches |
+| `keep_matched` | How many of the `matched` requests an entry of `keep` matches, before any sampling or limit. Not set in a stream without `keep` |
 | `missed` | How many records were passed over, before the filters, because the reader fell behind |
 | `from_unix_ms`, `until_unix_ms` | The interval the batch covers |
-| `one_in`, `max_per_second` | The sampling in force |
+| `one_in`, `max_per_second`, `keep_per_second` | The sampling in force |
 | `unresolved` | The entries that name a filter which is not defined now, each with its `entry`, its `list`, the `release` it is looked up for when the stream names an application, and the warning as `message` |
 
 To estimate totals from a sampled stream, multiply what is counted from
 a batch's `requests` by `matched` divided by the number of requests in
 the batch.
+
+With `keep`, each request sent says in `kept` whether it is one that
+`keep` matches, and the two parts are scaled apart:
+
+| Part | Multiply by |
+| --- | --- |
+| Requests with `kept` set | `keep_matched` divided by how many of them the batch has |
+| The others | `matched` less `keep_matched`, divided by how many of them the batch has |
+
+A batch can have none of a part though some matched, as with a large
+`one_in`. Add up the counts and the requests of several batches then, and
+divide the sums.
 
 Under the daemon the stream continues when the edge is replaced or
 restarted, with a gap of up to about a second in which no batch is
@@ -354,7 +391,7 @@ For each batch, empty the table if `in_flight_reset` is set, take out
   `slower_than` are compared with the age so far. A filter that asks for a
   status, a reason or how a WebSocket closed matches no request in flight,
   so `errors` in `none_of` leaves none of them out.
-- `one_in` and `max_per_second` do not apply to them.
+- `one_in`, `max_per_second` and `keep` do not apply to them.
 - `target` has as much of the query string as the request's record will
   have.
 

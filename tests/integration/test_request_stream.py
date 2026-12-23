@@ -229,6 +229,60 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
         server.stop()
 
 
+def test_what_is_kept_is_streamed_beside_a_sample_of_the_rest() -> None:
+    runtime = support.short_dir("muru-rt-")
+    server = support.start(
+        "plain_wsgi:application",
+        args=["--access-log", "none"],
+        env={"MURU_RUN_DIR": str(runtime)},
+    )
+    assert server.wait_for_log("admin socket"), server.log()
+    socket = server.admin_socket()
+    sampling = ("--max-per-second", "4", "--keep", "path:/item/*/hidden")
+    sampled = Following(socket, "--json", *sampling)
+    lines = Following(socket, *sampling)
+    limited = Following(socket, "--json", *sampling, "--keep-per-second", "4")
+
+    try:
+
+        def started() -> bool:
+            server.get("/begin")
+            return bool(sampled.lines and lines.lines and limited.lines)
+
+        wait_for(started)
+
+        for number in range(200):
+            server.get(f"/item/{number}{'/hidden' if number % 10 == 0 else ''}")
+
+        def kept(following: Following) -> list[object]:
+            return [record["target"] for record in following.records() if record["kept"]]
+
+        wait_for(lambda: "/item/190/hidden" in kept(sampled))
+        assert kept(sampled) == [f"/item/{number}/hidden" for number in range(0, 200, 10)]
+        assert len(sampled.lines) < 150, sampled.lines
+        assert 1 <= len(kept(limited)) <= 20
+
+        wait_for(lambda: any(" /item/190/hidden " in line for line in lines.lines))
+        shown = [line for line in lines.lines if " /item/" in line]
+        assert all(line.endswith(" kept") == ("/hidden " in line) for line in shown), shown
+
+        # Both options need the ones they are about.
+
+        alone = Following(socket, "--keep-per-second", "4")
+        status, said = alone.ended()
+        assert status != 0 and "--keep" in said, said
+
+        lines.process.terminate()
+        _, said = lines.ended()
+        assert " that match --keep" in said, said
+        assert "does not know --keep" not in said, said
+    finally:
+        for following in (sampled, lines, limited):
+            following.stop()
+
+        server.stop()
+
+
 def test_the_daemon_streams_the_requests_its_edge_finishes(daemon: Daemon) -> None:
     assert daemon.deploy("shop", SHOP) == "muru: release shop@r1 is ready and serving"
     socket = daemon.run_dir / "admin.sock"
@@ -248,6 +302,22 @@ def test_the_daemon_streams_the_requests_its_edge_finishes(daemon: Daemon) -> No
         assert record["worker"] is not None and record["handler_ms"] is not None
     finally:
         following.stop()
+
+    # What is kept from sampling, and its count, come through the daemon.
+
+    kept = Following(socket, "shop", "--one-in", "1000", "--keep", "path:/cart")
+
+    try:
+
+        def told() -> bool:
+            assert daemon.request("/cart").status == 200
+            return sum(line.endswith(" kept") for line in kept.lines) > 2
+
+        wait_for(told)
+    finally:
+        kept.process.terminate()
+        _, said = kept.ended()
+        assert "does not know --keep" not in said, said
 
     # Another edge would be asked again for a name that nothing defines, so
     # the daemon is what refuses it.

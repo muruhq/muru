@@ -706,6 +706,8 @@ message WatchRequestsRequest {
   bool strict = 12;                 // refuse the stream when an entry names a filter that is not defined, when it starts and at no other time
   uint32 in_flight_limit = 13;      // tell of the requests in flight too, with at most this many entries in one batch, and never more than 1000; 0 for none
   uint32 in_flight_min_age_ms = 14; // tell of a request once it has been in flight this long; a second when 0, and never less than the 250 ms between batches
+  repeated string keep = 15;        // entries as those of mark: the requests that match one of these at least are not sampled with the rest. It chooses nothing by itself: they have to pass any_of, all_of and none_of first, and without one_in and max_per_second every request is sent as without it
+  uint32 keep_per_second = 16;      // with one_in or max_per_second, send at most this many records a second of those that match keep, chosen evenly as for max_per_second, which then holds for the others alone; 0 for no limit
 }
 
 // The requests that finished in one interval, a quarter of a second
@@ -715,7 +717,7 @@ message WatchRequestsRequest {
 message RequestBatch {
   repeated FinishedRequest requests = 1;  // in the order they finished
   uint64 matched = 2;               // the requests that finished in the interval and passed the filters; requests holds a sample of them when it is shorter, and a count over it is scaled by matched over its length
-  uint64 missed = 3;                // records passed over because the stream fell behind the requests, before the filters, so how many of them would have passed is not known
+  uint64 missed = 3;                // records passed over because the stream fell behind the requests, before the filters, so how many of them would have passed, or matched keep, is not known
   uint64 from_unix_ms = 4;          // when the interval began
   uint64 until_unix_ms = 5;         // and when it ended
   uint32 one_in = 6;                // the sampling in force, as asked for
@@ -728,6 +730,8 @@ message RequestBatch {
   uint32 in_flight_waiting = 13;    // how many more there are to tell of, which later batches have
   uint32 in_flight_min_age_ms = 14; // the age in force; 0 without in_flight_limit
   bool in_flight_reset = 15;        // forget every request in flight told of before this batch: it is the first of a stream, or of the edge that took the place of the one before
+  optional uint64 keep_matched = 16; // how many of the matched requests an entry of keep matches, before any sampling or limit; those sent have kept set. The kept are scaled by it over how many of them were sent, and the others by matched less it over the rest of requests. Set in every batch of a call with keep, and absent without it and from a Muru that does not know keep
+  uint32 keep_per_second = 17;      // the limit on them, as asked for
 }
 
 // A request in flight that a reader was told of and that is to be taken
@@ -748,7 +752,7 @@ message MarkCount {
 // the filter is.
 message UnresolvedFilter {
   string entry = 1;                 // as it was written
-  string list = 2;                  // any_of, all_of, none_of or mark
+  string list = 2;                  // any_of, all_of, none_of, mark or keep
   string release = 3;               // the release the filter is missing for, as APP@RELEASE; empty for a name of the whole node
   string message = 4;               // the warning, whole
 }
@@ -805,6 +809,7 @@ message FinishedRequest {
   optional double read_ms = 46;     // the client's part: the request arriving
   optional double send_blocked_ms = 47;  // and the client keeping the response from being sent
   repeated string marked = 48;      // the entries of the call's mark that the request matches, as they were written
+  bool kept = 49;                   // it matches an entry of the call's keep, so it was not sampled with the others
 }
 
 // How a WebSocket ended.

@@ -8,7 +8,8 @@ or an option that chooses requests takes a list of filters:
 
 - `--any-of`, `--all-of` and `--none-of` of [`muructl requests
   --follow`](debugging.md#requests-as-they-finish), which say what it
-  prints, and its `--mark`, which says of each request what it matches.
+  prints, its `--mark`, which says of each request what it matches, and
+  its `--keep`, which leaves requests out of the sampling.
 
 ```toml
 [[request_filter]]

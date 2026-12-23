@@ -4780,6 +4780,23 @@ pub struct RequestsArgs {
     )]
     pub mark: Option<Vec<String>>,
 
+    /// With --follow and --one-in or --max-per-second, print every
+    /// request that matches one of these request filters, and only a
+    /// sample of the others. It chooses nothing by itself: a request has
+    /// to pass the other options too.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub keep: Option<Vec<String>>,
+
+    /// With --keep, print about this many of those requests a second at
+    /// most. --max-per-second then holds for the others alone.
+    #[arg(long, requires = "keep", value_name = "COUNT")]
+    pub keep_per_second: Option<u32>,
+
     /// With --follow, refuse to start when a list names a request
     /// filter that is not defined, instead of warning of it.
     #[arg(long, requires = "follow")]
@@ -4838,6 +4855,10 @@ fn finished_line(request: &pb::FinishedRequest) -> String {
 
     if !request.marked.is_empty() {
         line += &format!(" marked={}", request.marked.join(","));
+    }
+
+    if request.kept {
+        line += " kept";
     }
 
     line
@@ -4998,6 +5019,8 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
     let any_of = any_of.transpose()?.unwrap_or_default();
     let all_of = args.all_of.map(|list| chosen("--all-of", &list));
     let all_of = all_of.transpose()?.unwrap_or_default();
+    let keep = entries(&args.keep.unwrap_or_default());
+    let mut keep_unknown = !keep.is_empty();
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let mut batches = client
         .watch_requests(pb::WatchRequestsRequest {
@@ -5012,6 +5035,8 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             all_of,
             none_of: entries(&args.none_of.unwrap_or_default()),
             mark: entries(&args.mark.unwrap_or_default()),
+            keep,
+            keep_per_second: args.keep_per_second.unwrap_or_default(),
             strict: args.strict,
             ..Default::default()
         })
@@ -5044,6 +5069,16 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
 
                 eprintln!("muru: warning: {said}");
             }
+        }
+
+        // Every batch has the count, unless what answers does not know
+        // the option, which is then said once.
+
+        if std::mem::take(&mut keep_unknown) && batch.keep_matched.is_none() {
+            eprintln!(
+                "muru: warning: the version of Muru that answers does not know --keep, so all \
+                 requests are sampled alike"
+            );
         }
 
         if batch.missed > 0 {
@@ -5081,8 +5116,13 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
                 .map(|count| format!(", {} {}", count.entry, count.requests))
                 .collect();
 
+            let kept = batch.keep_matched.map_or_else(String::new, |matched| {
+                let shown = batch.requests.iter().filter(|request| request.kept).count();
+                format!(", {shown} of the {matched} that match --keep")
+            });
+
             eprintln!(
-                "muructl: {shown} of {} requests shown{counts}",
+                "muructl: {shown} of {} requests shown{counts}{kept}",
                 batch.matched
             );
         }
