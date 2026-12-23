@@ -262,8 +262,8 @@ $ muructl requests shop --follow --all-of errors,path:/api --for 10m
 ```
 
 [Request filters](request-filters.md) has what an entry can be: `errors`,
-`http-errors`, `websocket-errors`, `slow`, `slow:DURATION`,
-`path:PATTERN` and the name of a [filter you
+`errors:4xx`, `errors:5xx`, `http-errors`, `websocket-errors`, `slow`,
+`slow:DURATION`, `path:PATTERN` and the name of a [filter you
 define](request-filters.md#defining-a-filter), which `muructl filters`
 lists. With an application named, a path is the one the
 application sees. With none named, it is the path the client asked for.

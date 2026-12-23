@@ -351,3 +351,57 @@ def test_each_release_brings_its_projects_filters(tmp_path: Path) -> None:
         assert written() == {"/one", "/node", "/own"}
     finally:
         daemon.stop()
+
+
+STATUS = """
+def application(environ, start_response):
+    status = environ["PATH_INFO"].split("/")[1]
+    start_response(f"{status} Said", [("Content-Type", "text/plain")])
+    return [b"said"]
+"""
+
+
+def test_the_two_kinds_of_error_are_told_apart_with_no_filter_defined(tmp_path: Path) -> None:
+    (tmp_path / "statusapp.py").write_text(STATUS)
+    server = support.start(
+        "statusapp:application",
+        chdir=tmp_path,
+        workers=1,
+        args=["--access-log", "errors:5xx,slow:30s"],
+        env={"MURU_RUN_DIR": str(support.short_dir("muru-rt-"))},
+    )
+    assert server.wait_for_log("admin socket"), server.log()
+    socket = server.admin_socket()
+    broken = Following(socket, "--json", "--any-of", "errors:5xx", "--mark", "errors:4xx")
+    marked = Following(socket, "--json", "--mark", "errors:4xx,errors:5xx")
+
+    try:
+
+        def started() -> bool:
+            assert server.get("/500/first").status == 500
+            return bool(broken.lines and marked.lines)
+
+        assert eventually(started), server.log()
+
+        for path in ("/200/a", "/404/b", "/503/c"):
+            server.get(path)
+
+        assert eventually(lambda: "/503/c" in broken.targets()), broken.lines
+        assert eventually(lambda: "/503/c" in marked.targets()), marked.lines
+        assert not {"/200/a", "/404/b"} & set(broken.targets())
+        marks = {record["target"]: record["marked"] for record in marked.records()}
+        assert marks["/200/a"] == []
+        assert marks["/404/b"] == ["errors:4xx"]
+        assert marks["/503/c"] == ["errors:5xx"]
+
+        assert eventually(lambda: "/503/c" in server.log()), server.log()
+        assert "/404/b" not in server.log() and "/200/a" not in server.log()
+
+        refused = Following(socket, "--any-of", "errors:404")
+        status, said = refused.ended()
+        assert status != 0
+        assert "takes 4xx or 5xx alone" in said and "status key" in said, said
+    finally:
+        broken.stop()
+        marked.stop()
+        server.stop()

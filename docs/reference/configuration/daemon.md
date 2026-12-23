@@ -313,7 +313,7 @@ The `[logs]` table of the daemon's file: how the daemon rotates the log files it
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters at least, as one name or a list. `errors` is 4xx and 5xx responses and WebSockets that closed badly, `slow` a request of a second or more, `slow:500ms` one of at least that time and `path:/api` a path and what is under it; `all` (the default) and `none` stand alone. Requests not written are still counted in the metrics and shown on the dashboard. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters at least, as one name or a list. `errors` is 4xx and 5xx responses and WebSockets that closed badly, `errors:4xx` and `errors:5xx` the responses of one of the two kinds, `slow` a request of a second or more, `slow:500ms` one of at least that time and `path:/api` a path and what is under it; `all` (the default) and `none` stand alone. Requests not written are still counted in the metrics and shown on the dashboard. |
 | `access_log_exclude` | array of strings |  | The requests the access log leaves out: those that match one of these request filters, for example `path:/healthz`. |
 | `access_log_format` | string | `"json"` | How the access log's records are written: `json` (the default), one object a line, or `combined`, the combined log format of Apache and nginx. |
 | `access_log_query` | string | `"keep"` | What the access log's records keep of each request's query string, in the target and the internal redirects, in either format: `keep` (the default) writes it as it came, `mask` writes the values of secret parameters, such as `token` or `password`, as `***`, and `drop` writes the path alone. |
@@ -407,7 +407,7 @@ A `[[request_filter]]` table: a name for some requests, which the access log's l
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `all_of` | string or array of strings |  | Request filters that all have to match. |
-| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `slow:DURATION` and `path:PATTERN`. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `errors:4xx`, `errors:5xx`, `slow:DURATION` and `path:PATTERN`. |
 | `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
 | `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
 | `group` | string or array of strings |  | The worker group that served the request, or a list of them. |

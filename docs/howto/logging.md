@@ -312,6 +312,7 @@ one of them gets its line:
 | --- | --- |
 | `all` (default) | every request |
 | `errors` | 4xx and 5xx responses, and WebSockets that closed other than normally or going away |
+| `errors:4xx`, `errors:5xx` | the responses with a 4xx status, or those with a 5xx status |
 | `slow` | requests that took a second or more |
 | `errors,slow:200ms` | the errors, and requests that took 200 milliseconds or more |
 | `none` | nothing |

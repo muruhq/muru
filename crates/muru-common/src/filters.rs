@@ -81,6 +81,9 @@ pub enum Asks {
     Named(String),
     /// The filter `slow`, with this time in place of its own.
     Slow(Duration),
+    /// The filter `errors`, narrowed to the responses with a status of
+    /// this class: `errors:4xx` and `errors:5xx`.
+    Errors(RangeInclusive<u16>),
     /// The requests whose path the pattern covers.
     Path(Pattern),
 }
@@ -95,12 +98,20 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Read an entry: `all`, `none`, a filter's name, `slow:DURATION` or
-    /// `path:PATTERN`.
+    /// Read an entry: `all`, `none`, a filter's name, `slow:DURATION`,
+    /// `errors:4xx`, `errors:5xx` or `path:PATTERN`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let asks = match text.split_once(':') {
             Some(("slow", value)) => {
                 Asks::Slow(parse_duration(value).map_err(|error| format!("{text}: {error}"))?)
+            }
+            Some(("errors", "4xx")) => Asks::Errors(400..=499),
+            Some(("errors", "5xx")) => Asks::Errors(500..=599),
+            Some(("errors", _)) => {
+                return Err(format!(
+                    "{text:?}: errors takes 4xx or 5xx alone; for any other status, define a \
+                     request filter with a status key and name it"
+                ));
             }
             Some(("path", value)) => {
                 crate::paths::check_text(value)?;
@@ -111,7 +122,8 @@ impl Entry {
             }
             Some((name, _)) => {
                 return Err(format!(
-                    "{text:?}: {name:?} takes no value; only slow:DURATION and path:PATTERN do"
+                    "{text:?}: {name:?} takes no value; only slow:DURATION, errors:4xx, \
+                     errors:5xx and path:PATTERN do"
                 ));
             }
             None => match text {
@@ -128,7 +140,8 @@ impl Entry {
                 }
                 other => {
                     return Err(format!(
-                        "{other:?} is not a request filter's name, slow:DURATION or path:PATTERN"
+                        "{other:?} is not a request filter's name, slow:DURATION, errors:4xx, \
+                         errors:5xx or path:PATTERN"
                     ));
                 }
             },
@@ -512,6 +525,7 @@ enum Item {
     /// The filter at this place in its set.
     Filter(usize),
     Slow(Duration),
+    Status(RangeInclusive<u16>),
     Path(Pattern, PathOf),
 }
 
@@ -727,6 +741,7 @@ impl Set {
             Asks::All => Item::Always(true),
             Asks::None => Item::Always(false),
             Asks::Slow(time) => Item::Slow(*time),
+            Asks::Errors(class) => Item::Status(class.clone()),
             Asks::Path(pattern) => Item::Path(pattern.clone(), path_of),
             Asks::Named(name) => self
                 .place(name, reach)
@@ -1047,6 +1062,10 @@ impl<'a> Tried<'a> {
         match item {
             Item::Always(answer) => *answer,
             Item::Slow(time) => self.facts.total.is_some_and(|total| total >= *time),
+            Item::Status(class) => self
+                .facts
+                .status
+                .is_some_and(|status| class.contains(&status)),
             Item::Path(pattern, of) => pattern.matches(self.facts.path(*of), false),
             Item::Filter(place) => self.filter(*place),
         }
@@ -1167,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_is_a_name_a_slow_time_or_a_path() {
+    fn an_entry_is_a_name_a_slow_time_a_class_of_errors_or_a_path() {
         assert_eq!(
             Entry::parse("slow:250ms").unwrap().asks,
             Asks::Slow(Duration::from_millis(250))
@@ -1186,7 +1205,12 @@ mod tests {
             ("Bots", "is not a request filter's name"),
             ("/healthz", "written path:/healthz"),
             ("status:404", "takes no value"),
-            ("errors:1", "takes no value"),
+            ("http-errors:5xx", "takes no value"),
+            ("errors:404", "takes 4xx or 5xx alone"),
+            ("errors:404", "a status key"),
+            ("errors:400-499", "takes 4xx or 5xx alone"),
+            ("errors:3xx", "takes 4xx or 5xx alone"),
+            ("errors:", "takes 4xx or 5xx alone"),
             ("slow:soon", "is not a duration"),
             ("path", "needs a pattern"),
             ("path:api", "is not a path from /"),
@@ -1246,10 +1270,31 @@ mod tests {
             assert!(!matches("websocket-errors", request(status, 5)));
         }
 
+        for (status, client, server) in [
+            (399, false, false),
+            (400, true, false),
+            (499, true, false),
+            (500, false, true),
+            (599, false, true),
+        ] {
+            assert_eq!(matches("errors:4xx", request(status, 5)), client);
+            assert_eq!(matches("errors:5xx", request(status, 5)), server);
+        }
+
+        // A request that has no status yet is no error of either kind.
+
+        let waiting = Facts {
+            status: None,
+            ..request(500, 5)
+        };
+        assert!(!matches("errors:5xx", waiting));
+
         for close in CLOSES {
             let is = !matches!(close, "normal" | "going_away");
             assert_eq!(matches("errors", closed(close)), is, "{close}");
             assert!(!matches("http-errors", closed(close)));
+            assert!(!matches("errors:4xx", closed(close)));
+            assert!(!matches("errors:5xx", closed(close)));
 
             // How long a socket was open is no slow request.
 

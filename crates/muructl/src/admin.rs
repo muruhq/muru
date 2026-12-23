@@ -4740,8 +4740,8 @@ pub struct RequestsArgs {
     pub query: Option<String>,
 
     /// With --follow, only the requests that match at least one of
-    /// these request filters: a filter's name, slow:DURATION or
-    /// path:PATTERN, or all or none alone.
+    /// these request filters: a filter's name, errors:4xx,
+    /// errors:5xx, slow:DURATION or path:PATTERN, or all or none alone.
     #[arg(
         long,
         requires = "follow",

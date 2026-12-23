@@ -2601,9 +2601,10 @@ pub struct Logs {
     pub timestamps: Option<bool>,
     /// Which requests the access log writes: those that match one of
     /// these request filters at least, as one name or a list. `errors`
-    /// is 4xx and 5xx responses and WebSockets that closed badly, `slow`
-    /// a request of a second or more, `slow:500ms` one of at least that
-    /// time and `path:/api` a path and what is under it; `all` (the
+    /// is 4xx and 5xx responses and WebSockets that closed badly,
+    /// `errors:4xx` and `errors:5xx` the responses of one of the two
+    /// kinds, `slow` a request of a second or more, `slow:500ms` one of
+    /// at least that time and `path:/api` a path and what is under it; `all` (the
     /// default) and `none` stand alone. Requests not written are still
     /// counted in the metrics and shown on the dashboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2806,7 +2807,7 @@ pub struct RequestFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub websocket_close: Option<FilterNames>,
     /// Request filters, at least one of which has to match: names,
-    /// `slow:DURATION` and `path:PATTERN`.
+    /// `errors:4xx`, `errors:5xx`, `slow:DURATION` and `path:PATTERN`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub any_of: Option<FilterNames>,
     /// Request filters that all have to match.
@@ -13425,6 +13426,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         };
         assert!(bad("port = 'free'").contains("not a port number or auto"));
         assert!(bad("tls_cert = 'x.pem'").contains("go together"));
+        assert!(bad("access_log = 'errors:404'").contains("takes 4xx or 5xx alone"));
         assert!(bad("access_log = 'slow:soon'").starts_with("access_log: slow:soon:"));
         assert!(bad("access_log = []").starts_with("access_log has nothing in it"));
         assert!(bad("access_log = ['none', 'errors']").contains("goes alone"));

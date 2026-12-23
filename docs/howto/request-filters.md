@@ -39,6 +39,8 @@ themselves.
 | `http-errors` | a response with a 4xx or 5xx status |
 | `websocket-errors` | a WebSocket that closed in any way but `normal` or `going_away` |
 | `errors` | what `http-errors` or `websocket-errors` matches |
+| `errors:4xx` | a response with a 4xx status |
+| `errors:5xx` | a response with a 5xx status, Muru's own among them, such as the 503 of a queue timeout |
 | `slow` | a request that took a second or more |
 | `slow:DURATION` | a request that took at least this long, such as `slow:200ms` |
 | `path:PATTERN` | a request whose path the pattern covers, such as `path:/api` |
@@ -49,6 +51,11 @@ to take: `access_log` and `--any-of`. Such a list takes a request that
 matches at least one of its entries, and is refused when it has nothing
 in it. In a configuration file a list of one entry can be written as a
 string: `access_log = "errors"`.
+
+`errors:4xx` and `errors:5xx` match by the status alone, so a WebSocket
+that closed badly is in neither, and one whose handshake was refused is
+in the one its status belongs to. For any other status or range, define a
+filter with a [`status`](#defining-a-filter) key.
 
 `slow` never matches the record of a WebSocket closing, whose time is how
 long it was open. The handshake before it is compared as any request is.
