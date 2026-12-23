@@ -1543,6 +1543,9 @@ pub async fn handle(
     if let Some(recording) = recording.as_mut() {
         recording.head_arrived(dispatched.elapsed(), Duration::ZERO, Duration::ZERO);
         recording.record.status = status.as_u16();
+        recording
+            .in_flight
+            .responding(status.as_u16(), recording.record.application, None);
         recording.record.mount = address.text.clone();
         recording.record.retried = retried;
     }
@@ -1999,6 +2002,10 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
         Some(Ok(frame)) => {
             if let Some(data) = frame.data_ref() {
                 state.bytes += data.len() as u64;
+
+                if let Some(recording) = &state.recording {
+                    recording.in_flight.sent(state.bytes);
+                }
             }
 
             Some((Ok(frame), state))

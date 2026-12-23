@@ -2626,6 +2626,7 @@ async fn serve<I>(
                     mount: String::new(),
                     mount_path: String::new(),
                     stripped: String::new(),
+                    route: Arc::default(),
                     sendfile: Arc::default(),
                     precompressed: precompressed_for(
                         compression,
@@ -2897,6 +2898,7 @@ async fn serve<I>(
                             context.mount = selection.mount;
                             context.mount_path = selection.script_name;
                             context.stripped = selection.stripped;
+                            context.route = selection.route;
                             context.detour = selection.detour;
                             context.sendfile = selection.sendfile;
                             context.grpc_web = selection.grpc_web;
@@ -3149,6 +3151,7 @@ async fn serve<I>(
                                 context.mount = selection.mount.clone();
                                 context.mount_path = selection.script_name.clone();
                                 context.stripped = selection.stripped.clone();
+                                context.route = Arc::clone(&selection.route);
                                 context.app_path =
                                     app_path(&selection, parts.uri.path(), &client_target);
                                 context.detour = selection.detour.clone();

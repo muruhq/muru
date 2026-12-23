@@ -117,20 +117,51 @@ shop@r7              reports      0       -              2/4      4.1s          
 ```
 
 `--list` lists them, the oldest first, with `--limit` (100) on how many:
-the age, whether the request is queued or running, its kind, the worker
-that has it, the method and target, the client and the request id. The
-target has as much of the query string as [the access log's
-records](logging.md#the-query-string) keep.
 
 ```console
-$ muructl requests shop --list --limit 5
-AGE      STATE    KIND            WORKER  REQUEST                                  CLIENT           REQUEST-ID
-1m02s    running  wsgi            1       GET /checkout                            10.0.0.7         01M5R1GN3RD59QX94CBQH28ENT
-31.0s    running  asgi            0       GET /live/summary                        10.0.0.9         01M5R1GN3RD59QX94CBQH28ENV
-4.1s     running  wsgi            1       GET /reports/annual                      10.0.0.7         01M5R1GN3RD59QX94CBQH28ENW
-1.2s     queued   -               -       GET /reports/monthly                     10.0.0.12        01M5R1GN3RD59QX94CBQH28ENX
-0.8s     running  wsgi streaming  0       GET /events                              10.0.0.3         01M5R1GN3RD59QX94CBQH28ENY
+$ muructl requests shop --list --limit 4
+AGE     PHASE     KIND   WORKER   THREAD   QUEUED   STATUS   HEAD   BYTES   ROUTE   REQUEST                CLIENT      REQUEST-ID
+1m02s   waiting   wsgi   1        3        0.2ms    -        -      -       /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
+31.0s   waiting   asgi   0        -        0.2ms    -        -      -       /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
+4.1s    sending   wsgi   1        0        1.31s    200      85ms   812kB   /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
+1.2s    queued    -      -        -        -        -        -      -       /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
 ```
+
+| Column | Meaning |
+| --- | --- |
+| `PHASE` | `queued` for a worker, `waiting` for the response head, `sending` the body, or `sending-file` when the edge sends it from a file the application handed it |
+| `WORKER`, `THREAD` | The worker that has the request, and which of its application threads the request is on, by the number the [access log's record](logging.md#the-json-line) has for it. `-` for a request that is queued, for one on an event loop, and for the first fifth of a second or so on a thread |
+| `QUEUED` | How long it waited for a worker |
+| `STATUS`, `HEAD` | The response's status, and how long after the worker took the request its head arrived |
+| `BYTES` | How much of the body has been sent |
+| `ROUTE` | The path of the route that took it, as it is configured, and `-` for an application that is served without a route, as under a development run |
+
+A `MOUNT` and a `CLASS` column show when a request in the list is on a
+named mount or has a client class other than `default`. The target has as
+much of the query string as [the access log's
+records](logging.md#the-query-string) keep.
+
+`--detail` with `--list` also asks each worker what it knows of its
+requests. A worker answers without the GIL, so one whose threads are stuck
+in an extension answers too, and one that does not answer within a second
+leaves its columns empty:
+
+```console
+$ muructl requests shop --list --detail --limit 4
+AGE     PHASE     KIND   WORKER   THREAD   QUEUED   STATUS   HEAD   BYTES   NATIVE   APPLICATION   BLOCKED   SYNC-THREADS   TIMEOUT     ROUTE   REQUEST                CLIENT      REQUEST-ID
+1m02s   waiting   wsgi   1        3        0.2ms    -        -      -       48213    call          -         -              timed-out   /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
+31.0s   waiting   asgi   0        -        0.2ms    -        -      -       -        -             -         140213         -           /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
+4.1s    sending   wsgi   1        0        1.31s    200      85ms   812kB   48209    iteration     output    -              -           /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
+1.2s    queued    -      -        -        -        -        -      -       -        -             -         -              -           /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
+```
+
+| Column | Meaning |
+| --- | --- |
+| `NATIVE` | The native ID of the request's thread, as `top -H` and `py-spy` show it |
+| `APPLICATION` | How far a WSGI application is: in the `call`, in the `iteration` of its response, or in its response's `close`. `-` while the thread waits for the GIL before the call, and for an ASGI application |
+| `BLOCKED` | What the thread waits for in Muru: `input`, more of the request body from the client, or `output`, the client taking more of the response |
+| `SYNC-THREADS` | The Python identifiers of the threads that run synchronous code for a request on the event loop |
+| `TIMEOUT` | `timed-out` once the soft timeout has interrupted it, `exempt` when the timeouts do not apply to it, and `abandoned` when the worker has given it up and the client has its answer |
 
 A request's kind is what the edge can tell of it as of now: `wsgi` or
 `asgi` by the side of the worker it was sent to, `wsgi streaming` or
@@ -305,7 +336,7 @@ keep a table of them and show a request while it runs or waits:
 
 | Field | Meaning |
 | --- | --- |
-| `in_flight` | The requests that are new to the reader and those that changed, such as from queued to running, each whole as an `InFlightRequest`, the message `muructl requests --list` reads. `age_ms` is the age when the batch was made, and a request that only grew older is not sent again |
+| `in_flight` | The requests that are new to the reader and those that changed, each whole as an `InFlightRequest`, the message `muructl requests --list` reads. A request changes when a worker takes it, when the thread it is on becomes known or is another one, when it is handed to the event loop or back, and when its response head arrives. `age_ms` and `bytes` are as they were when the batch was made, and a request in which only they grew is not sent again |
 | `in_flight_left` | Those to take out of the table, each with its `request_id`, and `finished`, which is false for one that is in flight still and no longer passes the filters |
 | `in_flight_waiting` | How many more there are to tell of, when a batch has no room for them. The next batches have them |
 | `in_flight_min_age_ms` | The age from which a request is told of, as it is in force |
@@ -329,7 +360,24 @@ For each batch, empty the table if `in_flight_reset` is set, take out
 
 A request in flight has its `host`, `virtual_host` and `client_class`, and
 `app_path`, the path the application sees when that is not the one the
-client asked for.
+client asked for. These fields say where it is:
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | `queued`, `waiting for head` or `sending body` |
+| `queue_ms` | How long it waited for a worker, as `queue_ms` of its record will have it. Not set while it is queued |
+| `dispatched_unix_ms` | When a worker took it. Not set while it is queued |
+| `thread` | The application thread it is on, by the number `thread` of its record has. Not set, which is not the same as thread 0, while the request is queued, while it is on an event loop, and until its worker has said |
+| `status`, `app_ms` | The response's status, and how long after `dispatched_unix_ms` its head arrived. Not set before that |
+| `bytes`, `sent_by_edge` | How much of the body has been sent, and whether the edge sends it from a file |
+| `mount`, `route_path` | The mount, and the path of the route that took the request, empty for one served without a route |
+
+A worker says which thread a request is on once it has been there for 200
+to 225 ms, also when the request holds the GIL or waits for it, and with
+the response head for one that is quicker. A reader has it with the batch
+after that, so about half a second after the thread took the request at
+the latest. A request that the application hands to the event loop has no
+`thread` from then on, while its record keeps the thread it began on.
 
 ## Stacks
 

@@ -1260,11 +1260,12 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "websockets",
-            description: "The WebSockets open now: counts by endpoint, or each one with list.",
+            description: "The WebSockets open now: counts by endpoint, or each one with list, and with detail too the threads of its worker that run synchronous code for it.",
             changes: false,
             properties: json!({
                 "app": {"type": "string"},
                 "list": {"type": "boolean"},
+                "detail": {"type": "boolean"},
             }),
             required: &[],
             command: |arguments| {
@@ -1273,6 +1274,10 @@ fn specs() -> Vec<Spec> {
 
                 if flag(arguments, "list") {
                     command.push("--list".to_owned());
+
+                    if flag(arguments, "detail") {
+                        command.push("--detail".to_owned());
+                    }
                 }
 
                 Ok(command)
@@ -1280,11 +1285,12 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "requests",
-            description: "The requests in flight now: counts by worker group of those queued, holding a thread or on an event loop, with the oldest of each, or each request with list.",
+            description: "The requests in flight now: counts by worker group of those queued, holding a thread or on an event loop, with the oldest of each, or each request with list, and with detail too what its worker says of it: its thread, how far its application is and what it waits for.",
             changes: false,
             properties: json!({
                 "app": {"type": "string"},
                 "list": {"type": "boolean"},
+                "detail": {"type": "boolean"},
             }),
             required: &[],
             command: |arguments| {
@@ -1293,6 +1299,10 @@ fn specs() -> Vec<Spec> {
 
                 if flag(arguments, "list") {
                     command.push("--list".to_owned());
+
+                    if flag(arguments, "detail") {
+                        command.push("--detail".to_owned());
+                    }
                 }
 
                 Ok(command)

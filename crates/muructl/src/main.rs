@@ -8658,6 +8658,16 @@ mod tests {
                 kind: "wsgi".to_owned(),
                 worker,
                 side: muru_edge::access::Side::Threads,
+                mount: "default".to_owned(),
+                route: "/".to_owned(),
+                phase: "waiting for head",
+                queue: None,
+                dispatched: None,
+                thread: None,
+                status: None,
+                application: None,
+                bytes: 0,
+                sent_by_edge: false,
             };
         let requests = [
             live("A", "default", Some(1)),

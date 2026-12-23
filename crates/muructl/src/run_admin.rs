@@ -1736,6 +1736,23 @@ pub async fn reopen_access_log(access_log: Arc<AccessLog>) -> std::io::Result<()
 }
 
 impl Service {
+    /// What the run's workers say of the requests they have (section
+    /// 11.7); nothing when they cannot be asked.
+    async fn bookkeeping(&self, app: String, release: String) -> Vec<WorkerReply> {
+        if app != self.state.app || release != self.state.release_id() {
+            return Vec::new();
+        }
+
+        self.state
+            .ask(
+                muru_controller::in_worker::OPERATION,
+                None,
+                muru_controller::in_worker::arguments(),
+            )
+            .await
+            .unwrap_or_default()
+    }
+
     /// What a command on the log files gets from a development run.
     fn no_log_files(&self) -> Status {
         Status::failed_precondition(format!(
@@ -2446,38 +2463,16 @@ impl Admin for Service {
             &request.app,
             request.limit as usize,
         );
-        Ok(Response::new(pb::WebSocketList {
-            open: report.open,
-            endpoints: report
-                .endpoints
-                .into_iter()
-                .map(|endpoint| pb::WebSocketEndpoint {
-                    app: endpoint.app,
-                    pattern: endpoint.pattern,
-                    open: endpoint.open,
-                })
-                .collect(),
-            sockets: report
-                .sockets
-                .into_iter()
-                .map(|socket| pb::OpenWebSocket {
-                    request_id: socket.request_id,
-                    client: socket.client,
-                    app: socket.app,
-                    release: socket.release,
-                    host: socket.host,
-                    group: socket.group,
-                    mount: socket.mount,
-                    path: socket.path,
-                    worker: socket.worker,
-                    opened_unix_ms: socket.opened_unix_ms,
-                    received: socket.received,
-                    sent: socket.sent,
-                    received_bytes: socket.received_bytes,
-                    sent_bytes: socket.sent_bytes,
-                })
-                .collect(),
-        }))
+        let mut list = muru_edge::endpoints::admin_list(report);
+
+        if request.detail {
+            muru_controller::in_worker::of_websockets(&mut list, |app, release| {
+                self.bookkeeping(app, release)
+            })
+            .await;
+        }
+
+        Ok(Response::new(list))
     }
 
     async fn list_requests(
@@ -2491,7 +2486,16 @@ impl Admin for Service {
             &request.app,
             request.limit as usize,
         );
-        Ok(Response::new(muru_edge::requests::admin_list(report)))
+        let mut list = muru_edge::requests::admin_list(report);
+
+        if request.detail {
+            muru_controller::in_worker::of_requests(&mut list, |app, release| {
+                self.bookkeeping(app, release)
+            })
+            .await;
+        }
+
+        Ok(Response::new(list))
     }
 
     async fn get_request(

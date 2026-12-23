@@ -15,7 +15,7 @@
 //! the GIL, the garbage collections that ran meanwhile, and its waits
 //! for the event loop.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use muru_proto::clock::{crossing, monotonic_ns};
@@ -66,6 +66,22 @@ pub struct Timing {
     /// The application thread that ran the request, by its index among
     /// the worker's (issue 1408); `NO_THREAD` until one has.
     thread: AtomicU32,
+    /// How far its WSGI application is, as an `AppPhase` (section 11.7);
+    /// 0 while none runs.
+    phase: AtomicU8,
+}
+
+/// How far a request's WSGI application is, for inspection (section
+/// 11.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AppPhase {
+    /// The application has been called and has not returned.
+    Call = 1,
+    /// Its response is being iterated.
+    Iteration = 2,
+    /// Its response's `close()` runs.
+    Close = 3,
 }
 
 /// What `Timing::thread` holds when no application thread ran the
@@ -101,6 +117,23 @@ impl Timing {
             loop_wait: AtomicU64::new(0),
             gc_before: gc_nanos(),
             thread: AtomicU32::new(NO_THREAD),
+            phase: AtomicU8::new(0),
+        }
+    }
+
+    /// The request's WSGI application is in this phase now.
+    pub fn enter(&self, phase: AppPhase) {
+        self.phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    /// The phase the request's WSGI application is in, as inspection
+    /// names it; none while no WSGI application runs.
+    pub fn phase(&self) -> Option<&'static str> {
+        match self.phase.load(Ordering::Relaxed) {
+            1 => Some("call"),
+            2 => Some("iteration"),
+            3 => Some("close"),
+            _ => None,
         }
     }
 
@@ -160,6 +193,11 @@ impl Timing {
     /// is on its way, or http.response.start was sent.
     pub fn head(&self) {
         Self::mark(&self.head, monotonic_ns());
+    }
+
+    /// Whether the application has produced the response head.
+    pub fn head_produced(&self) -> bool {
+        self.head.load(Ordering::Relaxed) != 0
     }
 
     /// The request's thread, or the event loop on its behalf, waited
@@ -288,6 +326,25 @@ mod tests {
         let mut head = pb::ResponseHead::default();
         timing.fill(&mut head);
         head
+    }
+
+    #[test]
+    fn a_request_is_in_a_phase_of_its_application_once_it_is_called() {
+        let timing = Timing::decoded_at(0, 1_000_000);
+        assert_eq!(timing.phase(), None);
+        assert!(!timing.head_produced());
+
+        for (phase, name) in [
+            (AppPhase::Call, "call"),
+            (AppPhase::Iteration, "iteration"),
+            (AppPhase::Close, "close"),
+        ] {
+            timing.enter(phase);
+            assert_eq!(timing.phase(), Some(name));
+        }
+
+        timing.head();
+        assert!(timing.head_produced());
     }
 
     #[test]

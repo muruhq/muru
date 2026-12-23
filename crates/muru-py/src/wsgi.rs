@@ -27,7 +27,8 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
 use crate::handoff::{Handoff, WsgiToAsgi};
-use crate::pool::{Interrupt, Shared};
+use crate::pool::{Interrupt, Shared, Wait};
+use crate::timing::AppPhase;
 
 /// SERVER_SOFTWARE: Muru's name and version, the version in the form
 /// PyPI gives it (0.1.0a10 for Cargo's 0.1.0-alpha.10), so it matches
@@ -119,6 +120,14 @@ pub enum Outgoing {
         /// Held now, rather than let go.
         held: bool,
     },
+    /// The application thread the request has been on for a while, by its
+    /// index among the worker's (section 5.5, issue 510): the edge is told
+    /// with a THREAD frame, unless the response head has gone, which says
+    /// it too.
+    Thread {
+        /// The thread's index, as the access record has it.
+        index: u32,
+    },
     /// The request is over: the application returned and its iterable was
     /// closed. Sent explicitly, because the `start_response` object that
     /// also holds a sender can outlive the request when a framework keeps
@@ -144,7 +153,7 @@ impl Sink {
             Err(TrySendError::Full(item)) => {
                 let tx = &self.tx;
                 let interrupt = &self.interrupt;
-                py.detach(|| match interrupt.block_on(tx.send(item)) {
+                py.detach(|| match interrupt.block_on(Wait::Output, tx.send(item)) {
                     Some(sent) => sent.is_ok(),
                     None => true,
                 })
@@ -643,7 +652,7 @@ impl InputState {
         {
             let interrupt = &self.interrupt;
             py.detach(|| {
-                let _ = interrupt.block_on(tx.send(item));
+                let _ = interrupt.block_on(Wait::Output, tx.send(item));
             });
         }
 
@@ -652,7 +661,7 @@ impl InputState {
             Err(TryRecvError::Empty) => {
                 let rx = &mut self.rx;
                 let interrupt = &self.interrupt;
-                py.detach(|| interrupt.block_on(rx.recv()).flatten())
+                py.detach(|| interrupt.block_on(Wait::Input, rx.recv()).flatten())
             }
             Err(TryRecvError::Disconnected) => None,
         };
@@ -1344,6 +1353,7 @@ fn run_app<'py>(
 
     if let Some(timing) = &start_response.get().timing {
         timing.called();
+        timing.enter(AppPhase::Call);
     }
 
     let result = app.bind(py).call1((environ, start_response))?;
@@ -1370,6 +1380,16 @@ fn run_app<'py>(
 
     let cancelled = handoff.cancelled.as_ref();
 
+    // Section 11.7: how far the application is, for a request in flight
+    // that is looked at.
+
+    let enter = |phase| {
+        if let Some(timing) = &start_response.get().timing {
+            timing.enter(phase);
+        }
+    };
+    enter(AppPhase::Iteration);
+
     // Section 6.5: a file the edge can send itself goes by descriptor;
     // anything else is iterated.
 
@@ -1382,11 +1402,14 @@ fn run_app<'py>(
     // An error from close() is reported but does not fail a response that
     // has been fully produced.
 
-    if let Ok(close) = result.getattr(intern!(py, "close"))
-        && let Err(error) = close.call0()
-    {
-        report(py, &error, "the response's close() raised an exception");
+    if let Ok(close) = result.getattr(intern!(py, "close")) {
+        enter(AppPhase::Close);
+
+        if let Err(error) = close.call0() {
+            report(py, &error, "the response's close() raised an exception");
+        }
     }
+
     outcome
 }
 

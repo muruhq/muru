@@ -2981,38 +2981,16 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable(STOPPING))?
             .map_err(|error| Status::unavailable(error.to_string()))?;
-        Ok(Response::new(pb::WebSocketList {
-            open: report.open,
-            endpoints: report
-                .endpoints
-                .into_iter()
-                .map(|endpoint| pb::WebSocketEndpoint {
-                    app: endpoint.app,
-                    pattern: endpoint.pattern,
-                    open: endpoint.open,
-                })
-                .collect(),
-            sockets: report
-                .sockets
-                .into_iter()
-                .map(|socket| pb::OpenWebSocket {
-                    request_id: socket.request_id,
-                    client: socket.client,
-                    app: socket.app,
-                    release: socket.release,
-                    host: socket.host,
-                    group: socket.group,
-                    mount: socket.mount,
-                    path: socket.path,
-                    worker: socket.worker,
-                    opened_unix_ms: socket.opened_unix_ms,
-                    received: socket.received,
-                    sent: socket.sent,
-                    received_bytes: socket.received_bytes,
-                    sent_bytes: socket.sent_bytes,
-                })
-                .collect(),
-        }))
+        let mut list = muru_edge::endpoints::admin_list(report);
+
+        if request.detail {
+            crate::in_worker::of_websockets(&mut list, |app, release| {
+                self.bookkeeping(app, release)
+            })
+            .await;
+        }
+
+        Ok(Response::new(list))
     }
 
     async fn get_request(
@@ -3043,7 +3021,14 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable(STOPPING))?
             .map_err(|error| Status::unavailable(error.to_string()))?;
-        Ok(Response::new(muru_edge::requests::admin_list(report)))
+        let mut list = muru_edge::requests::admin_list(report);
+
+        if request.detail {
+            crate::in_worker::of_requests(&mut list, |app, release| self.bookkeeping(app, release))
+                .await;
+        }
+
+        Ok(Response::new(list))
     }
 
     type WatchRequestsStream = RequestBatches;
@@ -7109,6 +7094,30 @@ impl Service {
             &format!("{what} despite the freeze set by overlay {by}"),
         );
         Ok(())
+    }
+
+    /// What the workers of a release say of the requests they have
+    /// (section 11.7); nothing for one that cannot be asked.
+    async fn bookkeeping(&self, app: String, release: String) -> Vec<crate::host::WorkerReply> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let sent = self
+            .handle
+            .commands
+            .send(Command::Debug {
+                app,
+                id: release,
+                op: crate::in_worker::OPERATION.to_owned(),
+                worker: None,
+                args: crate::in_worker::arguments(),
+                done: done_tx,
+            })
+            .await;
+
+        if sent.is_err() {
+            return Vec::new();
+        }
+
+        done_rx.await.ok().and_then(Result::ok).unwrap_or_default()
     }
 
     fn current_release(&self, app: &str, release: &str) -> Result<String, Status> {

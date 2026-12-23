@@ -1494,6 +1494,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
         totals: true,
+        threads: true,
         ..Default::default()
     };
     frame::write(&mut writer, kind::HELLO, 0, hello.encode_to_vec().into()).await?;
@@ -1880,6 +1881,9 @@ pub struct Context<'a> {
     /// joins SCRIPT_NAME before the mount's path, or for an upstream is
     /// taken off the path and sent in X-Forwarded-Prefix.
     pub stripped: String,
+    /// The path of the route that took the request, for the listing of
+    /// the requests in flight (section 11.7); empty when no route did.
+    pub route: Arc<str>,
     /// The file hints by path the upstream or managed server may give
     /// (section 4.9), which the edge opens; a worker opens its own.
     pub sendfile: Arc<Sendfile>,
@@ -1988,6 +1992,7 @@ impl<'a> Context<'a> {
             mount: String::new(),
             mount_path: String::new(),
             stripped: String::new(),
+            route: Arc::default(),
             sendfile: Arc::default(),
             precompressed: Vec::new(),
             grpc_web: Arc::default(),
@@ -2244,6 +2249,7 @@ impl Recording {
             } else {
                 context.mount.clone()
             },
+            route: Arc::clone(&context.route),
             snapshot: context.snapshot,
             method: parts.method.as_str().to_owned(),
             target: context.client_target.clone().unwrap_or_else(|| {
@@ -2956,6 +2962,11 @@ async fn handle_inner(
         let (back, mut reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
             recording.queued(queued);
+
+            if retried {
+                recording.in_flight.queued_again();
+            }
+
             let mut opening = false;
 
             let acquired = tokio::time::timeout(
@@ -3048,7 +3059,9 @@ async fn handle_inner(
             let Conn { reader, mut writer } = conn;
             recording.record.worker = Some(number);
             recording.record.retried = retried;
-            recording.in_flight.dispatched(number, on_loop);
+            recording
+                .in_flight
+                .dispatched(number, on_loop, recording.record.queue);
 
             // Section 5.6: a worker that takes websocket scopes gets the
             // upgrade as one, with no body; any other worker sees an ordinary
@@ -3227,6 +3240,13 @@ async fn handle_inner(
                     let hold = pb::Hold::decode(next.payload).unwrap_or_default();
                     deadline = held_deadline(deadline, &mut held, hold.held, Instant::now());
                 }
+
+                // Section 5.5 (issue 510): the request has been on this
+                // thread for a while, which its listing says.
+                Ok(Some(next)) if next.kind == kind::THREAD => {
+                    let on = pb::OnThread::decode(next.payload).unwrap_or_default();
+                    failing.note_in_flight(|in_flight| in_flight.on_thread(on.thread));
+                }
                 Ok(Some(next)) if next.kind == kind::DETACH => {
                     // Section 6.14: the request was handed across in the
                     // worker, so it counts on the other side now.
@@ -3399,6 +3419,11 @@ async fn handle_inner(
             Duration::from_secs_f64(head.import_wait_ms.max(0.0) / 1000.0),
         );
         recording.record.status = u16::try_from(head.status).unwrap_or(500);
+        recording.in_flight.responding(
+            recording.record.status,
+            recording.record.application,
+            head.thread,
+        );
 
         // Section 11.7: a response flushed as it goes streams, for as long
         // as it needs to, which the listing says.
@@ -3901,6 +3926,9 @@ async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Du
 
             // Nor is anything made of what its request waited for.
             Ok(Ok(Some(next))) if next.kind == kind::TOTALS => {}
+
+            // Nor of the thread it is on.
+            Ok(Ok(Some(next))) if next.kind == kind::THREAD => {}
             Ok(Ok(Some(next))) if carries_body(&next, &mut reader) && !next.is_end() => {}
             Ok(Ok(Some(next))) if next.kind == kind::BODY || next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -4431,6 +4459,15 @@ struct FileRange {
 }
 
 impl BodyState {
+    /// Another `len` bytes of the body are on their way to the client.
+    fn count(&mut self, len: usize) {
+        self.bytes += len as u64;
+
+        if let Some(recording) = &self.recording {
+            recording.in_flight.sent(self.bytes);
+        }
+    }
+
     fn finish(&mut self, intact: bool) {
         let reader = self.reader.take();
         self.back.give_reader(if intact { reader } else { None });
@@ -4536,10 +4573,10 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
 
             match read_range(range).await {
                 Ok(Some(chunk)) => {
-                    state.bytes += chunk.len() as u64;
+                    let ended = (range.remaining == 0).then_some(range.last);
+                    state.count(chunk.len());
 
-                    if range.remaining == 0 {
-                        let last = range.last;
+                    if let Some(last) = ended {
                         state.file = None;
 
                         if last {
@@ -4594,7 +4631,7 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             // last piece.
 
             let remaining = piece.remaining - chunk.len();
-            state.bytes += chunk.len() as u64;
+            state.count(chunk.len());
             state.piece = (remaining > 0).then_some(Piece { remaining, ..piece });
 
             if remaining == 0 && piece.last {
@@ -4655,8 +4692,11 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
 
                 continue;
             }
+
+            // A worker says no thread after the head, which carries it.
+            Ok(Some(next)) if next.kind == kind::THREAD => continue,
             Ok(Some(next)) if next.kind == kind::BODY => {
-                state.bytes += next.payload.len() as u64;
+                state.count(next.payload.len());
 
                 if next.is_end() {
                     state.end().await;
@@ -4679,6 +4719,11 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                         state,
                     ));
                 };
+
+                if let Some(recording) = &state.recording {
+                    recording.in_flight.sent_by_edge();
+                }
+
                 state.file = Some(FileRange {
                     file: Some(std::fs::File::from(fd)),
                     offset: hint.offset,

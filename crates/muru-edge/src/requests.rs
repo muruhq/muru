@@ -117,6 +117,18 @@ fn message(request: LiveRequest) -> pb::InFlightRequest {
         virtual_host: request.virtual_host,
         client_class: request.client_class,
         app_path: request.app_path.unwrap_or_default(),
+        mount: request.mount,
+        route_path: request.route,
+        phase: request.phase.to_owned(),
+        queue_ms: request.queue.map(fractional),
+        dispatched_unix_ms: request
+            .dispatched
+            .map(|at| at.duration_since(UNIX_EPOCH).map_or(0, millis)),
+        thread: request.thread,
+        status: request.status.map(u32::from),
+        app_ms: request.application.map(fractional),
+        bytes: request.bytes,
+        sent_by_edge: request.sent_by_edge,
     }
 }
 
@@ -145,6 +157,17 @@ fn admin_request(request: pb::InFlightRequest, marked: Vec<String>) -> admin::In
         client_class: request.client_class,
         app_path: request.app_path,
         marked,
+        mount: request.mount,
+        route_path: request.route_path,
+        phase: request.phase,
+        queue_ms: request.queue_ms,
+        dispatched_unix_ms: request.dispatched_unix_ms,
+        thread: request.thread,
+        status: request.status,
+        app_ms: request.app_ms,
+        bytes: request.bytes,
+        sent_by_edge: request.sent_by_edge,
+        in_worker: None,
     }
 }
 
@@ -183,6 +206,11 @@ fn clamp(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-fn millis(duration: std::time::Duration) -> u64 {
+/// Milliseconds with their fraction, as the access record has a time.
+fn fractional(duration: std::time::Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+pub(crate) fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }

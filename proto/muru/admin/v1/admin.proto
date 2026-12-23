@@ -649,6 +649,7 @@ message ServiceBrief {
 message ListWebSocketsRequest {
   string app = 1;                   // only this application's; all when empty
   uint32 limit = 2;                 // sockets listed, the longest open first; 0 for none
+  bool detail = 3;                  // ask the workers about the sockets listed too, for a second or so at most
 }
 
 message WebSocketList {
@@ -680,6 +681,10 @@ message OpenWebSocket {
   uint64 sent = 12;                 // messages to the client
   uint64 received_bytes = 13;
   uint64 sent_bytes = 14;
+  optional uint64 received_ago_ms = 15; // since the last message from the client; absent before the first
+  optional uint64 sent_ago_ms = 16; // since the last message to the client; absent before the first
+  string route_path = 17;           // the path of the route that took its handshake, as configured
+  InWorker in_worker = 18;          // from ListWebSockets with detail, as InFlightRequest.in_worker
 }
 
 message GetRequestRequest {
@@ -718,7 +723,7 @@ message RequestBatch {
   uint64 finished = 8;              // the requests of the interval counted before any_of, all_of and none_of, which matched counts after
   repeated MarkCount marked = 9;    // how many of the matched requests each entry of mark matches, in the order given
   repeated UnresolvedFilter unresolved = 10; // the entries that name a filter which is not defined now
-  repeated InFlightRequest in_flight = 11; // with in_flight_limit set, the requests in flight that are new to the reader and those that changed since it was told of them, each whole, in the order they arrived. An age is not a change. A reader keeps them by request_id, and takes in_flight_left out before it puts these in
+  repeated InFlightRequest in_flight = 11; // with in_flight_limit set, the requests in flight that are new to the reader and those that changed since it was told of them, each whole, in the order they arrived. A worker taking it, the thread it is on becoming known or changing, and its response head arriving are changes; an age and the bytes sent are not. A reader keeps them by request_id, and takes in_flight_left out before it puts these in
   repeated InFlightLeft in_flight_left = 12; // those the reader was told of that are to be taken out
   uint32 in_flight_waiting = 13;    // how many more there are to tell of, which later batches have
   uint32 in_flight_min_age_ms = 14; // the age in force; 0 without in_flight_limit
@@ -1032,6 +1037,7 @@ message PanelRow {
 message ListRequestsRequest {
   string app = 1;                   // only this application's; all when empty
   uint32 limit = 2;                 // requests listed, the oldest first; 0 for none
+  bool detail = 3;                  // ask the workers about the requests listed too, for a second or so at most
 }
 
 // The requests in flight: counted by worker group, since
@@ -1078,6 +1084,32 @@ message InFlightRequest {
   string client_class = 15;
   string app_path = 16;             // the path the application sees, when it is not the one the client asked for; empty otherwise
   repeated string marked = 17;      // from WatchRequests: the entries of mark it matches so far
+  string mount = 18;                // the mount, default or a named mount's name; empty for a request to an upstream or a managed server
+  string route_path = 19;           // the path of the route that took it, as configured; empty when no route did
+  string phase = 20;                // queued, waiting for head, or sending body once the response head has arrived
+  optional double queue_ms = 21;    // how long it waited for a worker, as in the access record; absent while it is queued
+  optional uint64 dispatched_unix_ms = 22;// when it was given to its worker or managed server; absent while it is queued
+  optional uint32 thread = 23;      // the application thread it is on, by its index among its worker's, as in the access record. Absent, which is not 0, while it is queued, while it is on an event loop, and until its worker has said: from its response head, or once it has been on the thread for about 200 ms
+  optional uint32 status = 24;      // the response's status; absent until its head has arrived
+  optional double app_ms = 25;      // from its dispatch until the response head arrived, as in the access record; absent until it has
+  uint64 bytes = 26;                // bytes of the response's body sent so far. Like an age it is not a change WatchRequests tells of
+  bool sent_by_edge = 27;           // the edge sends the body from a file the application handed it
+  InWorker in_worker = 28;          // from ListRequests with detail: what its worker says of it; absent when the worker did not answer or no longer has it
+}
+
+// What a worker says of a request it has, which it answers without the
+// interpreter, so one stuck in code that never lets go of the GIL is
+// answered for too.
+message InWorker {
+  optional uint32 thread = 1;       // as InFlightRequest.thread, and known as soon as a thread takes the request
+  optional uint64 thread_ident = 2; // that thread's Python identifier, as threading.get_ident() gives it
+  optional uint64 native_thread = 3; // and its native one, as threading.get_native_id() does
+  repeated uint64 sync_threads = 4; // the Python identifiers of the threads running synchronous code for a request on the event loop
+  string app_phase = 5;             // how far a WSGI application is: call, iteration or close; empty before the call and for an ASGI application
+  string blocked_on = 6;            // what its thread waits for in the worker: input for more of the request body, output for the client to take more of the response; empty for neither
+  bool timed_out = 7;               // the soft timeout has fired for it
+  bool exempt = 8;                  // the timeouts do not apply to it: it streams, is a WebSocket or is held by a debugger
+  bool abandoned = 9;               // the worker gave it up, and the client has been answered
 }
 
 message ListAppsRequest {}

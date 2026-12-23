@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -349,20 +350,23 @@ def test_a_reader_keeps_the_requests_in_flight_from_what_changes(tmp_path: Path)
         thread.start()
         threads.append(thread)
 
+    def brief(of: Callable[[str], object]) -> tuple[object, ...]:
+        return tuple(of(name) for name in ("target", "phase", "worker", "route_path", "mount"))
+
     def listed() -> dict[str, tuple[object, ...]]:
         """What `muructl requests` has, past the age the reader is told
         of a request at."""
 
         answer = json.loads(daemon.muructl("requests", "--list", "--json").stdout)
         return {
-            request["request_id"]: (request["target"], request["state"], request["worker"])
+            request["request_id"]: brief(request.__getitem__)
             for request in answer["requests"]
             if request["age_ms"] >= 300
         }
 
     def kept() -> dict[str, tuple[object, ...]]:
         return {
-            request_id: (request.target, request.state, request.worker)
+            request_id: brief(partial(getattr, request))
             for request_id, request in every.table.items()
         }
 
@@ -397,6 +401,7 @@ def test_a_reader_keeps_the_requests_in_flight_from_what_changes(tmp_path: Path)
         assert sorted(states) == ["queued"] * 3 + ["running"] * 2
         request = next(iter(every.table.values()))
         assert (request.app, request.client_class) == ("shop", "default") and request.host
+        assert (request.route_path, request.mount) == ("", "default")
 
         wait_for(lambda: len(some.table) == 4)
         assert "/quiet?seconds=2" not in some.targets()
