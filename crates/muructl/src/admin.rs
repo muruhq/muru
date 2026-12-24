@@ -3293,7 +3293,7 @@ fn print_memory(response: &pb::DebugResponse) {
                     idle.iter().zip(&busy).map(|(a, b)| a + b).collect()
                 })
                 .unwrap_or_default();
-            let p95 = signal_p95_ms(&pauses).map_or("-".to_owned(), |ms| {
+            let p95 = muru_controller::scaling::p95_ms(&pauses).map_or("-".to_owned(), |ms| {
                 muru_controller::scaling::describe_p95(
                     ms,
                     muru_controller::scaling::SIGNAL_LARGEST_MS,
@@ -3598,26 +3598,6 @@ async fn ask(
 }
 
 /// A worker's answer as JSON, when it answered.
-/// The 95th percentile of a worker's cumulative histogram over the
-/// signal bounds, in milliseconds: the bound holding 95 percent of the
-/// observations, infinity past the last, or none without any.
-fn signal_p95_ms(counts: &[u64]) -> Option<f64> {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
-    let total = *counts.last()?;
-
-    if total == 0 || counts.len() != bounds.len() + 1 {
-        return None;
-    }
-
-    let target = total as f64 * 0.95;
-    let index = counts.iter().position(|count| *count as f64 >= target)?;
-    Some(
-        bounds
-            .get(index)
-            .map_or(f64::INFINITY, |bound| *bound as f64 / 1000.0),
-    )
-}
-
 fn parse_result(answer: &pb::WorkerDebug) -> Option<serde_json::Value> {
     if !answer.ok {
         return None;

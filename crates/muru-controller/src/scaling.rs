@@ -366,9 +366,10 @@ fn mean(values: &[f64]) -> Option<f64> {
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
-/// Add one worker's histogram growth to a group's.
+/// Add one worker's histogram growth to a group's. Counts over other
+/// bounds than the group's so far cannot be added to them.
 fn add_growth(sum: &mut Vec<u64>, now: &[u64], then: &[u64]) {
-    if now.len() != then.len() {
+    if now.len() != then.len() || !(sum.is_empty() || sum.len() == now.len()) {
         return;
     }
 
@@ -382,8 +383,8 @@ fn add_growth(sum: &mut Vec<u64>, now: &[u64], then: &[u64]) {
 /// The 95th percentile of a histogram over the signal bounds, in
 /// milliseconds: the bound of the first count holding 95 percent of all,
 /// infinity for what lies beyond the last, or none without observations.
-fn p95_ms(counts: &[u64]) -> Option<f64> {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
+pub fn p95_ms(counts: &[u64]) -> Option<f64> {
+    let bounds = muru_proto::worker::v1::signal_bounds(counts)?;
     let total = *counts.last()?;
 
     if total == 0 {
@@ -3516,11 +3517,11 @@ mod tests {
         // a thread within a millisecond and ten waited up to half a
         // second, so the 95th percentile is the half second.
 
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
         let mut before = worker(1, 0, zeros.clone(), true);
-        before.handoff_wait = vec![5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+        before.handoff_wait = vec![5; 16];
         let mut after = worker(1, 0, zeros.clone(), true);
-        after.handoff_wait = vec![5, 5, 15, 15, 15, 15, 15, 25, 25, 25, 25];
+        after.handoff_wait = vec![5, 5, 5, 15, 15, 15, 15, 15, 15, 15, 15, 25, 25, 25, 25, 25];
         let signals = WorkerSignals::between(
             &[before.clone()],
             &[after],
@@ -3544,7 +3545,7 @@ mod tests {
 
     #[test]
     fn the_gc_share_is_the_time_collecting_over_the_wall_time() {
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
         let generation = |nanos: u64| crate::host::GcGeneration {
             generation: "2".to_owned(),
             collections: 1,
@@ -3571,7 +3572,7 @@ mod tests {
 
     #[test]
     fn worker_signals_are_the_growth_between_two_reports() {
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
 
         // Two workers over ten seconds: one used 9 s of CPU, the other 7 s;
         // 100 GIL waits arrived, 96 of them within 5 ms.
@@ -3584,7 +3585,9 @@ mod tests {
             worker(
                 1,
                 10_000,
-                vec![0, 0, 50, 96, 96, 100, 100, 100, 100, 100, 100],
+                vec![
+                    0, 0, 0, 50, 60, 96, 96, 96, 100, 100, 100, 100, 100, 100, 100, 100,
+                ],
                 true,
             ),
             crate::host::WorkerStatus {
@@ -3635,7 +3638,7 @@ mod tests {
         // The same contention with a shorter interval, and a longer one.
 
         assert_eq!(bottleneck(1.0, Some(2.0)), "none");
-        assert_eq!(bottleneck(5.0, Some(2.0)), "gil");
+        assert_eq!(bottleneck(2.5, Some(2.0)), "gil");
         assert_eq!(bottleneck(10.0, Some(20.0)), "none");
         assert_eq!(bottleneck(50.0, Some(20.0)), "gil");
 
@@ -3814,7 +3817,7 @@ mod tests {
 
     #[test]
     fn the_objects_young_collections_free_are_averaged_over_them() {
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
         let generation = |name: &str, collections: u64, collected: u64| crate::host::GcGeneration {
             generation: name.to_owned(),
             collections,
@@ -3859,9 +3862,15 @@ mod tests {
         // Past the last of the signal bounds is infinity, which the
         // diagnosis still counts as over every threshold.
 
-        let mut counts = vec![0; 11];
-        counts[10] = 20;
+        let mut counts = vec![0; 16];
+        counts[15] = 20;
         assert_eq!(p95_ms(&counts), Some(f64::INFINITY));
+
+        // Counts over the bounds before issue 1406 are read by those,
+        // and of no known shape not at all.
+
+        assert_eq!(p95_ms(&[0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9]), Some(10.0));
+        assert_eq!(p95_ms(&[0, 0, 0, 0, 9]), None);
     }
 
     #[test]

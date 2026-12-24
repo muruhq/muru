@@ -331,7 +331,7 @@ mod tests {
         histogram.record(Duration::from_micros(50));
         histogram.record(Duration::from_millis(3));
         histogram.record(Duration::from_secs(60));
-        assert_eq!(histogram.cumulative(), "[1,1,1,2,2,2,2,2,2,2,3]");
+        assert_eq!(histogram.cumulative(), "[1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,3]");
         assert_eq!(histogram.sum_us(), 50 + 3_000 + 60_000_000);
         assert!(cpu_ms() < u64::MAX);
     }
