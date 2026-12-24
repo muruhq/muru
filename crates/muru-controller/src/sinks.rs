@@ -20,7 +20,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 
-use crate::events::{Events, LEVELS, type_matches};
+use crate::events::{EventFilter, Events};
 use crate::model::Event;
 use crate::store::Store;
 
@@ -45,11 +45,8 @@ pub struct Webhook {
     pub url: Uri,
     /// The key the body is signed with.
     pub secret: Vec<u8>,
-    /// Event types delivered, as patterns such as `release.*`; every type
-    /// when empty.
-    pub types: Vec<String>,
-    /// Levels delivered; every level when empty.
-    pub levels: Vec<String>,
+    /// Which events are delivered: by type and by level.
+    pub filter: EventFilter,
 }
 
 impl Webhook {
@@ -99,37 +96,17 @@ impl Webhook {
             return Err(format!("sink {}: the secret is empty", sink.name));
         }
 
-        if let Some(level) = sink
-            .levels
-            .iter()
-            .find(|level| !LEVELS.contains(&level.as_str()))
-        {
-            return Err(format!(
-                "sink {}: {level:?} is not a level: expected one of {}",
-                sink.name,
-                LEVELS.join(", ")
-            ));
-        }
-
         Ok(Self {
             name: sink.name.clone(),
             url,
             secret,
-            types: sink.types.clone(),
-            levels: sink.levels.clone(),
+            filter: EventFilter::of_sink(&sink.types, sink.level),
         })
     }
 
     /// Whether the sink's filters let an event through.
     pub fn accepts(&self, event: &Event) -> bool {
-        let type_matches = self.types.is_empty()
-            || self
-                .types
-                .iter()
-                .any(|pattern| type_matches(pattern, &event.kind));
-        let level_matches =
-            self.levels.is_empty() || self.levels.iter().any(|level| level == event.level);
-        type_matches && level_matches
+        self.filter.lets_through(event)
     }
 }
 
@@ -463,6 +440,8 @@ async fn deliver(
 
 #[cfg(test)]
 mod tests {
+    use muru_config::EventLevel;
+
     use super::*;
 
     fn event(kind: &str, level: &'static str) -> Event {
@@ -477,25 +456,15 @@ mod tests {
         }
     }
 
-    fn webhook(types: &[&str], levels: &[&str]) -> Webhook {
+    fn webhook(types: &[&str], level: Option<EventLevel>) -> Webhook {
+        let types: Vec<String> = types.iter().map(|&type_| type_.to_owned()).collect();
+
         Webhook {
             name: "ops".to_owned(),
             url: "http://127.0.0.1:1/hook".parse().unwrap(),
             secret: b"s3cret".to_vec(),
-            types: types.iter().map(|&type_| type_.to_owned()).collect(),
-            levels: levels.iter().map(|&level| level.to_owned()).collect(),
+            filter: EventFilter::of_sink(&types, level),
         }
-    }
-
-    #[test]
-    fn globs() {
-        assert!(type_matches("worker.*", "worker.exited"));
-        assert!(type_matches("*.failed", "release.failed"));
-        assert!(type_matches("release.ready", "release.ready"));
-        assert!(!type_matches("release.ready", "release.ready.again"));
-        assert!(!type_matches("worker.*", "release.ready"));
-        assert!(type_matches("overlay.?nded", "overlay.ended"));
-        assert!(!type_matches("overlay.?", "overlay.ended"));
     }
 
     #[tokio::test]
@@ -506,7 +475,7 @@ mod tests {
         let named = |name: &str, secret: &[u8]| Webhook {
             name: name.to_owned(),
             secret: secret.to_vec(),
-            ..webhook(&[], &[])
+            ..webhook(&[], None)
         };
         let mut sinks = Sinks::start(
             vec![named("audit", b"a"), named("ops", b"o")],
@@ -542,12 +511,26 @@ mod tests {
     }
 
     #[test]
-    fn filters_match_types_by_pattern_and_levels_by_name() {
-        assert!(webhook(&[], &[]).accepts(&event("release.ready", "info")));
-        assert!(webhook(&["release.*"], &[]).accepts(&event("release.ready", "info")));
-        assert!(!webhook(&["release.*"], &[]).accepts(&event("daemon.started", "info")));
-        assert!(webhook(&[], &["warning", "error"]).accepts(&event("edge.failed", "error")));
-        assert!(!webhook(&[], &["warning", "error"]).accepts(&event("release.ready", "info")));
+    fn a_sink_takes_types_by_pattern_and_a_level_with_the_more_serious_ones() {
+        assert!(webhook(&[], None).accepts(&event("release.ready", "info")));
+        assert!(webhook(&["release.*"], None).accepts(&event("release.ready", "info")));
+        assert!(!webhook(&["release.*"], None).accepts(&event("daemon.started", "info")));
+
+        let accepted = |level: EventLevel| -> Vec<&str> {
+            crate::events::LEVELS
+                .into_iter()
+                .filter(|of_event| {
+                    webhook(&[], Some(level)).accepts(&event("edge.failed", of_event))
+                })
+                .collect()
+        };
+        assert_eq!(
+            accepted(EventLevel::Info),
+            ["info", "notice", "warning", "error"]
+        );
+        assert_eq!(accepted(EventLevel::Notice), ["notice", "warning", "error"]);
+        assert_eq!(accepted(EventLevel::Warning), ["warning", "error"]);
+        assert_eq!(accepted(EventLevel::Error), ["error"]);
     }
 
     #[test]
@@ -615,18 +598,9 @@ mod tests {
         );
         let bad_url = muru_config::EventSink {
             url: "ftp://example.com".to_owned(),
-            ..good.clone()
-        };
-        assert!(Webhook::from_config(&bad_url).unwrap_err().contains("http"));
-        let bad_level = muru_config::EventSink {
-            levels: vec!["loud".to_owned()],
             ..good
         };
-        assert!(
-            Webhook::from_config(&bad_level)
-                .unwrap_err()
-                .contains("loud")
-        );
+        assert!(Webhook::from_config(&bad_url).unwrap_err().contains("http"));
     }
 
     #[test]
@@ -638,7 +612,7 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         store.set_event_max_count(5);
         let events = Events::new(Arc::clone(&store));
-        let sink = webhook(&[], &[]);
+        let sink = webhook(&[], None);
 
         for _ in 0..2 {
             events.emit("release.ready", "shop@r1", "info", "ready");

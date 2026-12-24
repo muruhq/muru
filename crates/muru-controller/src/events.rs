@@ -51,6 +51,18 @@ impl EventFilter {
         })
     }
 
+    /// The filter of a sink: by type, and by the least serious level it
+    /// takes (issue 1448).
+    pub fn of_sink(types: &[String], level: Option<muru_config::EventLevel>) -> Self {
+        let level = level.map_or(LEVELS[0], muru_config::EventLevel::as_str);
+
+        Self {
+            types: types.to_vec(),
+            level: seriousness(level),
+            ..Self::default()
+        }
+    }
+
     /// Whether the filter lets an event through.
     pub fn lets_through(&self, event: &Event) -> bool {
         self.passes(&event.kind, &event.subject, event.level, event.time_unix_ms)
@@ -59,8 +71,6 @@ impl EventFilter {
     /// Whether the filter lets through an event of this type, subject,
     /// level and time.
     pub fn passes(&self, kind: &str, subject: &str, level: &str, time_unix_ms: u64) -> bool {
-        let serious = LEVELS.iter().position(|known| *known == level).unwrap_or(0);
-
         // A subject is an application or one of its releases, APP@RELEASE.
 
         let about = self.app.is_empty()
@@ -71,7 +81,7 @@ impl EventFilter {
 
         (self.types.is_empty() || self.types.iter().any(|pattern| type_matches(pattern, kind)))
             && about
-            && serious >= self.level
+            && seriousness(level) >= self.level
             && time_unix_ms >= self.since_unix_ms
     }
 
@@ -85,9 +95,15 @@ impl EventFilter {
     }
 }
 
+/// Where a level is among [`LEVELS`]; one that is not known is the least
+/// serious.
+fn seriousness(level: &str) -> usize {
+    LEVELS.iter().position(|known| *known == level).unwrap_or(0)
+}
+
 /// Whether an event's type matches a pattern where `*` matches any run
 /// of characters and `?` exactly one.
-pub fn type_matches(pattern: &str, kind: &str) -> bool {
+fn type_matches(pattern: &str, kind: &str) -> bool {
     fn step(pattern: &[char], kind: &[char]) -> bool {
         match pattern.split_first() {
             None => kind.is_empty(),
@@ -421,6 +437,17 @@ mod tests {
             since_unix_ms,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_type_is_matched_by_a_pattern() {
+        assert!(type_matches("worker.*", "worker.exited"));
+        assert!(type_matches("*.failed", "release.failed"));
+        assert!(type_matches("release.ready", "release.ready"));
+        assert!(!type_matches("release.ready", "release.ready.again"));
+        assert!(!type_matches("worker.*", "release.ready"));
+        assert!(type_matches("overlay.?nded", "overlay.ended"));
+        assert!(!type_matches("overlay.?", "overlay.ended"));
     }
 
     #[test]

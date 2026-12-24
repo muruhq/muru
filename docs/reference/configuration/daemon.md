@@ -175,7 +175,7 @@ An `[[events.sink]]` entry: a webhook that receives events as signed CloudEvents
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `kind` | string | `"webhook"` | The kind of sink; only webhook for now. |
-| `levels` | array of strings |  | Levels delivered (info, notice, warning, error); every level when empty. |
+| `level` | string |  | The least serious level delivered: events of it and of the more serious levels are, and every event without it. `info`: Something happened as it should. `notice`: Something an operator may want to know of. `warning`: Something may need attention. `error`: Something failed. |
 | `name` | string | required | The sink's name. |
 | `secret` | string |  | The key deliveries are signed with. |
 | `secret_file` | string |  | A file holding the key, instead of `secret`. A relative path is taken from the file's directory. |

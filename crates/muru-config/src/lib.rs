@@ -3667,10 +3667,36 @@ pub struct EventSink {
     /// type when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<String>,
-    /// Levels delivered (info, notice, warning, error); every level when
-    /// empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub levels: Vec<String>,
+    /// The least serious level delivered: events of it and of the more
+    /// serious levels are, and every event without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<EventLevel>,
+}
+
+/// How serious an event is (section 11.5), the least serious first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EventLevel {
+    /// Something happened as it should.
+    Info,
+    /// Something an operator may want to know of.
+    Notice,
+    /// Something may need attention.
+    Warning,
+    /// Something failed.
+    Error,
+}
+
+impl EventLevel {
+    /// The level's name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Notice => "notice",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
 }
 
 /// The kind of an event sink.
@@ -14020,17 +14046,37 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     #[test]
     fn event_sinks_are_an_array_of_tables() {
         let document = Document::parse(
-            "[[events.sink]]\nname = 'ops'\nurl = 'https://example.com/hook'\nsecret = 's'\ntypes = ['release.*']\nlevels = ['warning', 'error']\n",
+            "[[events.sink]]\nname = 'ops'\nurl = 'https://example.com/hook'\nsecret = 's'\ntypes = ['release.*']\nlevel = 'warning'\n",
         )
         .unwrap();
         let sinks = document.events.unwrap().sink;
         assert_eq!(sinks.len(), 1);
         assert_eq!(sinks[0].name, "ops");
         assert_eq!(sinks[0].types, vec!["release.*".to_owned()]);
-        assert_eq!(sinks[0].levels.len(), 2);
+        assert_eq!(sinks[0].level, Some(EventLevel::Warning));
         let error = Document::parse("[[events.sink]]\nname = 'ops'\nurl = 'x'\nkind = 'pigeon'\n")
             .unwrap_err();
         assert!(error.contains("pigeon"), "{error}");
+
+        // Issue 1448: a level is one of the four, and the list of levels
+        // there was is refused with the key there is.
+
+        let refused = |line: &str| {
+            Document::parse(&format!(
+                "[[events.sink]]\nname = 'ops'\nurl = 'x'\n{line}\n"
+            ))
+            .unwrap_err()
+        };
+        let error = refused("level = 'loud'");
+        assert!(
+            error.contains("loud") && error.contains("`warning`"),
+            "{error}"
+        );
+        let error = refused("levels = ['warning', 'error']");
+        assert!(
+            error.contains("`levels`") && error.contains("`level`"),
+            "{error}"
+        );
     }
 
     #[test]

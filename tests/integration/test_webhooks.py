@@ -169,7 +169,11 @@ def test_worker_events_carry_fields_and_are_filtered(tmp_path: Path, receiver: R
     filters by type, application, level and time."""
 
     daemon = start_daemon(
-        tmp_path, config_extra=sink_config(receiver.port, types="['worker.recycled']")
+        tmp_path,
+        config_extra=sink_config(receiver.port, types="['worker.recycled']")
+        + sink_config(receiver.port, types="['worker.*']", level="'notice'").replace(
+            "'ops'", "'trouble'"
+        ),
     )
 
     def listed(*arguments: str) -> list[dict[str, Any]]:
@@ -205,6 +209,12 @@ def test_worker_events_carry_fields_and_are_filtered(tmp_path: Path, receiver: R
         assert exited["data"]["pid"] == data["new_pid"]
         assert (exited["data"]["reason"], exited["data"]["signal"]) == ("crashed", "SIGKILL")
         assert "exit_status" not in exited["data"]
+
+        # Issue 1448: a sink's level takes the more serious ones with it,
+        # and not the workers starting.
+
+        wait_for(lambda: "dev.muru.worker.exited" in receiver.types())
+        assert set(receiver.types()) == {"dev.muru.worker.recycled", "dev.muru.worker.exited"}
 
         # The count is of what matches, and other types have no data.
 

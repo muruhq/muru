@@ -401,6 +401,31 @@
       },
       "type": "object"
     },
+    "EventLevel": {
+      "description": "How serious an event is, the least serious first.",
+      "oneOf": [
+        {
+          "const": "info",
+          "description": "Something happened as it should.",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "description": "Something an operator may want to know of.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something may need attention.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Something failed.",
+          "type": "string"
+        }
+      ]
+    },
     "EventSink": {
       "additionalProperties": false,
       "description": "An `[[events.sink]]` entry: a webhook that receives events as signed CloudEvents requests.",
@@ -410,12 +435,9 @@
           "default": "webhook",
           "description": "The kind of sink; only webhook for now."
         },
-        "levels": {
-          "description": "Levels delivered (info, notice, warning, error); every level when empty.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
+        "level": {
+          "$ref": "#/$defs/EventLevel",
+          "description": "The least serious level delivered: events of it and of the more serious levels are, and every event without it."
         },
         "name": {
           "description": "The sink's name.",

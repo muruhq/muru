@@ -219,7 +219,7 @@ name = "ops"
 url = "https://hooks.example.com/muru"
 secret_file = "/etc/muru/hooks/ops.secret"
 types = ["release.*", "traffic.*", "edge.*"]
-levels = ["notice", "warning", "error"]
+level = "notice"
 ```
 
 | Key | Effect |
@@ -228,7 +228,7 @@ levels = ["notice", "warning", "error"]
 | `url` | where deliveries go, `http://` or `https://` |
 | `secret`, `secret_file` | the key deliveries are signed with, inline or read from a file; one of them is required |
 | `types` | patterns the event type must match (`*` matches anything); every type when omitted |
-| `levels` | levels delivered; every level when omitted |
+| `level` | the least serious level delivered, `info`, `notice`, `warning` or `error`: `warning` delivers warnings and errors; every level when omitted |
 
 Each delivery is an HTTP POST with one event as CloudEvents 1.0 JSON:
 
