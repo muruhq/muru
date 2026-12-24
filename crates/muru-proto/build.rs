@@ -22,6 +22,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         .bytes(".muru.worker.v1")
         .type_attribute(".muru.admin.v1", "#[derive(serde::Serialize)]")
         .btree_map(".muru.admin.v1")
+        // An event's data has only the fields that apply to it, in JSON
+        // too, and is read back from the JSON the state store keeps.
+        .type_attribute(".muru.admin.v1.EventData", "#[derive(serde::Deserialize)]")
+        .field_attribute(
+            ".muru.admin.v1.EventData",
+            "#[serde(skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            ".muru.admin.v1.Event.data",
+            "#[serde(skip_serializing_if = \"Option::is_none\")]",
+        )
         .compile_protos(
             &[
                 "../../proto/muru/worker/v1/worker.proto",

@@ -388,7 +388,13 @@ fn watchdog_loop(shared: &Arc<Shared>, timeout: Duration, stop: &AtomicBool, rep
             // it only when there is no host to tell.
 
             match report {
-                Some(fd) => report_event(fd, "request.soft_timeout", "warning", &message),
+                Some(fd) => report_event(
+                    fd,
+                    "request.soft_timeout",
+                    "warning",
+                    &message,
+                    Some(&request.request_id),
+                ),
                 None => eprintln!("muru: {message}, interrupting it"),
             }
         }
@@ -528,7 +534,7 @@ fn loop_watch(timeout: Duration, stop: &AtomicBool, report: Option<i32>) {
         );
 
         match report {
-            Some(fd) => report_event(fd, "worker.loop_stalled", "error", &message),
+            Some(fd) => report_event(fd, "worker.loop_stalled", "error", &message, None),
             None => eprintln!("muru: {message}"),
         }
     }
@@ -592,17 +598,20 @@ fn gil_watch(timeout: Duration, stop: &AtomicBool, report: Option<i32>) {
         );
 
         match report {
-            Some(fd) => report_event(fd, "worker.gil_stalled", "error", &message),
+            Some(fd) => report_event(fd, "worker.gil_stalled", "error", &message, None),
             None => eprintln!("muru: {message}"),
         }
     }
 }
 
 /// Write an event for the host to raise on the report descriptor, as one
-/// line beside the status lines.
-fn report_event(fd: i32, kind: &str, level: &str, message: &str) {
+/// line beside the status lines, with the request it is about, if any.
+fn report_event(fd: i32, kind: &str, level: &str, message: &str, request_id: Option<&str>) {
+    let request = request_id
+        .map(|id| format!(",\"request_id\":{}", serde_json_string(id)))
+        .unwrap_or_default();
     let line = format!(
-        "{{\"event\":{},\"level\":{},\"message\":{}}}\n",
+        "{{\"event\":{},\"level\":{},\"message\":{}{request}}}\n",
         serde_json_string(kind),
         serde_json_string(level),
         serde_json_string(message)

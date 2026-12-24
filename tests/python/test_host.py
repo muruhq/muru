@@ -1100,7 +1100,7 @@ def ready(instance: host.Host, pid: int) -> None:
 
 def waiting(sent: list[dict[str, Any]]) -> list[tuple[object, object]]:
     return [
-        (message["group"], message["reason"])
+        (message["group"], message["data"]["waiting_for"])
         for message in sent
         if message.get("kind") == "worker.swap_waiting"
     ]
@@ -1303,6 +1303,13 @@ def test_swaps_are_surge_first_only_within_the_allowance_the_daemon_grants(
         "the node's memory budget has no room for another worker of the group default over "
         "its count"
     )
+    assert event["data"] == {
+        "group": "default",
+        "worker": 0,
+        "pid": 4000,
+        "reason": "max_requests",
+        "waiting_for": "budget",
+    }
 
     # An involuntary replacement is not held back, and keeps the order:
     # its successor is forked once it has exited.
@@ -2137,6 +2144,94 @@ def test_a_start_failure_names_the_hook_and_a_plain_error_as_it_is() -> None:
     assert failure is excinfo.value.__cause__
     plain = ValueError("bad mount")
     assert host.start_failure(plain) == ("ValueError: bad mount", plain)
+
+
+# Issue 511: what the events about a worker carry as fields.
+
+
+def data_of(sent: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    """The data of each event of this type, without how long the worker ran."""
+
+    events = [message["data"] for message in sent if message.get("kind") == kind]
+
+    for data in events:
+        uptime = data.pop("uptime_ms", 0)
+        assert isinstance(uptime, int) and uptime >= 0
+
+    return events
+
+
+def test_a_replaced_workers_event_has_its_figures_as_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, sent, _forks = swapping_host(tmp_path, monkeypatch)
+    states[0].requests = 10
+    states[0].memory = {"rss": 4096, "uss": 1024}
+    instance.swap(states[0], "served 10 requests", "worker.recycled", "max_requests")
+    ready(instance, 5000)
+    exits(monkeypatch, (4000, 0))
+    instance.reap()
+
+    assert data_of(sent, "worker.ready") == [{"group": "default", "worker": 0, "pid": 5000}]
+    assert data_of(sent, "worker.recycled") == [
+        {
+            "group": "default",
+            "worker": 0,
+            "pid": 4000,
+            "new_pid": 5000,
+            "reason": "max_requests",
+            "requests": 10,
+            "rss_bytes": 4096,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status", "how"),
+    [(3 << 8, {"exit_status": 3}), (signal.SIGSEGV.value, {"signal": "SIGSEGV"})],
+)
+def test_an_exited_workers_event_has_how_it_ended_and_no_figure_it_never_gave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, how: dict[str, Any]
+) -> None:
+    instance, states, sent, _forks = swapping_host(tmp_path, monkeypatch)
+    states[1].ready = False
+    exits(monkeypatch, (4001, status))
+    instance.reap()
+
+    assert data_of(sent, "worker.exited") == [
+        {"group": "default", "worker": 1, "pid": 4001, "reason": "crashed", **how}
+    ]
+
+
+def test_an_event_a_worker_raises_has_the_worker_and_the_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, sent, _forks = swapping_host(tmp_path, monkeypatch)
+    read, write = os.pipe()
+    instance.reports[read] = states[1].pid
+    report = {"event": "request.soft_timeout", "message": "ran past it", "request_id": "01J"}
+    note = {"event": "debug.breakpoint", "message": "waits"}
+
+    try:
+        os.write(write, f"{json.dumps(report)}\n{json.dumps(note)}\n".encode())
+        instance.read_report(read)
+    finally:
+        os.close(write)
+        os.close(read)
+
+    worker = {"group": "default", "worker": 1, "pid": 4001}
+    assert data_of(sent, "request.soft_timeout") == [
+        {**worker, "reason": "soft_timeout", "request_id": "01J"}
+    ]
+    assert data_of(sent, "debug.breakpoint") == [worker]
+
+
+def test_a_restart_of_every_worker_says_how_many(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, _states, sent, _forks = swapping_host(tmp_path, monkeypatch)
+    instance.restart_all(1, {})
+    assert data_of(sent, "restart.started") == [{"workers": 2}]
 
 
 # Issue 1066: a profile of every worker of a release takes in a worker

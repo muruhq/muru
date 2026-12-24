@@ -1208,6 +1208,7 @@ mod tests {
             subject: "acme-shop@r3".to_owned(),
             level: level.to_owned(),
             message: message.to_owned(),
+            data: None,
         }
     }
 

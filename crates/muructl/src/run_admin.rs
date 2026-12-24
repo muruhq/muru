@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use muru_common::worker::WorkerName;
+use muru_controller::events::EventFilter;
 use muru_controller::host::{HostControl, WorkerReply};
 use muru_controller::logs::Logs;
 use muru_edge::Pools;
@@ -186,11 +187,11 @@ impl RunEvents {
 
     /// Record an event and tell the watchers.
     pub fn record(&self, kind: &str, subject: &str, level: &str, message: &str) {
-        self.record_at(kind, subject, level, message, None);
+        self.record_at(kind, subject, level, message, None, None);
     }
 
-    /// Record an event that happened at `time_unix_ms`, or now when none
-    /// is given, and tell the watchers: an event a host held while
+    /// Record an event with its data that happened at `time_unix_ms`, or
+    /// now when none is given, and tell the watchers: an event a host held while
     /// nothing was connected carries the time it was raised. A time
     /// ahead of the clock is taken as now.
     pub fn record_at(
@@ -199,6 +200,7 @@ impl RunEvents {
         subject: &str,
         level: &str,
         message: &str,
+        data: Option<pb::EventData>,
         time_unix_ms: Option<u64>,
     ) {
         let now = std::time::SystemTime::now()
@@ -219,6 +221,7 @@ impl RunEvents {
             subject: subject.to_owned(),
             level: level.to_owned(),
             message: message.to_owned(),
+            data,
         };
 
         if kept.1.len() == Self::KEPT {
@@ -234,29 +237,30 @@ impl RunEvents {
         let _ = self.sender.send(event);
     }
 
-    /// The events kept after a sequence number, oldest first, at most
-    /// `limit` of them.
-    pub fn after(&self, after: u64, limit: usize) -> Vec<pb::Event> {
+    /// The events kept after a sequence number that a filter lets
+    /// through, oldest first, at most `limit` of them.
+    pub fn after(&self, after: u64, limit: usize, filter: &EventFilter) -> Vec<pb::Event> {
         self.kept
             .lock()
             .expect("run events poisoned")
             .1
             .iter()
-            .filter(|event| event.sequence > after)
+            .filter(|event| event.sequence > after && lets_through(filter, event))
             .take(limit)
             .cloned()
             .collect()
     }
 
-    /// The newest `count` events kept after a sequence number, oldest
-    /// first.
-    pub fn latest(&self, after: u64, count: usize) -> Vec<pb::Event> {
+    /// The newest `count` events kept after a sequence number that a
+    /// filter lets through, oldest first.
+    pub fn latest(&self, after: u64, count: usize, filter: &EventFilter) -> Vec<pb::Event> {
         let kept = self.kept.lock().expect("run events poisoned");
         let mut events: Vec<pb::Event> = kept
             .1
             .iter()
             .rev()
             .take_while(|event| event.sequence > after)
+            .filter(|event| lets_through(filter, event))
             .take(count)
             .cloned()
             .collect();
@@ -265,10 +269,30 @@ impl RunEvents {
         events
     }
 
+    /// The sequence and time of the oldest event kept.
+    fn oldest(&self) -> Option<(u64, u64)> {
+        self.kept
+            .lock()
+            .expect("run events poisoned")
+            .1
+            .front()
+            .map(|event| (event.sequence, event.time_unix_ms))
+    }
+
     /// Watch for events from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<pb::Event> {
         self.sender.subscribe()
     }
+}
+
+/// Whether a filter lets through an event of the run's.
+fn lets_through(filter: &EventFilter, event: &pb::Event) -> bool {
+    filter.passes(
+        &event.r#type,
+        &event.subject,
+        &event.level,
+        event.time_unix_ms,
+    )
 }
 
 /// What the service answers from: the run's facts, the edge's counters
@@ -2678,18 +2702,30 @@ impl Admin for Service {
             request.limit as usize
         };
 
+        let filter = EventFilter::from_request(request.filter).map_err(Status::invalid_argument)?;
+
         let events = if request.last > 0 {
             self.state
                 .events
-                .latest(request.after, request.last as usize)
+                .latest(request.after, request.last as usize, &filter)
         } else {
-            self.state.events.after(request.after, limit)
+            self.state.events.after(request.after, limit, &filter)
+        };
+
+        // A reader that asks for a period starting before the oldest kept
+        // is told which have gone, as the daemon tells one.
+
+        let (past_retention_first, past_retention_last) = match request.after {
+            0 => filter
+                .removed_since(self.state.events.oldest())
+                .unwrap_or((0, 0)),
+            _ => (0, 0),
         };
 
         Ok(Response::new(pb::ListEventsResponse {
             events,
-            past_retention_first: 0,
-            past_retention_last: 0,
+            past_retention_first,
+            past_retention_last,
         }))
     }
 
@@ -2698,6 +2734,7 @@ impl Admin for Service {
         request: Request<pb::WatchEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
         let request = request.into_inner();
+        let filter = EventFilter::from_request(request.filter).map_err(Status::invalid_argument)?;
         let state = Arc::clone(&self.state);
 
         // Subscribe first, then read what is kept, so nothing between the
@@ -2707,31 +2744,34 @@ impl Admin for Service {
         let live = state.events.subscribe();
 
         let kept = match request.last {
-            0 => state.events.after(request.after, RunEvents::KEPT),
-            last => state.events.latest(request.after, last as usize),
+            0 => state.events.after(request.after, RunEvents::KEPT, &filter),
+            last => state.events.latest(request.after, last as usize, &filter),
         };
 
         // A watcher that falls behind the live events reads the ring again
         // from the last it was sent.
 
-        let feed = (state, live, request.after, VecDeque::from(kept));
+        let feed = (state, live, request.after, VecDeque::from(kept), filter);
         let stream = futures::stream::unfold(
             feed,
-            |(state, mut live, mut after, mut pending)| async move {
+            |(state, mut live, mut after, mut pending, filter)| async move {
                 loop {
                     if let Some(event) = pending.pop_front() {
                         after = event.sequence;
-                        return Some((Ok(event), (state, live, after, pending)));
+                        return Some((Ok(event), (state, live, after, pending, filter)));
                     }
 
                     match live.recv().await {
                         Ok(event) if event.sequence > after => {
                             after = event.sequence;
-                            return Some((Ok(event), (state, live, after, pending)));
+
+                            if lets_through(&filter, &event) {
+                                return Some((Ok(event), (state, live, after, pending, filter)));
+                            }
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            pending.extend(state.events.after(after, RunEvents::KEPT));
+                            pending.extend(state.events.after(after, RunEvents::KEPT, &filter));
                         }
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
@@ -2863,7 +2903,7 @@ impl Admin for Service {
 
 #[cfg(test)]
 mod tests {
-    use super::RunEvents;
+    use super::{EventFilter, RunEvents};
 
     #[tokio::test]
     async fn the_system_samples_have_file_systems_and_a_cgroup_only_with_a_report() {
@@ -3082,18 +3122,18 @@ mod tests {
             );
         }
 
-        let kept = events.after(0, 1000);
+        let kept = events.after(0, 1000, &EventFilter::default());
         assert_eq!(kept.len(), RunEvents::KEPT);
         assert_eq!(kept[0].sequence, 5);
         assert_eq!(kept[0].level, "info");
         assert_eq!(kept.last().map(|event| event.sequence), Some(260));
 
-        let later = events.after(258, 1000);
+        let later = events.after(258, 1000, &EventFilter::default());
         assert_eq!(
             later.iter().map(|event| event.sequence).collect::<Vec<_>>(),
             [259, 260]
         );
-        assert_eq!(events.after(0, 3).len(), 3);
+        assert_eq!(events.after(0, 3, &EventFilter::default()).len(), 3);
     }
 
     #[test]
@@ -3152,14 +3192,39 @@ mod tests {
             kept.iter().map(|event| event.sequence).collect()
         };
         assert_eq!(
-            sequences(events.latest(0, 200)),
+            sequences(events.latest(0, 200, &EventFilter::default())),
             (51..=250).collect::<Vec<u64>>()
         );
         assert_eq!(
-            sequences(events.latest(245, 200)),
+            sequences(events.latest(245, 200, &EventFilter::default())),
             (246..=250).collect::<Vec<u64>>()
         );
-        assert!(events.latest(250, 200).is_empty());
+        assert!(events.latest(250, 200, &EventFilter::default()).is_empty());
+    }
+
+    #[test]
+    fn a_filter_picks_among_the_events_kept_and_the_count_is_of_what_matches() {
+        let events = RunEvents::default();
+
+        for index in 0..20 {
+            let kind = if index % 5 == 0 {
+                "worker.exited"
+            } else {
+                "worker.started"
+            };
+            events.record(kind, "shop@r1", "info", "");
+        }
+
+        let filter = EventFilter::from_request(Some(super::pb::EventFilter {
+            types: vec!["*.exited".to_owned()],
+            ..Default::default()
+        }))
+        .unwrap();
+        let sequences = |kept: Vec<super::pb::Event>| -> Vec<u64> {
+            kept.iter().map(|event| event.sequence).collect()
+        };
+        assert_eq!(sequences(events.latest(0, 2, &filter)), [11, 16]);
+        assert_eq!(sequences(events.after(0, 2, &filter)), [1, 6]);
     }
 
     #[test]
@@ -3170,6 +3235,7 @@ mod tests {
             "shop@r1",
             "info",
             "held",
+            None,
             Some(1_700_000_000_000),
         );
         events.record_at(
@@ -3177,11 +3243,12 @@ mod tests {
             "shop@r1",
             "info",
             "ahead",
+            None,
             Some(u64::MAX / 2),
         );
         events.record("worker.recycled", "shop@r1", "info", "now");
 
-        let kept = events.after(0, 10);
+        let kept = events.after(0, 10, &EventFilter::default());
         assert_eq!(kept[0].time_unix_ms, 1_700_000_000_000);
         assert!(kept[1].time_unix_ms <= kept[2].time_unix_ms);
         assert_eq!(

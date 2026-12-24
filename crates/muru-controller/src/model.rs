@@ -2594,6 +2594,8 @@ pub struct Event {
     pub level: &'static str,
     /// The sentence.
     pub message: String,
+    /// What the sentence says, as fields, for a type that has any.
+    pub data: Option<muru_proto::admin::v1::EventData>,
 }
 
 /// An overlay's state (section 9.10): active, with what made it so, or

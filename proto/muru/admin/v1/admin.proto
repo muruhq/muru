@@ -1903,14 +1903,24 @@ message ListEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
   uint32 limit = 2;                 // the first this many after it, 100 when 0
   uint32 last = 3;                  // when set, the newest this many after it instead
+  EventFilter filter = 4;           // only the events it lets through, which limit and last count
+}
+
+// Which events: those that pass every part that is set.
+message EventFilter {
+  repeated string types = 1;        // patterns the type must match one of, * matching any run of characters and ? one
+  string app = 2;                   // app: about it or a release of it; app@release: about that release
+  string level = 3;                 // info, notice, warning or error: that level or a more serious one
+  uint64 since_unix_ms = 4;         // events that happened then or later
 }
 
 message ListEventsResponse {
   repeated Event events = 1;
   // When `after` is above 0 and events after it are past retention and
   // were removed: the first and last of their sequence numbers, so the
-  // oldest event kept is the one after `past_retention_last`. Both 0
-  // otherwise.
+  // oldest event kept is the one after `past_retention_last`. The same
+  // when the filter's `since_unix_ms` is earlier than the oldest event
+  // kept and events before that one were removed. Both 0 otherwise.
   uint64 past_retention_first = 2;
   uint64 past_retention_last = 3;
 }
@@ -1922,6 +1932,7 @@ message ListEventsResponse {
 message WatchEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
   uint32 last = 2;                  // when set, the newest this many after it first, not all
+  EventFilter filter = 3;           // only the events it lets through
 }
 
 // One stream of state changes.
@@ -1932,6 +1943,25 @@ message Event {
   string subject = 4;               // app, app@release
   string level = 5;                 // info, notice, warning, error
   string message = 6;
+  EventData data = 7;               // what the message says, as fields; absent for a type that has none
+}
+
+// What an event is about, as fields. One that does not apply to the
+// event's type, or is not known, is absent.
+message EventData {
+  optional string group = 1;        // the worker's group, default when none is named
+  optional uint32 worker = 2;       // its index within the group
+  optional uint32 pid = 3;          // the process the event is about
+  optional string reason = 4;       // why, as one word
+  optional uint32 new_pid = 5;      // the process that takes its place
+  optional int32 exit_status = 6;   // the status it exited with
+  optional string signal = 7;       // the signal that ended it instead, such as SIGSEGV
+  optional uint64 uptime_ms = 8;    // how long it had run
+  optional uint64 requests = 9;     // how many requests it had served, as it last reported
+  optional uint64 rss_bytes = 10;   // its resident memory, as last measured
+  optional string waiting_for = 11; // what a replacement waits for: surge, unavailable or budget
+  optional string request_id = 12;  // the request the event is about
+  optional uint32 workers = 13;     // how many workers a restart of every worker marked
 }
 
 message ShutdownRequest {

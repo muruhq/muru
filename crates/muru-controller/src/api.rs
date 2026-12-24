@@ -3156,26 +3156,37 @@ impl Admin for Service {
         };
         let store = &self.handle.store;
 
+        let filter = crate::events::EventFilter::from_request(request.filter)
+            .map_err(Status::invalid_argument)?;
+
         // The newest when a count of them is asked for, as a log's tail
         // reads; otherwise the first after the sequence, to page forward.
 
         let events = if request.last > 0 {
-            store.events_latest(request.after, request.last as usize)
+            store.events_latest_matching(request.after, request.last as usize, &filter)
         } else {
-            store.events_after(request.after, limit)
+            store.events_after_matching(request.after, limit, &filter)
         }
         .map_err(internal)?;
 
         // Issue 1256: a reader that goes on from a number whose
-        // successors retention has removed is told which have gone.
+        // successors retention has removed is told which have gone, and so
+        // is one that asks for a period starting before the oldest kept
+        // (issue 511).
 
-        let (past_retention_first, past_retention_last) = match request.after {
-            0 => (0, 0),
-            after => store
-                .events_removed_after(after)
-                .map_err(internal)?
-                .unwrap_or((0, 0)),
+        let removed = match request.after {
+            0 => {
+                let oldest = store.events_after(0, 1).map_err(internal)?;
+                filter.removed_since(
+                    oldest
+                        .first()
+                        .map(|event| (event.sequence, event.time_unix_ms)),
+                )
+            }
+            after => store.events_removed_after(after).map_err(internal)?,
         };
+
+        let (past_retention_first, past_retention_last) = removed.unwrap_or((0, 0));
 
         Ok(Response::new(pb::ListEventsResponse {
             events: events.into_iter().map(event_message).collect(),
@@ -3191,10 +3202,12 @@ impl Admin for Service {
         request: Request<pb::WatchEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
         let request = request.into_inner();
+        let filter = crate::events::EventFilter::from_request(request.filter)
+            .map_err(Status::invalid_argument)?;
         let watch = self
             .handle
             .events
-            .watch(request.after, request.last as usize);
+            .watch(request.after, request.last as usize, filter);
         let stream =
             tokio_stream::StreamExt::map(watch, |event| event.map(event_message).map_err(internal));
 
@@ -8366,6 +8379,7 @@ fn event_message(event: Event) -> pb::Event {
         subject: event.subject,
         level: event.level.to_owned(),
         message: event.message,
+        data: event.data,
     }
 }
 

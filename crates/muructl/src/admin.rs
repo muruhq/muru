@@ -13633,12 +13633,30 @@ fn warn_past_retention(answer: &pb::ListEventsResponse) {
     }
 }
 
-/// Show or follow the events: the newest `lines` of them, or with
-/// `after` the first `lines` after that sequence number.
+/// The filter the options of `muructl events` ask for.
+pub fn event_filter(
+    types: Vec<String>,
+    app: Option<String>,
+    level: Option<String>,
+    since: Option<std::time::Duration>,
+) -> pb::EventFilter {
+    pb::EventFilter {
+        types,
+        app: app.unwrap_or_default(),
+        level: level.unwrap_or_default(),
+        since_unix_ms: since.map_or(0, |since| {
+            now_unix_ms().saturating_sub(since.as_millis() as u64)
+        }),
+    }
+}
+
+/// Show or follow the events a filter lets through: the newest `lines`
+/// of them, or with `after` the first `lines` after that sequence number.
 pub async fn events(
     follow: bool,
     after: Option<u64>,
     lines: u32,
+    filter: pb::EventFilter,
     socket: SocketArgs,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -13650,11 +13668,13 @@ pub async fn events(
                 after,
                 limit: lines,
                 last: 0,
+                filter: Some(filter),
             },
             None => pb::ListEventsRequest {
                 after: 0,
                 limit: 0,
                 last: lines,
+                filter: Some(filter),
             },
         };
 
@@ -13686,16 +13706,18 @@ pub async fn events(
 
     match after {
         None => {
-            backlog = client
+            let page = client
                 .list_events(pb::ListEventsRequest {
                     after: 0,
                     limit: 0,
                     last: lines,
+                    filter: Some(filter.clone()),
                 })
                 .await
                 .map_err(explain)?
-                .into_inner()
-                .events;
+                .into_inner();
+            warn_past_retention(&page);
+            backlog = page.events;
         }
         Some(after) => loop {
             let cursor = backlog
@@ -13706,6 +13728,7 @@ pub async fn events(
                     after: cursor,
                     limit: 1000,
                     last: 0,
+                    filter: Some(filter.clone()),
                 })
                 .await
                 .map_err(explain)?
@@ -13736,7 +13759,11 @@ pub async fn events(
     }
 
     let mut stream = client
-        .watch_events(pb::WatchEventsRequest { after, last: 0 })
+        .watch_events(pb::WatchEventsRequest {
+            after,
+            last: 0,
+            filter: Some(filter),
+        })
         .await
         .map_err(explain)?
         .into_inner();
@@ -17859,6 +17886,7 @@ tls = { ca = "ca.pem" }
             subject: "shop@r1".to_owned(),
             level: "info".to_owned(),
             message: "a message".to_owned(),
+            data: None,
         };
         let lines = super::events_table(&[
             event(9, "release.ready"),

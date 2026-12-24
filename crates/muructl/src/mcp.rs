@@ -1049,6 +1049,10 @@ fn specs() -> Vec<Spec> {
             properties: json!({
                 "after": {"type": "integer", "description": "The first events after this sequence number instead of the newest; 0 for the oldest kept"},
                 "last": {"type": "integer", "description": "How many events (default 200): the newest, or the first after after"},
+                "type": {"type": "string", "description": "Only events whose type matches this pattern, such as worker.*"},
+                "app": {"type": "string", "description": "Only events about this app, or app@release"},
+                "level": {"type": "string", "description": "Only events of this level or a more serious one: info, notice, warning or error"},
+                "since": {"type": "string", "description": "Only events no older than this, such as 30m or 2d"},
             }),
             required: &[],
             command: |arguments| {
@@ -1056,6 +1060,10 @@ fn specs() -> Vec<Spec> {
                     words(&["events"]),
                     option(arguments, "after", "--after"),
                     option(arguments, "last", "--lines"),
+                    option(arguments, "type", "--type"),
+                    option(arguments, "app", "--app"),
+                    option(arguments, "level", "--level"),
+                    option(arguments, "since", "--since"),
                 ]
                 .concat())
             },

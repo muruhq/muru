@@ -20,7 +20,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 
-use crate::events::Events;
+use crate::events::{Events, LEVELS, type_matches};
 use crate::model::Event;
 use crate::store::Store;
 
@@ -35,9 +35,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Consecutive failures before the outage is reported as an event.
 const FAILURES_TO_REPORT: u32 = 3;
-
-/// The levels an event can have, for the `levels` filter.
-const LEVELS: [&str; 4] = ["info", "notice", "warning", "error"];
 
 /// A webhook sink, from an `[[events.sink]]` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,34 +126,25 @@ impl Webhook {
             || self
                 .types
                 .iter()
-                .any(|pattern| glob_matches(pattern, &event.kind));
+                .any(|pattern| type_matches(pattern, &event.kind));
         let level_matches =
             self.levels.is_empty() || self.levels.iter().any(|level| level == event.level);
         type_matches && level_matches
     }
 }
 
-/// Whether an event's type matches a pattern where `*` matches any run
-/// of characters and `?` exactly one.
-fn glob_matches(pattern: &str, kind: &str) -> bool {
-    fn step(pattern: &[char], kind: &[char]) -> bool {
-        match pattern.split_first() {
-            None => kind.is_empty(),
-            Some(('*', rest)) => (0..=kind.len()).any(|skip| step(rest, &kind[skip..])),
-            Some(('?', rest)) => !kind.is_empty() && step(rest, &kind[1..]),
-            Some((literal, rest)) => kind.first() == Some(literal) && step(rest, &kind[1..]),
-        }
-    }
-
-    let pattern: Vec<char> = pattern.chars().collect();
-    let kind: Vec<char> = kind.chars().collect();
-    step(&pattern, &kind)
-}
-
 /// An event as the CloudEvents 1.0 JSON a delivery carries: the type
 /// under the `dev.muru.` prefix, the sequence as the id and as
-/// `muruseq`, the level, and the message as data.
+/// `muruseq`, the level, and as data the message with the event's own
+/// fields beside it.
 pub fn cloud_event(event: &Event, source: &str) -> serde_json::Value {
+    let mut data = event
+        .data
+        .as_ref()
+        .and_then(|data| serde_json::to_value(data).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    data["message"] = serde_json::json!(event.message);
+
     serde_json::json!({
         "specversion": "1.0",
         "id": event.sequence.to_string(),
@@ -167,7 +155,7 @@ pub fn cloud_event(event: &Event, source: &str) -> serde_json::Value {
         "datacontenttype": "application/json",
         "muruseq": event.sequence,
         "level": event.level,
-        "data": {"message": event.message},
+        "data": data,
     })
 }
 
@@ -485,6 +473,7 @@ mod tests {
             subject: "shop@r1".to_owned(),
             level,
             message: "ready".to_owned(),
+            data: None,
         }
     }
 
@@ -500,13 +489,13 @@ mod tests {
 
     #[test]
     fn globs() {
-        assert!(glob_matches("worker.*", "worker.exited"));
-        assert!(glob_matches("*.failed", "release.failed"));
-        assert!(glob_matches("release.ready", "release.ready"));
-        assert!(!glob_matches("release.ready", "release.ready.again"));
-        assert!(!glob_matches("worker.*", "release.ready"));
-        assert!(glob_matches("overlay.?nded", "overlay.ended"));
-        assert!(!glob_matches("overlay.?", "overlay.ended"));
+        assert!(type_matches("worker.*", "worker.exited"));
+        assert!(type_matches("*.failed", "release.failed"));
+        assert!(type_matches("release.ready", "release.ready"));
+        assert!(!type_matches("release.ready", "release.ready.again"));
+        assert!(!type_matches("worker.*", "release.ready"));
+        assert!(type_matches("overlay.?nded", "overlay.ended"));
+        assert!(!type_matches("overlay.?", "overlay.ended"));
     }
 
     #[tokio::test]
@@ -573,6 +562,27 @@ mod tests {
         assert_eq!(value["level"], "info");
         assert_eq!(value["data"]["message"], "ready");
         assert_eq!(value["time"], "2025-10-24T10:00:00.123Z");
+    }
+
+    #[test]
+    fn an_events_fields_are_beside_the_message_in_the_data() {
+        let mut exited = event("worker.exited", "warning");
+        exited.data = Some(muru_proto::admin::v1::EventData {
+            group: Some("default".to_owned()),
+            worker: Some(0),
+            exit_status: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(
+            cloud_event(&exited, "muru://node1")["data"],
+            serde_json::json!({
+                "message": "ready", "group": "default", "worker": 0, "exit_status": 1
+            })
+        );
+        assert_eq!(
+            cloud_event(&event("release.ready", "info"), "muru://node1")["data"],
+            serde_json::json!({"message": "ready"})
+        );
     }
 
     #[test]

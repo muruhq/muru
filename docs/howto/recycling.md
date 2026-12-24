@@ -146,7 +146,9 @@ Events record each replacement: `worker.started` and `worker.ready` for
 the new worker, then `worker.recycled` (or `worker.restarted`) with the
 reason once the old one has gone, under the release's subject. The
 message of a worker that was stopped first ends with `it stopped before
-its replacement started`. A replacement that has to wait its turn is a
+its replacement started`. The event's [fields](events.md#the-fields-of-an-event)
+have the reason as one word, both pids, and how long the worker ran and
+how many requests it served. A replacement that has to wait its turn is a
 `worker.swap_waiting` event, once, saying what it waits for:
 
 ```

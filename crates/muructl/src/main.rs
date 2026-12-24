@@ -388,6 +388,25 @@ enum Command {
         )]
         lines: u32,
 
+        /// Only events whose type matches this pattern, such as
+        /// worker.*, where * stands for any run of characters and ? for
+        /// one; may be given more than once.
+        #[arg(long = "type", value_name = "PATTERN")]
+        types: Vec<String>,
+
+        /// Only events about this application or a release of it, or
+        /// with app@release about that release.
+        #[arg(long, value_name = "APP[@RELEASE]")]
+        app: Option<String>,
+
+        /// Only events of this level or a more serious one.
+        #[arg(long, value_name = "LEVEL", value_parser = muru_controller::events::LEVELS)]
+        level: Option<String>,
+
+        /// Only events no older than this, such as 30m or 2d.
+        #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
+        since: Option<Duration>,
+
         #[command(flatten)]
         socket: admin::SocketArgs,
 
@@ -1974,9 +1993,23 @@ fn main() -> anyhow::Result<()> {
             follow,
             after,
             lines,
+            types,
+            app,
+            level,
+            since,
             socket,
             output,
-        } => runtime.block_on(admin::events(follow, after, lines, socket, output.json)),
+        } => {
+            let filter = admin::event_filter(types, app, level, since);
+            runtime.block_on(admin::events(
+                follow,
+                after,
+                lines,
+                filter,
+                socket,
+                output.json,
+            ))
+        }
         Command::Logs(args) => runtime.block_on(async move {
             match args.command.clone() {
                 Some(admin::LogsCommand::Reopen {
@@ -7711,7 +7744,7 @@ async fn run_with(
                             }
                         }
                     }
-                    muru_controller::host::HostMessage::Event { kind, level, message, group, reason, evidence, time_unix_ms, number } => {
+                    muru_controller::host::HostMessage::Event { kind, level, message, group, reason, data, evidence, time_unix_ms, number } => {
                         // Issue 982: the host is told the event is
                         // recorded, and one it sends again, to a
                         // connection made again before it heard so, is
@@ -7737,7 +7770,7 @@ async fn run_with(
 
                         let release = format!("r{}", current.release);
                         run_admin::count_worker_event(&label, &release, &kind, &group, &reason);
-                        run_events.record_at(&kind, &format!("{label}@{release}"), &level, &message, time_unix_ms);
+                        run_events.record_at(&kind, &format!("{label}@{release}"), &level, &message, data.map(|data| *data), time_unix_ms);
 
                         if let (Some(mut evidence), Some(recorder)) = (evidence, &recorder) {
                             if KILLS.contains(&kind.as_str()) {

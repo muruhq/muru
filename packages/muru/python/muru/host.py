@@ -507,6 +507,16 @@ def resolve_app(
 
 UNNAMED_EVENTS = frozenset({"worker.started", "worker.ready"})
 
+# Issue 511: the reasons of the events a worker raises through the host,
+# and those of them that say how the worker was doing.
+
+STALL_EVENTS = frozenset({"worker.loop_stalled", "worker.gil_stalled"})
+REPORTED_REASONS = {
+    "worker.loop_stalled": "loop_stalled",
+    "worker.gil_stalled": "gil_stalled",
+    "request.soft_timeout": "soft_timeout",
+}
+
 # Section 11.5: how many events a host holds that no supervisor has said
 # it recorded, for the one that connects next. Past it the oldest held
 # goes.
@@ -2139,7 +2149,10 @@ class Host:
             self.routed[index] = path
 
         self.emit(
-            "worker.started", "info", f"worker {self.worker_name(index)} started as pid {pid}"
+            "worker.started",
+            "info",
+            f"worker {self.worker_name(index)} started as pid {pid}",
+            data=self.worker_data(index, pid),
         )
         return pid
 
@@ -3463,6 +3476,7 @@ class Host:
         group: str | None = None,
         reason: str | None = None,
         evidence: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
     ) -> None:
         """Log a worker event and pass it to the supervisor.
 
@@ -3473,6 +3487,8 @@ class Host:
         kind, except for the start-up lines every worker has. `evidence`
         names the requests the event is about, with the stacks of the
         threads serving them, for a development run's records (issue 706).
+        `data` is what the message says as fields (issue 511), the group
+        and the reason among them.
         The event is numbered and held until a supervisor says it is
         recorded, and sent again to the one that connects next if none
         does (section 11.5, issue 982): a send that succeeds says only
@@ -3500,8 +3516,34 @@ class Host:
         if evidence is not None:
             event["evidence"] = evidence
 
+        fields = {"group": group, "reason": reason, **(data or {})}
+        fields = {name: value for name, value in fields.items() if value not in (None, "")}
+
+        if fields:
+            event["data"] = fields
+
         self.hold_event(event)
         self.send_to_supervisor(event)
+
+    def worker_data(
+        self, index: int, pid: int | None, state: WorkerState | None = None, **more: Any
+    ) -> dict[str, Any]:
+        """Return the fields of an event about a worker (issue 511).
+
+        With its state, they include how long it has run, and what it
+        last reported of its requests and its memory, when it has. A
+        field that is None is left out of the event.
+        """
+
+        group, within = self.placement[index]
+        data: dict[str, Any] = {"group": group.name, "worker": within, "pid": pid, **more}
+
+        if state is not None:
+            data["uptime_ms"] = int((time.monotonic() - state.started_at) * 1000)
+            data["requests"] = state.requests if state.ready else None
+            data["rss_bytes"] = state.memory.get("rss")
+
+        return data
 
     # Section 11.7: the supervisor's questions, answered by the host or
     # passed to the workers.
@@ -3682,10 +3724,14 @@ class Host:
         if force:
             state.debug_sessions = 0
             self.replace(
-                state, "restarted on request, killed at once", "worker.restarted", hard=True
+                state,
+                "restarted on request, killed at once",
+                "worker.restarted",
+                RESTART_CAUSE,
+                hard=True,
             )
         else:
-            self.replace(state, "restarted on request", "worker.restarted")
+            self.replace(state, "restarted on request", "worker.restarted", RESTART_CAUSE)
 
         replacement = self.replacing[state.index]
 
@@ -3844,6 +3890,7 @@ class Host:
                 + ("is" if workers == 1 else "are")
                 + " to be replaced, each in its turn",
                 group=name or None,
+                data={"workers": workers},
             )
             self.advance_restart()
 
@@ -3970,6 +4017,7 @@ class Host:
             message,
             group=restart.group or None,
             reason="cancelled" if restart.cancelled is not None else None,
+            data={"workers": restart.total},
         )
 
     def tell_restart(self) -> None:
@@ -4343,11 +4391,19 @@ class Host:
             # past the soft timeout with where it was.
 
             if "event" in report:
+                kind = str(report["event"])
                 self.emit(
-                    str(report["event"]),
+                    kind,
                     str(report.get("level", "warning")),
                     f"worker {self.worker_name(state.index)} "
                     f"(pid {state.pid}): {report.get('message', '')}",
+                    data=self.worker_data(
+                        state.index,
+                        state.pid,
+                        state if kind in STALL_EVENTS else None,
+                        reason=REPORTED_REASONS.get(kind),
+                        request_id=report.get("request_id"),
+                    ),
                 )
 
                 if report["event"] == "debug.detached":
@@ -4517,7 +4573,7 @@ class Host:
             "memory",
         )
 
-    def note_memory_recycle(self, index: int) -> None:
+    def note_memory_recycle(self, index: int, pid: int) -> None:
         """Warn when one worker index keeps recycling for memory."""
 
         now = time.monotonic()
@@ -4537,6 +4593,7 @@ class Host:
                 "warning",
                 f"worker {self.worker_name(index)} "
                 f"was recycled for memory {len(recent)} times in the last hour",
+                data=self.worker_data(index, pid, reason="memory"),
             )
 
     def status_due(self) -> None:
@@ -4643,6 +4700,11 @@ class Host:
             "worker.ready",
             "info",
             f"worker {self.worker_name(state.index)} (pid {state.pid}) is ready",
+            data=self.worker_data(
+                state.index,
+                state.pid,
+                uptime_ms=int((time.monotonic() - state.started_at) * 1000),
+            ),
         )
         self.start_failures[state.index] = 0
         self.join_profiles(state)
@@ -4766,6 +4828,7 @@ class Host:
                 "requests": [request_id],
                 "threads": [evidence_thread(thread) for thread in serving],
             },
+            data=self.worker_data(state.index, state.pid, request_id=request_id),
         )
 
     def past_deadline_ended(
@@ -5024,7 +5087,7 @@ class Host:
         log(f"worker {self.worker_name(index)} (pid {state.pid}) {reason}; replacing it")
 
         if cause == "memory":
-            self.note_memory_recycle(index)
+            self.note_memory_recycle(index, state.pid)
 
         if cause in MEMORY_CAUSES:
             self.capture_objects(state, replacement)
@@ -5306,7 +5369,8 @@ class Host:
             f"worker {self.worker_name(swap.index)} (pid {swap.pid}) waits to be replaced "
             f"({swap.reason}): {words}",
             group=group.name,
-            reason=word,
+            reason=swap.cause,
+            data=self.worker_data(swap.index, swap.pid, waiting_for=word),
         )
 
     def away_from_group(self, index: int) -> int | None:
@@ -5396,6 +5460,12 @@ class Host:
             group=self.group_of(replacement.index).name,
             reason=replacement.cause,
             evidence=replacement.evidence,
+            data=self.worker_data(
+                replacement.index,
+                replacement.old_pid,
+                self.states.get(replacement.old_pid),
+                new_pid=replacement.new_pid,
+            ),
         )
 
     def abandon_requests(
@@ -5892,6 +5962,10 @@ class Host:
             if self.stopping:
                 continue
 
+            # Issue 511: the fields of whichever event says it has gone.
+
+            ended = self.worker_data(index, pid, gone, **exit_fields(status))
+
             replacement = self.replacing.get(index)
             killed_here = (
                 replacement is not None and replacement.old_pid == pid and replacement.killed
@@ -5912,6 +5986,7 @@ class Host:
                         index,
                         f"worker {self.worker_name(index)} (pid {pid}) "
                         "was killed by the kernel for memory",
+                        ended,
                     )
                     continue
 
@@ -5921,6 +5996,7 @@ class Host:
                     f"worker {self.worker_name(index)} (pid {pid}) stopped: scaled in",
                     group=self.group_of(index).name,
                     reason="scaled_in",
+                    data=ended,
                 )
                 continue
 
@@ -5940,6 +6016,7 @@ class Host:
                         f"worker {self.worker_name(index)} (pid {pid}) "
                         "was killed by the kernel for memory while "
                         f"being replaced by pid {replacement.new_pid}",
+                        {**ended, "new_pid": replacement.new_pid},
                     )
                     continue
 
@@ -5962,6 +6039,7 @@ class Host:
                     group=self.group_of(index).name,
                     reason=replacement.cause,
                     evidence=replacement.evidence,
+                    data=self.worker_data(index, pid, gone, new_pid=replacement.new_pid),
                 )
                 continue
 
@@ -5982,6 +6060,7 @@ class Host:
                             f"worker {self.worker_name(index)} "
                             f"replacement (pid {pid}) was killed by the kernel "
                             f"for memory before it was ready; pid {old.pid} keeps serving",
+                            ended,
                         )
                         continue
 
@@ -5992,6 +6071,7 @@ class Host:
                         f"{describe(status)} before it was ready; pid {old.pid} keeps serving",
                         group=self.group_of(index).name,
                         reason="start_failed",
+                        data=ended,
                     )
                     continue
 
@@ -6028,6 +6108,7 @@ class Host:
                             f"{describe(status)}; it is given up",
                             group=group.name,
                             reason="oom_killed" if oom_killed else "start_failed",
+                            data=ended,
                         )
                         self.announce()
                         continue
@@ -6037,6 +6118,7 @@ class Host:
                             index,
                             f"worker {self.worker_name(index)} (pid {pid}) "
                             "was killed by the kernel for memory",
+                            ended,
                         )
 
                     log(
@@ -6062,6 +6144,7 @@ class Host:
                     index,
                     f"worker {self.worker_name(index)} (pid {pid}) "
                     "was killed by the kernel for memory, restarting",
+                    ended,
                 )
             elif timed_out:
                 self.emit(
@@ -6071,6 +6154,7 @@ class Host:
                     f"the start timeout of {self.start_timeout_of(index):g} s, restarting",
                     group=self.group_of(index).name,
                     reason="start_failed",
+                    data=ended,
                 )
             else:
                 self.emit(
@@ -6080,6 +6164,7 @@ class Host:
                     f"exited with {describe(status)}, restarting",
                     group=self.group_of(index).name,
                     reason="crashed",
+                    data=ended,
                 )
 
             self.restart_after[index] = time.monotonic() + RESTART_DELAY_SECONDS
@@ -6126,7 +6211,7 @@ class Host:
         self.oom_kills += 1
         return True
 
-    def report_oom_kill(self, index: int, message: str) -> None:
+    def report_oom_kill(self, index: int, message: str, data: dict[str, Any]) -> None:
         """Raise the event for a worker the kernel killed for memory."""
 
         self.emit(
@@ -6135,6 +6220,7 @@ class Host:
             message,
             group=self.group_of(index).name,
             reason="oom_killed",
+            data=data,
         )
 
     def restart_due(self) -> None:
@@ -6542,6 +6628,16 @@ def children_of(pid: int) -> set[int]:
             children.add(int(entry))
 
     return children
+
+
+def exit_fields(status: int) -> dict[str, Any]:
+    """Return a waitpid status as the fields of an event: the exit status or the signal."""
+
+    if os.WIFEXITED(status):
+        return {"exit_status": os.WEXITSTATUS(status)}
+    if os.WIFSIGNALED(status):
+        return {"signal": signal.Signals(os.WTERMSIG(status)).name}
+    return {}
 
 
 def describe(status: int) -> str:

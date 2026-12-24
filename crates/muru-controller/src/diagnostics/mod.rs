@@ -391,6 +391,7 @@ pub fn event_message(event: crate::model::Event) -> pb::Event {
         subject: event.subject,
         level: event.level.to_owned(),
         message: event.message,
+        data: event.data,
     }
 }
 

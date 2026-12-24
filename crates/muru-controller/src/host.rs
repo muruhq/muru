@@ -75,6 +75,8 @@ pub enum HostMessage {
         /// The reason as one word, for the counters of section 11.1:
         /// why a worker was recycled or how it exited.
         reason: String,
+        /// What the message says, as fields (issue 511).
+        data: Option<Box<muru_proto::admin::v1::EventData>>,
         /// Evidence of a timeout or a killed worker for the records of
         /// the requests it names (issue 706), which only a development
         /// run keeps.
@@ -414,6 +416,37 @@ fn generations(value: &serde_json::Value) -> Vec<GcGeneration> {
         .unwrap_or_default()
 }
 
+/// The data of a host's event (issue 511). A host of an earlier version
+/// sends the worker's group and the reason alone, beside the message; its
+/// `worker.swap_waiting` gave there what the swap waited for.
+fn event_data(value: &serde_json::Value) -> Option<muru_proto::admin::v1::EventData> {
+    if let Some(data) = value.get("data") {
+        return serde_json::from_value(data.clone()).ok();
+    }
+
+    let text = |name: &str| {
+        value[name]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let (group, word) = (text("group"), text("reason"));
+
+    if group.is_none() && word.is_none() {
+        return None;
+    }
+
+    let waits = value["kind"].as_str() == Some("worker.swap_waiting");
+    let (reason, waiting_for) = if waits { (None, word) } else { (word, None) };
+
+    Some(muru_proto::admin::v1::EventData {
+        group,
+        reason,
+        waiting_for,
+        ..Default::default()
+    })
+}
+
 /// The evidence an event or a capture carries (issue 706): the event's
 /// kind and message, and under `evidence` the worker, its pid, why it was
 /// killed, the requests the capture names and its threads serving them.
@@ -525,6 +558,7 @@ impl HostMessage {
                 message: value["message"].as_str().unwrap_or_default().to_owned(),
                 group: value["group"].as_str().unwrap_or_default().to_owned(),
                 reason: value["reason"].as_str().unwrap_or_default().to_owned(),
+                data: event_data(&value).map(Box::new),
                 evidence: value.get("evidence").map(|_| evidence(&value)),
                 time_unix_ms: value["time_unix_ms"].as_u64(),
                 number: value["seq"].as_u64().map(|seq| EventNumber {
@@ -3924,6 +3958,50 @@ mod tests {
             parsed,
             Some(HostMessage::Imports { part: 1, parts: 2, ref data }) if data == "x"
         ));
+    }
+
+    #[test]
+    fn an_events_data_is_read_and_made_of_what_an_earlier_host_sends() {
+        let data = |line: &str| match HostMessage::parse(line) {
+            Some(HostMessage::Event { data, .. }) => data.map(|data| *data),
+            other => panic!("{other:?}"),
+        };
+
+        let sent = data(
+            r#"{"type":"event","kind":"worker.exited","level":"warning","message":"gone",
+                "group":"default","reason":"crashed",
+                "data":{"group":"default","worker":1,"pid":7,"reason":"crashed","signal":"SIGSEGV",
+                "later":"a field this version does not know"}}"#,
+        )
+        .unwrap();
+        assert_eq!((sent.worker, sent.pid), (Some(1), Some(7)));
+        assert_eq!(sent.signal.as_deref(), Some("SIGSEGV"));
+        assert_eq!(sent.requests, None);
+
+        // An earlier host sends the group and the reason beside the
+        // message, and of a swap what it waits for as the reason.
+
+        let earlier = data(
+            r#"{"type":"event","kind":"worker.recycled","level":"info","message":"",
+                "group":"slow","reason":"memory"}"#,
+        )
+        .unwrap();
+        assert_eq!(earlier.group.as_deref(), Some("slow"));
+        assert_eq!(earlier.reason.as_deref(), Some("memory"));
+
+        let waits = data(
+            r#"{"type":"event","kind":"worker.swap_waiting","level":"info","message":"",
+                "group":"default","reason":"surge"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (waits.reason, waits.waiting_for.as_deref()),
+            (None, Some("surge"))
+        );
+        assert_eq!(
+            data(r#"{"type":"event","kind":"host.events_dropped","level":"warning","message":""}"#),
+            None
+        );
     }
 
     #[test]
