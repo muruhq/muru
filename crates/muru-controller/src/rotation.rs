@@ -465,10 +465,23 @@ fn compress(archive: &Path, how: Compress) -> std::io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Write an archive's compressed form to `partial`.
+/// Write an archive's compressed form to `partial`, with the archive's
+/// mode and owner from before its first byte (issue 1444).
 fn write_compressed(archive: &Path, partial: &Path, how: Compress) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let mut input = std::fs::File::open(archive)?;
-    let output = std::fs::File::create(partial)?;
+
+    // Private until it has the archive's mode, so nobody the mode shuts
+    // out can open it in between.
+
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(partial)?;
+    match_mode_and_owner(&output, partial, &input.metadata()?)?;
 
     let output = match how {
         Compress::Zstd => {
@@ -809,17 +822,21 @@ mod tests {
     }
 
     #[test]
-    fn a_compressed_archive_is_whole() {
+    fn a_compressed_archive_is_whole_and_keeps_the_logs_mode() {
         use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
 
         for (how, suffix) in [(Compress::Gzip, "gz"), (Compress::Zstd, "zst")] {
             let dir = tempfile::tempdir().unwrap();
             let archive = dir.path().join("a.log.20260101-000000");
             std::fs::write(&archive, "a line\n".repeat(1000)).unwrap();
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
 
             let finished = compress(&archive, how).unwrap();
             let name = format!("a.log.20260101-000000.{suffix}");
             assert_eq!(names(dir.path()), [name.as_str()]);
+            let mode = std::fs::metadata(&finished).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
 
             let file = std::fs::File::open(&finished).unwrap();
             let mut text = String::new();
