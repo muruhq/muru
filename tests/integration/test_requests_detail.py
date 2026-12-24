@@ -389,8 +389,13 @@ def test_a_worker_and_an_edge_that_do_not_both_know_the_frame_work_together(
     # does: the edge has the thread from the response head alone.
 
     assert THREAD not in frames_of(worker, old)
-    detail.send("/quiet?seconds=1")
-    running = detail.once("/quiet?seconds=1", lambda row: row.state == "running")
+
+    # The reader hears of the request with a batch, half a second in, and
+    # the thread would come with a later one, so the request runs for
+    # well past the sleep.
+
+    detail.send("/quiet?seconds=3")
+    running = detail.once("/quiet?seconds=3", lambda row: row.state == "running")
     time.sleep(0.6)
     assert not detail.told(running.target).HasField("thread")
     assert detail.record(running.target)["status"] == 200
