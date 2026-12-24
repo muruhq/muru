@@ -184,9 +184,14 @@ def test_worker_events_carry_fields_and_are_filtered(tmp_path: Path, receiver: R
     try:
         daemon.deploy("shop", SHOP, "--processes", "1", "--max-requests", "20")
 
-        while not listed("--type", "worker.recycled"):
+        # A worker is recycled after max_requests and up to a tenth more,
+        # and the event comes once the old process has gone. Requests sent
+        # until then would take the new worker to its own limit.
+
+        for _ in range(22):
             assert daemon.get("/").status == 200
 
+        wait_for(lambda: bool(listed("--type", "worker.recycled")))
         (recycled,) = listed("--type", "worker.recycled", "--app", "shop@r1")
         data = recycled["data"]
         assert recycled["message"].startswith(
