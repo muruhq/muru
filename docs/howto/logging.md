@@ -738,6 +738,9 @@ names what was rotated.
 
 An archive's name is the log's with the UTC time of the rotation, as
 `access.log.20261025-000000`, and `.zst` or `.gz` once it is compressed.
+A file with one of those endings is complete, so it can be copied
+elsewhere as soon as it appears: while it is being written its name ends
+in `.partial`, which is not an archive to take.
 A rotation in a second that already has an archive of the log takes the
 next second's time. The names are the same whether the size, the clock
 or `muructl logs rotate` rotated the file, and are not configurable.
