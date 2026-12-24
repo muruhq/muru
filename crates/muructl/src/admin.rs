@@ -4107,6 +4107,20 @@ fn print_inspect(response: &pb::DebugResponse) {
             .collect();
         println!("  threads: {}", threads.join(", "));
 
+        // Section 6.4: the interval in force, whoever set it.
+
+        if let Some(us) = settings["switch_interval_us"].as_u64() {
+            println!(
+                "  switch interval: {}{}",
+                muru_config::format_switch_interval(us),
+                if settings["gil_enabled"].as_bool() == Some(false) {
+                    ", which does nothing without a GIL"
+                } else {
+                    ""
+                }
+            );
+        }
+
         if let Some(count) = result["descriptors"]["count"].as_u64() {
             println!("  {count} open descriptors");
         }
@@ -5795,6 +5809,12 @@ pub struct ReleaseArgs {
     #[arg(long, value_name = "N")]
     pub(crate) concurrency: Option<u32>,
 
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms. A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    pub(crate) switch_interval: Option<u64>,
+
     /// The preload mode: auto, true or false.
     #[arg(long, value_name = "MODE")]
     pub(crate) preload: Option<muru_config::Preload>,
@@ -7396,6 +7416,7 @@ impl ReleaseArgs {
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval,
             preload: self
                 .preload
                 .map(|value| value.as_str().to_owned())
@@ -9309,9 +9330,9 @@ pub enum AppCommand {
     Set(Box<AppSetArgs>),
 
     /// Remove release settings from the application, by key: processes,
-    /// threads, sync_threads, concurrency, max_requests, max_lifetime,
-    /// max_surge, max_unavailable, keep_releases, timeouts.KEY, memory.KEY, env.NAME,
-    /// or env for every variable.
+    /// threads, sync_threads, concurrency, switch_interval, max_requests,
+    /// max_lifetime, max_surge, max_unavailable, keep_releases,
+    /// timeouts.KEY, memory.KEY, env.NAME, or env for every variable.
     Unset(Box<AppUnsetArgs>),
 
     /// Show the release settings the application gives its releases.
@@ -9349,6 +9370,12 @@ pub struct AppSetArgs {
     /// Requests an ASGI worker's event loop takes at once.
     #[arg(long, value_name = "N")]
     concurrency: Option<u32>,
+
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms. A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    switch_interval: Option<u64>,
 
     /// Replace a worker after this many requests, with jitter.
     #[arg(long, value_name = "N")]
@@ -9495,6 +9522,7 @@ impl AppSetArgs {
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval,
             max_requests: self.max_requests,
             max_lifetime_ms: self
                 .max_lifetime

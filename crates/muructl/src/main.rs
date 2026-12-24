@@ -736,6 +736,12 @@ struct RunArgs {
     #[arg(long, value_name = "N")]
     concurrency: Option<usize>,
 
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms (default Python's own, 5ms). A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    switch_interval: Option<u64>,
+
     /// Import the application in the host before forking: auto preloads
     /// when the import is fork-safe and imports per worker otherwise, true
     /// fails instead, false imports in each worker (default auto).
@@ -3139,6 +3145,8 @@ struct Resolved {
     mounts: std::collections::BTreeMap<String, muru_config::Mount>,
     /// Logging defaults from the table (section 11.4).
     logging: Option<muru_config::Logging>,
+    /// The GIL switch interval, in microseconds (section 6.4).
+    switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced (section 7.7).
     max_requests: Option<u64>,
     /// How long a worker lives before it is replaced (section 7.7).
@@ -4024,6 +4032,14 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
                 Some(logging)
             }
             None => None,
+        },
+        switch_interval_us: match (args.switch_interval, &table.switch_interval) {
+            (Some(us), _) => Some(us),
+            (None, Some(text)) => Some(
+                muru_config::parse_switch_interval(text)
+                    .map_err(|error| anyhow::anyhow!("[tool.muru] switch_interval: {error}"))?,
+            ),
+            (None, None) => None,
         },
         max_requests,
         max_lifetime: match (args.max_lifetime, &table.max_lifetime) {
@@ -5313,6 +5329,14 @@ fn host_spec(
                 concurrency: group.concurrency.unwrap_or(resolved.concurrency),
                 timeouts: group_timeouts(name, group.timeouts.as_ref(), &timeouts)?,
                 memory: group_memory(name, group.memory.as_ref(), &memory)?,
+                switch_interval_us: match &group.switch_interval {
+                    Some(text) => {
+                        Some(muru_config::parse_switch_interval(text).map_err(|error| {
+                            anyhow::anyhow!("[tool.muru.groups.{name}] switch_interval: {error}")
+                        })?)
+                    }
+                    None => resolved.switch_interval_us,
+                },
                 max_requests: match group.max_requests {
                     Some(0) => {
                         anyhow::bail!("[tool.muru.groups.{name}] max_requests must be at least 1")
@@ -5405,6 +5429,7 @@ fn host_spec(
             .as_ref()
             .and_then(|logging| logging.python.clone())
             .unwrap_or_default(),
+        switch_interval_us: resolved.switch_interval_us,
         max_requests: resolved.max_requests,
         max_lifetime: resolved.max_lifetime,
         max_surge: resolved.max_surge,

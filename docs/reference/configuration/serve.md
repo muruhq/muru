@@ -154,6 +154,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `shutdown_delay` | string | `"0s"` | How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response. |
 | `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
+| `switch_interval` | string | Python's own, 5ms | How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Threads per WSGI worker. |
 | `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |

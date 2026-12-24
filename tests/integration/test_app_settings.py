@@ -21,9 +21,18 @@ def test_a_setting_on_the_application_reaches_every_later_release(tmp_path: Path
         # Set before the first deploy, so the application is made for it.
 
         set_ = daemon.muructl(
-            "app", "set", "shop", "--env", "DATABASE_URL=postgres://db/shop", "--threads", "3"
+            "app",
+            "set",
+            "shop",
+            "--env",
+            "DATABASE_URL=postgres://db/shop",
+            "--threads",
+            "3",
+            "--switch-interval",
+            "0.5ms",
         )
         assert set_.returncode == 0, set_.stderr
+        assert "switch_interval = 0.5ms" in set_.stdout, set_.stdout
         assert "no running release changes" in set_.stdout, set_.stdout
         assert "env.DATABASE_URL = postgres://db/shop" in set_.stdout, set_.stdout
 
@@ -41,6 +50,7 @@ def test_a_setting_on_the_application_reaches_every_later_release(tmp_path: Path
         assert inspected["workers"][0]["result"]["environment"]["DATABASE_URL"] == (
             "postgres://db/shop"
         )
+        assert inspected["workers"][0]["result"]["settings"]["switch_interval_us"] == 500
 
         plan = daemon.muructl("deploy", "shop", str(SHOP), "--python", sys.executable, "--dry-run")
         assert "env DATABASE_URL (the application)" in plan.stdout, plan.stdout
@@ -54,6 +64,7 @@ def test_a_setting_on_the_application_reaches_every_later_release(tmp_path: Path
 
         exported = tomllib.loads(daemon.muructl("deployment", "export").stdout)
         assert exported["app"]["shop"]["threads"] == 3, exported
+        assert exported["app"]["shop"]["switch_interval"] == "0.5ms", exported
         assert exported["app"]["shop"]["env"] == {"DATABASE_URL": "postgres://db/shop"}
 
         unset = daemon.muructl("app", "unset", "shop", "env.DATABASE_URL", "--json")

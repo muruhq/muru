@@ -1474,7 +1474,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "set_app_settings",
-            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall, start) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
+            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, switch_interval, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall, start) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
             changes: true,
             properties: json!({
                 "app": {"type": "string"},
@@ -1484,6 +1484,7 @@ fn specs() -> Vec<Spec> {
                 "threads": {"type": "integer"},
                 "sync_threads": {"type": "integer"},
                 "concurrency": {"type": "integer"},
+                "switch_interval": {"type": "string", "description": "A duration such as 2ms"},
                 "max_requests": {"type": "integer"},
                 "max_lifetime": {"type": "string", "description": "A duration such as 1h"},
                 "max_surge": {"type": "integer", "description": "Workers a group may run over its count while workers are swapped"},
@@ -1502,6 +1503,7 @@ fn specs() -> Vec<Spec> {
                     ("threads", "--threads"),
                     ("sync_threads", "--sync-threads"),
                     ("concurrency", "--concurrency"),
+                    ("switch_interval", "--switch-interval"),
                     ("max_requests", "--max-requests"),
                     ("max_lifetime", "--max-lifetime"),
                     ("max_surge", "--max-surge"),
@@ -1531,7 +1533,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "unset_app_settings",
-            description: "Remove release settings from an application by key (processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts.KEY, memory.KEY, env.NAME, or env for every variable), or every one with all. No running release changes.",
+            description: "Remove release settings from an application by key (processes, threads, sync_threads, concurrency, switch_interval, max_requests, max_lifetime, max_surge, max_unavailable, timeouts.KEY, memory.KEY, env.NAME, or env for every variable), or every one with all. No running release changes.",
             changes: true,
             properties: json!({
                 "app": {"type": "string"},

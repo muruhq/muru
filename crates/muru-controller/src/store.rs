@@ -3358,6 +3358,7 @@ pub(crate) mod tests {
             logging: Default::default(),
             max_requests: None,
             max_lifetime_ms: None,
+            switch_interval_us: None,
             max_surge: muru_config::DEFAULT_MAX_SURGE,
             max_unavailable: muru_config::DEFAULT_MAX_UNAVAILABLE,
             timeouts: Default::default(),

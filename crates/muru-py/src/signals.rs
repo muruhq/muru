@@ -151,6 +151,31 @@ pub(crate) fn settle_gil_enabled(py: Python<'_>) {
     GIL_ENABLED.settle(py);
 }
 
+/// The GIL switch interval when the worker started to serve, in
+/// microseconds; zero before that (section 6.4).
+static SWITCH_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+
+/// Keep the GIL switch interval in force while the caller holds the
+/// interpreter, for the same reason: whoever set it, the application's
+/// code included, has by the time the worker serves.
+pub(crate) fn settle_switch_interval(py: Python<'_>) {
+    let seconds: f64 = py
+        .import("sys")
+        .and_then(|sys| sys.call_method0("getswitchinterval"))
+        .and_then(|interval| interval.extract())
+        .unwrap_or(0.0);
+
+    SWITCH_INTERVAL_US.store((seconds * 1e6).round() as u64, Ordering::Relaxed);
+}
+
+/// The switch interval as a member of a status line, once it is known.
+fn switch_interval_field() -> String {
+    match SWITCH_INTERVAL_US.load(Ordering::Relaxed) {
+        0 => String::new(),
+        us => format!(",\"switch_interval_us\":{us}"),
+    }
+}
+
 /// Whether the interpreter runs with a GIL: always, unless it is a
 /// free-threaded build with the GIL off. Asked when first needed, with
 /// the interpreter taken only if `settle_gil_enabled` has not run; two
@@ -160,7 +185,8 @@ pub(crate) fn gil_enabled() -> bool {
 }
 
 /// The signals as fields to add to a status line: the CPU time, whether
-/// the interpreter has a GIL, and the three histograms with their sums.
+/// the interpreter has a GIL and its switch interval, and the three
+/// histograms with their sums.
 pub fn report_fields() -> String {
     format!(
         ",\"cpu_ms\":{},\"gil_enabled\":{},\"gil_wait\":{},\"gil_wait_us\":{},\"loop_lag\":{},\"loop_lag_us\":{},\"handoff_wait\":{},\"handoff_wait_us\":{}",
@@ -172,7 +198,8 @@ pub fn report_fields() -> String {
         LOOP_LAG.sum_us(),
         HANDOFF_WAIT.cumulative(),
         HANDOFF_WAIT.sum_us()
-    ) + &LOOP_WAITING.report_fields()
+    ) + &switch_interval_field()
+        + &LOOP_WAITING.report_fields()
         + &crate::gc::report_field()
 }
 

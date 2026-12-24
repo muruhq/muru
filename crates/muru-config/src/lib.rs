@@ -24,7 +24,9 @@ pub mod schema;
 pub mod templates;
 pub mod vars;
 
-pub use muru_common::durations::{format_duration, parse_duration};
+pub use muru_common::durations::{
+    format_duration, format_switch_interval, parse_duration, parse_switch_interval,
+};
 pub use muru_common::listen;
 
 /// The interface an entrypoint speaks.
@@ -984,6 +986,13 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub concurrency: Option<usize>,
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms, as `sys.setswitchinterval` takes
+    /// it (section 6.4). A value the application's own code sets holds
+    /// over it, and it does nothing in a worker without a GIL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub switch_interval: Option<String>,
     /// How the group is scaled (sections 7.2 and 7.4); static when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling: Option<Scaling>,
@@ -1655,6 +1664,13 @@ pub struct Release {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
     pub concurrency: Option<usize>,
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms, as `sys.setswitchinterval` takes
+    /// it (section 6.4). A value the application's own code sets holds
+    /// over it, and it does nothing in a worker without a GIL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "Python's own, 5ms"))]
+    pub switch_interval: Option<String>,
     /// How the default group is scaled (sections 7.2 and 7.4); static
     /// when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8053,7 +8069,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
     }
 
     let timeouts = table.timeouts.as_ref();
-    let worker_keys: [(&str, bool); 28] = [
+    let worker_keys: [(&str, bool); 29] = [
         ("entrypoint", !table.entrypoint.is_empty()),
         ("interface", table.interface.is_some()),
         ("handoff", table.handoff.is_some()),
@@ -8064,6 +8080,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         ("threads", table.threads.is_some()),
         ("sync_threads", table.sync_threads.is_some()),
         ("concurrency", table.concurrency.is_some()),
+        ("switch_interval", table.switch_interval.is_some()),
         ("scaling", table.scaling.is_some()),
         ("preload", table.preload.is_some()),
         ("hooks", table.hooks.is_some()),
@@ -8650,6 +8667,12 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the source's, else 1000"))]
     pub concurrency: Option<usize>,
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms, for every release, over the
+    /// source's. A value the application's own code sets holds over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the source's, else Python's own, 5ms"))]
+    pub switch_interval: Option<String>,
     /// Requests a worker serves before it is replaced, for every release,
     /// over the source's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8871,6 +8894,7 @@ impl App {
             threads,
             sync_threads,
             concurrency,
+            switch_interval,
             max_requests,
             max_lifetime,
             max_surge,
@@ -8902,6 +8926,7 @@ impl App {
             || threads.is_some()
             || sync_threads.is_some()
             || concurrency.is_some()
+            || switch_interval.is_some()
             || max_requests.is_some()
             || max_lifetime.is_some()
             || max_surge.is_some()
@@ -8939,6 +8964,7 @@ impl App {
             threads,
             sync_threads,
             concurrency,
+            switch_interval,
             max_requests,
             max_lifetime,
             max_surge,
@@ -8970,6 +8996,7 @@ impl App {
         self.threads = threads;
         self.sync_threads = sync_threads;
         self.concurrency = concurrency;
+        self.switch_interval = switch_interval;
         self.max_requests = max_requests;
         self.max_lifetime = max_lifetime;
         self.max_surge = max_surge;
@@ -10490,6 +10517,13 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
     pub concurrency: Option<u32>,
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms, as `sys.setswitchinterval` takes
+    /// it (section 6.4). A value the application's own code sets holds
+    /// over it, and it does nothing in a worker without a GIL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "Python's own, 5ms"))]
+    pub switch_interval: Option<String>,
     /// Whether the application is imported before the workers are forked:
     /// `auto`, `true` or `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10775,6 +10809,13 @@ pub struct ToolMuru {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
     pub concurrency: Option<usize>,
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms, as `sys.setswitchinterval` takes
+    /// it (section 6.4). A value the application's own code sets holds
+    /// over it, and it does nothing in a worker without a GIL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "Python's own, 5ms"))]
+    pub switch_interval: Option<String>,
     /// How the default group is scaled (sections 7.2 and 7.4); static
     /// when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

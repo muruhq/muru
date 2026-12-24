@@ -61,6 +61,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `serve` | table, {ref}`[tool.muru.serve] <config-project-tool-muru-serve>` |  | How `muructl serve` runs the project in a container, which the daemon and `muructl run` ignore. |
 | `services` | table of tables, {ref}`[tool.muru.services.NAME] <config-project-tool-muru-services-name>` |  | Services the application declares, by name: commands kept running beside the release while it serves. |
 | `static` | array of tables, {ref}`[[tool.muru.static]] <config-project-tool-muru-static>` |  | The application's own static directories, served by the edge from the release's source, which is the project directory under `muructl run`. |
+| `switch_interval` | string | Python's own, 5ms | How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Application threads per worker. |
 | `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The timeouts the host enforces on its workers, and those of a request the release serves, which the edge enforces. |
@@ -244,6 +245,7 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | `paths` | array of strings |  | Path patterns: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it. Across all groups the path with more segments wins, and between two of a length the one with a literal segment where the other first has `*`. |
 | `processes` | integer | the release's, or `scaling.min_workers` when higher | The group's worker processes. |
 | `scaling` | table, {ref}`[tool.muru.scaling] <config-project-tool-muru-scaling>` |  | How the group is scaled; static when absent. |
+| `switch_interval` | string | the release's | How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL. |
 | `sync_threads` | integer | the release's | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | the release's | Application threads per worker. |
 | `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's. |
@@ -602,6 +604,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
 | `static` | array of tables, {ref}`[[tool.muru.static]] <config-project-tool-muru-static>` |  | Directories of files the edge serves under `muructl serve`, as entries with the keys of `[[tool.muru.static]]`, each in place of the project's entry with the same path prefix, or added to them. A key of the project's own serve table; in the file `muructl serve --config` names the entries are `[[static]]`. |
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
+| `switch_interval` | string | Python's own, 5ms | How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Threads per WSGI worker. |
 | `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |

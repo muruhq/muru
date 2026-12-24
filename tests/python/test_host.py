@@ -139,6 +139,54 @@ def test_a_group_recycles_by_its_own_settings_else_the_releases(tmp_path: Path) 
             host.parse_group_recycle(text)
 
 
+def test_a_worker_takes_its_groups_switch_interval_unless_the_application_set_one(
+    tmp_path: Path,
+) -> None:
+    release = host.Release("plain_wsgi:application", None, host.Context(app="plain_wsgi"))
+    _, own = host.parse_group_switch_interval("api=500")
+    before = sys.getswitchinterval()
+
+    def after_the_fork(interval_before_load: int | None, group: int) -> int:
+        """The interval of a worker of a group, forked with what is in force."""
+
+        instance = host.Host(
+            release,
+            str(tmp_path),
+            workers=1,
+            threads=1,
+            groups=[host.Group("api", 1, 1, 1, 1, **own)],
+            switch_interval=2000,
+            interval_before_load=interval_before_load,
+        )
+        instance.apply_switch_interval(instance.groups[group])
+        return host.switch_interval()
+
+    try:
+        # Python keeps whole microseconds, and every count comes back.
+
+        for microseconds in (1, 100, 1234, 5000):
+            host.set_switch_interval(microseconds)
+            assert host.switch_interval() == microseconds
+
+        # Nothing set it while the host loaded, or the worker loads.
+
+        host.set_switch_interval(2000)
+        assert after_the_fork(2000, group=1) == 500
+        assert after_the_fork(None, group=0) == 2000
+
+        # The application set it to 1 ms while the host loaded.
+
+        host.set_switch_interval(1000)
+        assert after_the_fork(2000, group=0) == 1000
+        assert after_the_fork(2000, group=1) == 1000
+    finally:
+        sys.setswitchinterval(before)
+
+    for text in ("api=0", "api=0.5", "api", "=500"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            host.parse_group_switch_interval(text)
+
+
 def test_each_mounts_path_hint_settings_are_read_from_one_argument() -> None:
     """Section 4.9: the roots a mount's workers open hinted files beneath,
     and its second header, by mount name, the default mount's under ""."""

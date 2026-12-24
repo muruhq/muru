@@ -723,6 +723,11 @@
           "$ref": "#/$defs/Scaling",
           "description": "How the group is scaled; static when absent."
         },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+          "type": "string",
+          "x-default": "the release's"
+        },
         "sync_threads": {
           "description": "Threads for synchronous code called from an ASGI application.",
           "format": "uint",
@@ -2171,6 +2176,11 @@
           "description": "The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project.",
           "type": "string"
         },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+          "type": "string",
+          "x-default": "Python's own, 5ms"
+        },
         "sync_threads": {
           "default": 8,
           "description": "Threads for synchronous code called from an ASGI application.",
@@ -2928,6 +2938,11 @@
         "$ref": "#/$defs/StaticDir"
       },
       "type": "array"
+    },
+    "switch_interval": {
+      "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+      "type": "string",
+      "x-default": "Python's own, 5ms"
     },
     "sync_threads": {
       "default": 8,

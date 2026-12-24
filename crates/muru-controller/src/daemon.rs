@@ -10694,6 +10694,7 @@ impl Daemon {
                 .read()
                 .expect("python logging poisoned")
                 .layered(&spec.logging),
+            switch_interval_us: spec.switch_interval_us,
             max_requests: spec.max_requests,
             max_lifetime: spec.max_lifetime_ms.map(Duration::from_millis),
             max_surge: spec.swap().0,
@@ -10732,6 +10733,7 @@ impl Daemon {
                     concurrency: group.concurrency as usize,
                     timeouts: group.timeouts.resolve(&spec.timeouts),
                     memory: group.memory.clone().unwrap_or_else(|| spec.memory.clone()),
+                    switch_interval_us: group.switch_interval_us.or(spec.switch_interval_us),
                     max_requests: group.max_requests.or(spec.max_requests),
                     max_lifetime: group
                         .max_lifetime_ms

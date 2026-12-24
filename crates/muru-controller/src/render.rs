@@ -514,6 +514,14 @@ fn workers(
         requests: table.requests,
         rewrite: table.rewrite,
         logging: table.logging,
+        switch_interval: writer.one(
+            "switch_interval",
+            request
+                .switch_interval_us
+                .map(muru_config::format_switch_interval),
+            table.switch_interval,
+            None,
+        ),
         max_requests: writer.one(
             "max_requests",
             request.max_requests,
@@ -1092,6 +1100,7 @@ run = ['python', 'manage.py', 'migrate']
                 "timeouts.hard_timeout",
                 "memory.soft_limit",
                 "memory.hard_limit",
+                "switch_interval",
                 "max_requests",
                 "max_lifetime"
             ]

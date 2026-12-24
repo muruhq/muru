@@ -154,6 +154,11 @@
           "type": "string",
           "x-default": "the one release an apply adds, else the one that serves"
         },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, for every release, over the source's. A value the application's own code sets holds over it.",
+          "type": "string",
+          "x-default": "the source's, else Python's own, 5ms"
+        },
         "sync_threads": {
           "description": "Threads for synchronous code called from an ASGI application, for every release, over the source's.",
           "format": "uint",
@@ -1117,6 +1122,11 @@
         "scaling": {
           "$ref": "#/$defs/Scaling",
           "description": "How the group is scaled; static when absent."
+        },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+          "type": "string",
+          "x-default": "the release's"
         },
         "sync_threads": {
           "description": "Threads for synchronous code called from an ASGI application.",
@@ -2337,6 +2347,11 @@
           "description": "The signal that stops an `http` release's instance gracefully: TERM, INT, QUIT, HUP, USR1, USR2 or WINCH. Required by the generic profile; the other profiles know their server's.",
           "type": "string",
           "x-default": "the profile's, `TERM`"
+        },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+          "type": "string",
+          "x-default": "Python's own, 5ms"
         },
         "sync_threads": {
           "default": 8,

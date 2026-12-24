@@ -5342,6 +5342,13 @@ fn resolve_settings(
             ));
         }
 
+        let switch_interval_us = group
+            .switch_interval
+            .as_deref()
+            .map(muru_config::parse_switch_interval)
+            .transpose()
+            .map_err(|error| format!("worker group {name}: switch_interval: {error}"))?;
+
         // Section 4.6: how long a request waits for one of the group's
         // workers, the one limit on a request that is a group's.
 
@@ -5379,6 +5386,7 @@ fn resolve_settings(
                 .sync_threads
                 .map_or(sync_threads, |value| value as u32),
             concurrency: group.concurrency.map_or(concurrency, |value| value as u32),
+            switch_interval_us,
             scaling: group_scaling,
             timeouts: group_timeouts,
             memory: None,
@@ -5592,6 +5600,19 @@ fn resolve_settings(
     if max_lifetime_ms == Some(0) {
         return Err("max_lifetime must be longer than nothing".to_owned());
     }
+
+    // Section 6.4: the GIL switch interval, Python's own when nothing
+    // sets one.
+
+    let switch_interval_us = match (request.switch_interval_us, &table.switch_interval) {
+        (Some(0), _) => return Err("switch_interval must be longer than nothing".to_owned()),
+        (Some(us), _) => Some(us),
+        (None, Some(text)) => Some(
+            muru_config::parse_switch_interval(text)
+                .map_err(|error| format!("switch_interval: {error}"))?,
+        ),
+        (None, None) => None,
+    };
 
     check_timeouts(&timeouts)?;
 
@@ -5902,6 +5923,7 @@ fn resolve_settings(
         sendfile_roots,
         sendfile_header,
         logging: python_logging,
+        switch_interval_us,
         max_requests: request.max_requests.or(table.max_requests),
         max_lifetime_ms,
         max_surge,
@@ -6575,6 +6597,14 @@ fn resolve_layers(
             ),
         ),
         (
+            "switch_interval",
+            layer(
+                request.switch_interval_us.is_some(),
+                table.switch_interval.is_some(),
+                declared,
+            ),
+        ),
+        (
             "max_lifetime",
             layer(
                 request.max_lifetime_ms.is_some(),
@@ -6761,6 +6791,10 @@ pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
         ("threads", spec.threads.to_string()),
         ("sync_threads", spec.sync_threads.to_string()),
         ("concurrency", spec.concurrency.to_string()),
+        (
+            "switch_interval",
+            describe_switch_interval(spec.switch_interval_us),
+        ),
         (
             "max_requests",
             optional(spec.max_requests, |value| value.to_string()),
@@ -7520,6 +7554,9 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         groups: BTreeMap::new(),
         mounts: BTreeMap::new(),
         logging: None,
+        switch_interval: request
+            .switch_interval_us
+            .map(muru_config::format_switch_interval),
         max_requests: request.max_requests,
         max_lifetime: request.max_lifetime_ms.map(format_ms),
         max_surge: request.max_surge,
@@ -7710,6 +7747,7 @@ fn resolve_http_spec(
             .collect(),
         sendfile_header: table.sendfile_header.clone(),
         logging: muru_config::PythonLogging::default(),
+        switch_interval_us: None,
         max_requests: None,
         max_lifetime_ms: None,
         max_surge: muru_config::DEFAULT_MAX_SURGE,
@@ -8302,6 +8340,10 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
         wait: true,
         retain_ms: None,
         hold: false,
+        switch_interval_us: table
+            .switch_interval
+            .as_deref()
+            .and_then(|text| muru_config::parse_switch_interval(text).ok()),
         max_requests: table.max_requests,
         max_lifetime_ms: duration_field(table.max_lifetime.as_ref()),
         max_surge: table.max_surge,
@@ -8558,6 +8600,9 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                         scaling: scaling_table(&group.scaling),
                         timeouts: with_served(group.timeouts.table(), &group.limits),
                         memory: group.memory.as_ref().map(crate::model::MemoryPolicy::table),
+                        switch_interval: group
+                            .switch_interval_us
+                            .map(muru_config::format_switch_interval),
                         max_requests: group.max_requests,
                         max_lifetime: group.max_lifetime_ms.map(format_ms),
                         max_surge: group.max_surge,
@@ -8604,6 +8649,9 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                 python: Some(spec.logging.clone()),
             }
         }),
+        switch_interval: spec
+            .switch_interval_us
+            .map(muru_config::format_switch_interval),
         max_requests: spec.max_requests,
         max_lifetime: spec
             .max_lifetime_ms
@@ -9029,6 +9077,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
             .unwrap_or_else(|| "off".to_owned()),
     );
     compare(
+        "switch_interval",
+        describe_switch_interval(declared.switch_interval_us),
+        describe_switch_interval(recorded.switch_interval_us),
+    );
+    compare(
         "max_lifetime",
         describe_ms(declared.max_lifetime_ms),
         describe_ms(recorded.max_lifetime_ms),
@@ -9276,6 +9329,15 @@ fn describe_ms(ms: Option<u64>) -> String {
         Some(ms) => muru_config::format_duration(Duration::from_millis(ms)),
         None => "off".to_owned(),
     }
+}
+
+/// A GIL switch interval as the configuration writes it, or whose it is
+/// when nothing sets one.
+fn describe_switch_interval(us: Option<u64>) -> String {
+    us.map_or_else(
+        || "Python's own".to_owned(),
+        muru_config::format_switch_interval,
+    )
 }
 
 /// Groups as one phrase, for the report.

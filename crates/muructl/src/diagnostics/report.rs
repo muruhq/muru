@@ -63,7 +63,7 @@ const DAEMON_TABLES: [&str; 10] = [
 /// stands for every key under it. Any other setting is shown as set,
 /// without its value, so a setting added later is left out until it is
 /// listed here.
-const SHOWN_SETTINGS: [&str; 44] = [
+const SHOWN_SETTINGS: [&str; 45] = [
     "interface",
     "factory",
     "preload",
@@ -71,6 +71,7 @@ const SHOWN_SETTINGS: [&str; 44] = [
     "threads",
     "sync_threads",
     "concurrency",
+    "switch_interval",
     "max_requests",
     "max_lifetime",
     "max_surge",

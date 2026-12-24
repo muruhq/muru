@@ -327,6 +327,9 @@ pub struct WorkerStatus {
     pub cpu_ms: Option<u64>,
     /// Whether its interpreter runs with a GIL.
     pub gil_enabled: bool,
+    /// Its GIL switch interval when it started to serve, in
+    /// microseconds; none from a runtime library that does not say.
+    pub switch_interval_us: Option<u64>,
     /// Its GIL waits, cumulative at or below each of the worker
     /// protocol's signal bounds, then the count of all.
     pub gil_wait: Vec<u64>,
@@ -610,6 +613,7 @@ impl HostMessage {
                                 uss: worker["uss"].as_u64(),
                                 cpu_ms: worker["cpu_ms"].as_u64(),
                                 gil_enabled: worker["gil_enabled"].as_bool().unwrap_or(true),
+                                switch_interval_us: worker["switch_interval_us"].as_u64(),
                                 gil_wait: counts(&worker["gil_wait"]),
                                 gil_wait_us: worker["gil_wait_us"].as_u64().unwrap_or(0),
                                 loop_lag: counts(&worker["loop_lag"]),
@@ -1127,6 +1131,9 @@ pub struct HostSpec {
     pub mounts: Vec<HostMount>,
     /// Python logging defaults (section 11.4).
     pub logging: muru_config::PythonLogging,
+    /// The GIL switch interval, in microseconds; Python's own when none
+    /// (section 6.4).
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced (section 7.7).
     pub max_requests: Option<u64>,
     /// How long a worker lives before it is replaced (section 7.7).
@@ -1547,6 +1554,9 @@ pub struct HostGroup {
     pub timeouts: crate::model::WorkerTimeouts,
     /// The group's memory policy, resolved over the release's.
     pub memory: crate::model::MemoryPolicy,
+    /// The GIL switch interval of its workers, in microseconds, resolved
+    /// over the release's (section 6.4).
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced, resolved over the
     /// release's (section 7.7).
     pub max_requests: Option<u64>,
@@ -1856,6 +1866,13 @@ impl HostProcess {
                     |lifetime| lifetime.as_secs_f64().to_string()
                 ),
             ));
+
+            if let Some(us) = group.switch_interval_us {
+                command
+                    .arg("--group-switch-interval")
+                    .arg(format!("{}={us}", group.name));
+            }
+
             command.arg("--group-swap").arg(format!(
                 "{}={},{}",
                 group.name, group.max_surge, group.max_unavailable
@@ -1927,6 +1944,10 @@ impl HostProcess {
 
         if let Some(count) = spec.max_requests {
             command.arg("--max-requests").arg(count.to_string());
+        }
+
+        if let Some(us) = spec.switch_interval_us {
+            command.arg("--switch-interval").arg(us.to_string());
         }
 
         if let Some(lifetime) = spec.max_lifetime {

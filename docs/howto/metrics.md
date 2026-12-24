@@ -299,7 +299,12 @@ are inside `handler` or `body`, and are not taken out of them.
 A worker measures a GIL wait where it hands the interpreter back to
 application code. A thread that loses the GIL to another in the middle
 of the application's own Python waits too, and that wait is the
-interpreter's own doing, which the worker does not see. So
+interpreter's own doing, which the worker does not see. The
+same goes for a thread that comes back from a wait inside the
+application, such as a sleep, a query or a socket read, and needs the
+GIL again. Beside a thread that is computing it waits about one [switch
+interval](../how-it-works/process-models.md#the-gil-switch-interval)
+each time, and no GIL wait metric counts that. So
 `muru_request_gil_wait_seconds` and the `gil` phase are a sign of
 contention for the GIL, not the amount of time lost to it. When they
 rise, the cost is inside `handler`, which grows as the threads of a

@@ -1180,6 +1180,7 @@ message AppSettings {
   repeated string client_classes = 30;       // the application's own client classes, in the order they are tried, each a JSON object with the keys of a [[client_class]] table; a list file's path is absolute. The classes given replace the ones set
   repeated string request_filters = 31;      // the application's own request filters, each a JSON object with the keys of a [[request_filter]] table. The filters given replace the ones set
   repeated string warnings = 32;             // from SetAppSettings: a warning for each name of a request filter that nothing defines since the change
+  optional uint64 switch_interval_us = 33;   // how long a thread computing in Python keeps the GIL once another waits for it, in microseconds
   map<string, uint64> limits = 27;           // the operator's caps on what the application may ask for a request, by key: max_body_size in bytes, and queue_timeout, request_deadline, body_idle_timeout and response_idle_timeout in milliseconds; not a release setting, they apply to the releases that serve
 }
 
@@ -1333,6 +1334,7 @@ message DeployRequest {
   bool wait_services = 66;                  // with wait: answer once the release's services that start automatically are running, or with an error when one is not within its readiness timeout
   string deploy_file = 69;                  // the muru.deploy.toml beside the source, as text with its paths made absolute (issue 1200): its deployment key and the application's own table, applied before the release is made; none when empty
   string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
+  optional uint64 switch_interval_us = 74;  // how long a thread computing in Python keeps the GIL once another waits for it, in microseconds; the table's, else Python's own, when absent
   string stored_source = 71;                // the digest of a source the daemon holds for the application, as StoreSource answered it, in place of source (issue 865)
   string planned_source = 72;               // PlanDeploy alone: the digest of the archive source would be packed into, for the plan of a deploy that would store it first (issue 1206); the plan is made from the directory and names the stored source's directory where the release would have it
   reserved 73;                              // was packed_from: a deploy no longer compares its directory with the serving release's (issue 1279)

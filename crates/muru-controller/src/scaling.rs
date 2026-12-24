@@ -236,6 +236,9 @@ pub struct WorkerSignals {
     pub cores: Option<f64>,
     /// The 95th percentile wait for the GIL, in milliseconds.
     pub gil_wait_p95_ms: Option<f64>,
+    /// The GIL switch interval the workers run with, in milliseconds,
+    /// the longest where they differ (section 6.4); none when none said.
+    pub switch_interval_ms: Option<f64>,
     /// The 95th percentile lateness of the event loop, in milliseconds.
     pub loop_lag_p95_ms: Option<f64>,
     /// The 95th percentile wait for a thread of the requests handed
@@ -276,6 +279,7 @@ impl WorkerSignals {
         let mut cpu = Vec::new();
         let mut cores = Vec::new();
         let mut gil_wait = Vec::new();
+        let mut switch_interval_us = None;
         let mut loop_lag = Vec::new();
         let mut handoff_wait = Vec::new();
         let mut gc = Vec::new();
@@ -301,6 +305,7 @@ impl WorkerSignals {
                 cpu.push(used / usable);
             }
 
+            switch_interval_us = switch_interval_us.max(worker.switch_interval_us);
             add_growth(&mut gil_wait, &worker.gil_wait, &earlier.gil_wait);
             add_growth(&mut loop_lag, &worker.loop_lag, &earlier.loop_lag);
             add_growth(
@@ -345,6 +350,7 @@ impl WorkerSignals {
             worker_cpu: mean(&cpu),
             cores: mean(&cores),
             gil_wait_p95_ms: p95_ms(&gil_wait),
+            switch_interval_ms: switch_interval_us.map(|us| us as f64 / 1000.0),
             loop_lag_p95_ms: p95_ms(&loop_lag),
             handoff_queue_wait_p95_ms: p95_ms(&handoff_wait),
             gc_share: mean(&gc),
@@ -480,6 +486,15 @@ pub const EDGE_BEHIND_MS: f64 = 100.0;
 /// is taken to be empty: the lowest bound of its histogram.
 pub const QUEUE_EMPTY_MS: f64 = 1.0;
 
+/// Python's own GIL switch interval, in milliseconds, taken for workers
+/// whose runtime library does not say theirs.
+const PYTHON_SWITCH_INTERVAL_MS: f64 = 5.0;
+
+/// The longest wait for the GIL, in milliseconds, that is never taken to
+/// be contention, however short the switch interval: a busy machine
+/// starts a thread that much late with no other holding the GIL.
+const GIL_WAIT_LEAST_MS: f64 = 0.5;
+
 /// Classify a group's bottleneck. `utilization` is busy slots over all,
 /// `loop_wait_p95_ms` the p95 of its requests' waits for their workers'
 /// event loops, and `memory_near_limit` whether its workers are within
@@ -575,7 +590,17 @@ pub fn diagnose(
         );
     }
 
-    if gil_wait >= 10.0 {
+    // Issue 533: a thread behind one that is computing waits about one
+    // switch interval, so what counts as a long wait goes with it. The
+    // wait is its bucket's upper bound: a wait of just over Python's own
+    // 5 ms reads as the next bound, 10 ms.
+
+    let switch_interval = signals
+        .switch_interval_ms
+        .unwrap_or(PYTHON_SWITCH_INTERVAL_MS)
+        .max(GIL_WAIT_LEAST_MS);
+
+    if gil_wait > switch_interval {
         return diagnosis("gil", "GIL bound", "more processes with fewer threads each");
     }
 
@@ -3472,6 +3497,7 @@ mod tests {
             uss: None,
             cpu_ms: Some(cpu_ms),
             gil_enabled,
+            switch_interval_us: None,
             gil_wait,
             gil_wait_us: 0,
             loop_lag: Vec::new(),
@@ -3561,13 +3587,17 @@ mod tests {
                 vec![0, 0, 50, 96, 96, 100, 100, 100, 100, 100, 100],
                 true,
             ),
-            worker(2, 7_500, zeros.clone(), true),
+            crate::host::WorkerStatus {
+                switch_interval_us: Some(500),
+                ..worker(2, 7_500, zeros.clone(), true)
+            },
             worker(3, 99_000, zeros.clone(), true),
         ];
         let signals =
             WorkerSignals::between(&before, &after, "default", Duration::from_secs(10), 4);
         assert_eq!(signals.worker_cpu, Some(0.8));
         assert_eq!(signals.gil_wait_p95_ms, Some(5.0));
+        assert_eq!(signals.switch_interval_ms, Some(0.5));
         assert_eq!(signals.loop_lag_p95_ms, None);
 
         // Without a GIL a worker can use a core per thread.
@@ -3581,6 +3611,38 @@ mod tests {
         );
         assert_eq!(free.worker_cpu, Some(0.2));
         assert_eq!(free.cores, Some(0.8));
+    }
+
+    #[test]
+    fn a_gil_wait_is_long_by_the_switch_interval() {
+        let bottleneck = |wait: f64, interval: Option<f64>| {
+            let signals = WorkerSignals {
+                worker_cpu: Some(0.6),
+                gil_wait_p95_ms: Some(wait),
+                switch_interval_ms: interval,
+                ..WorkerSignals::default()
+            };
+            diagnose(0.5, None, None, &signals, false).bottleneck
+        };
+
+        // Python's own 5 ms, said or not: a wait within it is none.
+
+        for interval in [None, Some(5.0)] {
+            assert_eq!(bottleneck(5.0, interval), "none");
+            assert_eq!(bottleneck(10.0, interval), "gil");
+        }
+
+        // The same contention with a shorter interval, and a longer one.
+
+        assert_eq!(bottleneck(1.0, Some(2.0)), "none");
+        assert_eq!(bottleneck(5.0, Some(2.0)), "gil");
+        assert_eq!(bottleneck(10.0, Some(20.0)), "none");
+        assert_eq!(bottleneck(50.0, Some(20.0)), "gil");
+
+        // Too short a wait to tell from a busy machine's.
+
+        assert_eq!(bottleneck(0.5, Some(0.1)), "none");
+        assert_eq!(bottleneck(1.0, Some(0.1)), "gil");
     }
 
     #[test]
