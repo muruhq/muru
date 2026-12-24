@@ -128,6 +128,12 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N")]
     concurrency: Option<String>,
 
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms (default Python's own, 5ms). A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION")]
+    switch_interval: Option<String>,
+
     /// Import the application before forking: auto, true or false.
     #[arg(long, value_name = "MODE")]
     preload: Option<String>,
@@ -442,6 +448,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("threads", Kind::Text),
     ("sync_threads", Kind::Text),
     ("concurrency", Kind::Text),
+    ("switch_interval", Kind::Text),
     ("preload", Kind::Text),
     ("hooks", Kind::Text),
     ("name", Kind::Text),
@@ -692,6 +699,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
     text("threads", &args.threads);
     text("sync_threads", &args.sync_threads);
     text("concurrency", &args.concurrency);
+    text("switch_interval", &args.switch_interval);
     text("preload", &args.preload);
     text("hooks", &args.hooks);
     text("name", &args.name);
@@ -1879,6 +1887,7 @@ fn prepare(
         ("threads", "--threads"),
         ("sync_threads", "--sync-threads"),
         ("concurrency", "--concurrency"),
+        ("switch_interval", "--switch-interval"),
         ("preload", "--preload"),
         ("hooks", "--hooks"),
         ("max_body_size", "--max-body-size"),
@@ -1985,6 +1994,7 @@ const APPLICATION_KEYS: &[&str] = &[
     "threads",
     "sync_threads",
     "concurrency",
+    "switch_interval",
     "preload",
     "hooks",
     "max_requests",

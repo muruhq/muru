@@ -82,6 +82,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | min_workers = 0 (scale to zero), host_idle_timeout | group; host_idle_timeout in the release's own scaling table | none, off | 7.4 |
 | priority (the order in which the node's budget admits scale-ups, highest first) | application | 0 | 7.4 |
 | serving (the release that serves the application's traffic; the others an apply adds are held) | application | the last release in id order an apply adds, else the one that serves | 10.4 |
+| switch_interval | application, release, group, `[serve]` | Python's own, 5ms | 6.4 |
 | max_requests, max_lifetime | release, group | off, off | 7.7 |
 | max_surge, max_unavailable (how many workers a group may run over and under its count while workers are swapped) | release, group | 1, 0 | 7.8 |
 | memory.measure, soft_limit, soft_for, reclaim_first, hard_limit, check_interval, malloc_arena_max, allocator | group | uss, off, 2m, true, off, 5s, unset, system | 7.7 |

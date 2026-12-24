@@ -41,6 +41,9 @@ pub struct AppSettings {
     /// Requests an ASGI worker's loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
+    /// The GIL switch interval, in microseconds (section 6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u64>,
@@ -135,11 +138,12 @@ pub const TIMEOUTS: [&str; 9] = [
 ];
 
 /// The keys `unset` takes besides `timeouts.KEY` and `env.NAME`.
-const SCALARS: [&str; 15] = [
+const SCALARS: [&str; 16] = [
     "processes",
     "threads",
     "sync_threads",
     "concurrency",
+    "switch_interval",
     "max_requests",
     "max_lifetime",
     "max_surge",
@@ -214,6 +218,7 @@ impl AppSettings {
             threads: message.threads,
             sync_threads: message.sync_threads,
             concurrency: message.concurrency,
+            switch_interval_us: message.switch_interval_us,
             max_requests: message.max_requests,
             max_lifetime_ms: message.max_lifetime_ms,
             max_surge: message.max_surge,
@@ -304,6 +309,7 @@ impl AppSettings {
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval_us,
             max_requests: self.max_requests,
             max_lifetime_ms: self.max_lifetime_ms,
             max_surge: self.max_surge,
@@ -437,6 +443,12 @@ impl AppSettings {
             threads: count(table.threads, "threads")?,
             sync_threads: count(table.sync_threads, "sync_threads")?,
             concurrency: count(table.concurrency, "concurrency")?,
+            switch_interval_us: table
+                .switch_interval
+                .as_deref()
+                .map(muru_config::parse_switch_interval)
+                .transpose()
+                .map_err(|error| format!("switch_interval: {error}"))?,
             max_requests: table.max_requests,
             max_lifetime_ms: optional_ms(&table.max_lifetime, "max_lifetime")?,
             max_surge: table.max_surge,
@@ -485,6 +497,9 @@ impl AppSettings {
         table.threads = self.threads.map(|value| value as usize);
         table.sync_threads = self.sync_threads.map(|value| value as usize);
         table.concurrency = self.concurrency.map(|value| value as usize);
+        table.switch_interval = self
+            .switch_interval_us
+            .map(muru_config::format_switch_interval);
         table.max_requests = self.max_requests;
         table.max_lifetime = self.max_lifetime_ms.map(duration);
         table.max_surge = self.max_surge;
@@ -539,6 +554,7 @@ impl AppSettings {
             ("threads", self.threads.map(u64::from)),
             ("sync_threads", self.sync_threads.map(u64::from)),
             ("concurrency", self.concurrency.map(u64::from)),
+            ("switch_interval", self.switch_interval_us),
             ("max_requests", self.max_requests),
             ("max_lifetime", self.max_lifetime_ms),
             ("memory.check_interval", self.memory_check_interval_ms),
@@ -650,6 +666,7 @@ impl AppSettings {
             threads: over.threads.or(self.threads),
             sync_threads: over.sync_threads.or(self.sync_threads),
             concurrency: over.concurrency.or(self.concurrency),
+            switch_interval_us: over.switch_interval_us.or(self.switch_interval_us),
             max_requests: over.max_requests.or(self.max_requests),
             max_lifetime_ms: over.max_lifetime_ms.or(self.max_lifetime_ms),
             max_surge: over.max_surge.or(self.max_surge),
@@ -820,6 +837,7 @@ impl AppSettings {
             "threads" => self.threads = None,
             "sync_threads" => self.sync_threads = None,
             "concurrency" => self.concurrency = None,
+            "switch_interval" => self.switch_interval_us = None,
             "max_requests" => self.max_requests = None,
             "max_lifetime" => self.max_lifetime_ms = None,
             "max_surge" => self.max_surge = None,
@@ -859,6 +877,11 @@ impl AppSettings {
             (
                 "concurrency",
                 self.concurrency.map(|value| value.to_string()),
+            ),
+            (
+                "switch_interval",
+                self.switch_interval_us
+                    .map(muru_config::format_switch_interval),
             ),
             (
                 "max_requests",
@@ -1073,6 +1096,11 @@ impl AppSettings {
 
         let timeout = |key: &str| self.timeouts_ms.get(key).copied();
 
+        fill(
+            &mut request.switch_interval_us,
+            self.switch_interval_us,
+            "switch_interval",
+        );
         fill(&mut request.max_requests, self.max_requests, "max_requests");
         fill(
             &mut request.max_lifetime_ms,

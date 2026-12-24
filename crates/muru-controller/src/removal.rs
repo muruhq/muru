@@ -210,7 +210,8 @@ pub fn decide_prune(
 }
 
 /// A release's log and its archives, by path. Rotated archives are named
-/// for the log with a stamp and a compression suffix.
+/// for the log with a stamp and a compression suffix; one whose
+/// compression was interrupted goes with them.
 pub fn release_logs(locations: &Locations, app: &str, id: &str) -> Vec<PathBuf> {
     let log = locations.release_log(app, id);
     let Some(directory) = log.parent().map(Path::to_path_buf) else {
@@ -226,7 +227,9 @@ pub fn release_logs(locations: &Locations, app: &str, id: &str) -> Vec<PathBuf> 
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name == wanted || crate::log_files::archive_base(&name) == Some(wanted.as_str())
+            name == wanted
+                || crate::log_files::archive_base(&name) == Some(wanted.as_str())
+                || crate::log_files::partial_base(&name) == Some(wanted.as_str())
         })
         .map(|entry| entry.path())
         .collect()

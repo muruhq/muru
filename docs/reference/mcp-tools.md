@@ -28,7 +28,7 @@ it out.
 | `conditions` | reads | `muructl condition list`, or with `name` `muructl condition show` | `name` |
 | `command_runs` | reads | `muructl command runs` | `app`, `name` |
 | `command_run` | reads | `muructl command status`, or with `output` `muructl command logs --lines`, as an array of lines | `run`, `output` (how many of the last lines) |
-| `events` | reads | `muructl events`: the newest 200, or the first after `after` | `after` (a sequence number, 0 for the oldest kept), `last` (how many, default 200) |
+| `events` | reads | `muructl events`: the newest 200, or the first after `after` | `after` (a sequence number, 0 for the oldest kept), `last` (how many, default 200), `type` (a pattern such as `worker.*`), `app` (an application or app@release), `level` (that or a more serious one), `since` (a duration such as `1h`) |
 | `logs` | reads | `muructl logs`, the lines returned as an array | `target`, `lines` (default 100, at most 1000), `access` |
 | `services` | reads | `muructl service list`, or with `name` `muructl service status` | `name` |
 | `service_logs` | reads | `muructl service logs`, the lines returned as an array | `name`, `lines` (default 100, at most 1000) |
@@ -48,7 +48,7 @@ it out.
 | `preview` | reads | `muructl preview --print`: a one-time entry link to the preview of a release, a detour or any release the daemon routes to, valid for a minute or for `valid_for`, for an address whose name reaches this machine, with the `Muru-Preview` header value, which holds the release's preview secret and is given when there is no link too, with why | `target` (`APP@RELEASE`, an application or a detour), `host`, `name`, `valid_for` |
 | `skill_status` | reads | `muructl mcp skill status` | none |
 | `docs` | reads | The user guide embedded in `muructl`: the list of pages, or one page's Markdown | `page` |
-| `set_app_settings` | changes | `muructl app set` | `app`, `env`, `secrets`, `processes`, `threads`, `sync_threads`, `concurrency`, `max_requests`, `max_lifetime`, `max_surge`, `max_unavailable`, `timeouts`, `memory`, `replace` |
+| `set_app_settings` | changes | `muructl app set` | `app`, `env`, `secrets`, `processes`, `threads`, `sync_threads`, `concurrency`, `switch_interval`, `max_requests`, `max_lifetime`, `max_surge`, `max_unavailable`, `timeouts`, `memory`, `replace` |
 | `unset_app_settings` | changes | `muructl app unset` | `app`, `keys`, `all` |
 | `deploy` | changes | `muructl deploy` | `app`, `source`, `entrypoint`, `python`, `hold`, `wait` (default true), `dry_run` |
 | `promote` | changes | `muructl rollout bluegreen` | `release` |

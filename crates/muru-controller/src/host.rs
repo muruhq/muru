@@ -75,6 +75,8 @@ pub enum HostMessage {
         /// The reason as one word, for the counters of section 11.1:
         /// why a worker was recycled or how it exited.
         reason: String,
+        /// What the message says, as fields (issue 511).
+        data: Option<Box<muru_proto::admin::v1::EventData>>,
         /// Evidence of a timeout or a killed worker for the records of
         /// the requests it names (issue 706), which only a development
         /// run keeps.
@@ -327,6 +329,9 @@ pub struct WorkerStatus {
     pub cpu_ms: Option<u64>,
     /// Whether its interpreter runs with a GIL.
     pub gil_enabled: bool,
+    /// Its GIL switch interval when it started to serve, in
+    /// microseconds; none from a runtime library that does not say.
+    pub switch_interval_us: Option<u64>,
     /// Its GIL waits, cumulative at or below each of the worker
     /// protocol's signal bounds, then the count of all.
     pub gil_wait: Vec<u64>,
@@ -409,6 +414,37 @@ fn generations(value: &serde_json::Value) -> Vec<GcGeneration> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The data of a host's event (issue 511). A host of an earlier version
+/// sends the worker's group and the reason alone, beside the message; its
+/// `worker.swap_waiting` gave there what the swap waited for.
+fn event_data(value: &serde_json::Value) -> Option<muru_proto::admin::v1::EventData> {
+    if let Some(data) = value.get("data") {
+        return serde_json::from_value(data.clone()).ok();
+    }
+
+    let text = |name: &str| {
+        value[name]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let (group, word) = (text("group"), text("reason"));
+
+    if group.is_none() && word.is_none() {
+        return None;
+    }
+
+    let waits = value["kind"].as_str() == Some("worker.swap_waiting");
+    let (reason, waiting_for) = if waits { (None, word) } else { (word, None) };
+
+    Some(muru_proto::admin::v1::EventData {
+        group,
+        reason,
+        waiting_for,
+        ..Default::default()
+    })
 }
 
 /// The evidence an event or a capture carries (issue 706): the event's
@@ -522,6 +558,7 @@ impl HostMessage {
                 message: value["message"].as_str().unwrap_or_default().to_owned(),
                 group: value["group"].as_str().unwrap_or_default().to_owned(),
                 reason: value["reason"].as_str().unwrap_or_default().to_owned(),
+                data: event_data(&value).map(Box::new),
                 evidence: value.get("evidence").map(|_| evidence(&value)),
                 time_unix_ms: value["time_unix_ms"].as_u64(),
                 number: value["seq"].as_u64().map(|seq| EventNumber {
@@ -610,6 +647,7 @@ impl HostMessage {
                                 uss: worker["uss"].as_u64(),
                                 cpu_ms: worker["cpu_ms"].as_u64(),
                                 gil_enabled: worker["gil_enabled"].as_bool().unwrap_or(true),
+                                switch_interval_us: worker["switch_interval_us"].as_u64(),
                                 gil_wait: counts(&worker["gil_wait"]),
                                 gil_wait_us: worker["gil_wait_us"].as_u64().unwrap_or(0),
                                 loop_lag: counts(&worker["loop_lag"]),
@@ -1127,6 +1165,9 @@ pub struct HostSpec {
     pub mounts: Vec<HostMount>,
     /// Python logging defaults (section 11.4).
     pub logging: muru_config::PythonLogging,
+    /// The GIL switch interval, in microseconds; Python's own when none
+    /// (section 6.4).
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced (section 7.7).
     pub max_requests: Option<u64>,
     /// How long a worker lives before it is replaced (section 7.7).
@@ -1547,6 +1588,9 @@ pub struct HostGroup {
     pub timeouts: crate::model::WorkerTimeouts,
     /// The group's memory policy, resolved over the release's.
     pub memory: crate::model::MemoryPolicy,
+    /// The GIL switch interval of its workers, in microseconds, resolved
+    /// over the release's (section 6.4).
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced, resolved over the
     /// release's (section 7.7).
     pub max_requests: Option<u64>,
@@ -1856,6 +1900,13 @@ impl HostProcess {
                     |lifetime| lifetime.as_secs_f64().to_string()
                 ),
             ));
+
+            if let Some(us) = group.switch_interval_us {
+                command
+                    .arg("--group-switch-interval")
+                    .arg(format!("{}={us}", group.name));
+            }
+
             command.arg("--group-swap").arg(format!(
                 "{}={},{}",
                 group.name, group.max_surge, group.max_unavailable
@@ -1927,6 +1978,10 @@ impl HostProcess {
 
         if let Some(count) = spec.max_requests {
             command.arg("--max-requests").arg(count.to_string());
+        }
+
+        if let Some(us) = spec.switch_interval_us {
+            command.arg("--switch-interval").arg(us.to_string());
         }
 
         if let Some(lifetime) = spec.max_lifetime {
@@ -3903,6 +3958,50 @@ mod tests {
             parsed,
             Some(HostMessage::Imports { part: 1, parts: 2, ref data }) if data == "x"
         ));
+    }
+
+    #[test]
+    fn an_events_data_is_read_and_made_of_what_an_earlier_host_sends() {
+        let data = |line: &str| match HostMessage::parse(line) {
+            Some(HostMessage::Event { data, .. }) => data.map(|data| *data),
+            other => panic!("{other:?}"),
+        };
+
+        let sent = data(
+            r#"{"type":"event","kind":"worker.exited","level":"warning","message":"gone",
+                "group":"default","reason":"crashed",
+                "data":{"group":"default","worker":1,"pid":7,"reason":"crashed","signal":"SIGSEGV",
+                "later":"a field this version does not know"}}"#,
+        )
+        .unwrap();
+        assert_eq!((sent.worker, sent.pid), (Some(1), Some(7)));
+        assert_eq!(sent.signal.as_deref(), Some("SIGSEGV"));
+        assert_eq!(sent.requests, None);
+
+        // An earlier host sends the group and the reason beside the
+        // message, and of a swap what it waits for as the reason.
+
+        let earlier = data(
+            r#"{"type":"event","kind":"worker.recycled","level":"info","message":"",
+                "group":"slow","reason":"memory"}"#,
+        )
+        .unwrap();
+        assert_eq!(earlier.group.as_deref(), Some("slow"));
+        assert_eq!(earlier.reason.as_deref(), Some("memory"));
+
+        let waits = data(
+            r#"{"type":"event","kind":"worker.swap_waiting","level":"info","message":"",
+                "group":"default","reason":"surge"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (waits.reason, waits.waiting_for.as_deref()),
+            (None, Some("surge"))
+        );
+        assert_eq!(
+            data(r#"{"type":"event","kind":"host.events_dropped","level":"warning","message":""}"#),
+            None
+        );
     }
 
     #[test]

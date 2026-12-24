@@ -271,6 +271,7 @@ fn serve(
     // worker ready to the host, so nothing it reports may wait on Python.
 
     signals::settle_gil_enabled(py);
+    signals::settle_switch_interval(py);
 
     py.detach(move || link::serve(&socket_path, shared, lifecycle))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))

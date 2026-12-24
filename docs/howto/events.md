@@ -31,6 +31,26 @@ then each event as it happens; with `--after N` it prints every event
 after that sequence number first, so a watcher that reconnects misses
 nothing.
 
+### Showing some of the events
+
+```
+$ muructl events --type 'worker.*' --app shop --since 1h --level warning
+  1204 09:12:44 warning  worker.exited        shop@r3                  worker 1 (pid 5120) exited with status 1, restarting
+```
+
+| Option | Shows |
+| --- | --- |
+| `--type PATTERN` | events whose type matches: `*` stands for any run of characters and `?` for one; given more than once, the types that match any of the patterns |
+| `--app APP[@RELEASE]` | events about the application or one of its releases, or about that release alone |
+| `--level LEVEL` | events of that level or a more serious one, from `info` through `notice` and `warning` to `error` |
+| `--since DURATION` | events no older than that, such as `30m` or `2d` |
+
+An event is shown when it passes every option given. `-n` counts the
+events that are shown, so `-n 5 --type 'worker.*'` is the last five
+worker events, and `--follow` and `--after` work with them all. When
+`--since` reaches back past the oldest event kept, a warning says which
+events are gone.
+
 A release's host raises the events about its workers, and it goes on
 serving and replacing workers while the daemon is stopped, restarting or
 being upgraded. It holds the events it raises meanwhile, the last 256,
@@ -68,6 +88,62 @@ given back and why it ran, and one that fails raises the warning
 [uv caches](disk-space.md#keeping-the-uv-caches-within-bounds) raises
 the same two, with the cache as the subject.
 
+## The fields of an event
+
+An event about a worker, a request or a restart has what its message
+says as fields too, in `data`, for a script to read. `muructl events
+--json` prints them, and a [webhook](#webhooks) delivers them:
+
+```json
+{"sequence": 1204, "time_unix_ms": 1798103564120, "type": "worker.exited",
+ "subject": "shop@r3", "level": "warning",
+ "message": "worker 1 (pid 5120) exited with status 1, restarting",
+ "data": {"group": "default", "worker": 1, "pid": 5120, "reason": "crashed",
+          "exit_status": 1, "uptime_ms": 2875310, "requests": 9120, "rss_bytes": 187432960}}
+```
+
+| Field | Value |
+| --- | --- |
+| `group` | the worker's group, `default` when none is named |
+| `worker` | its index within the group |
+| `pid` | the process the event is about |
+| `reason` | why, as one word |
+| `new_pid` | the process that takes its place |
+| `exit_status` | the status it exited with |
+| `signal` | the signal that ended it, such as `SIGSEGV`, in place of `exit_status` |
+| `uptime_ms` | how long it had run, in milliseconds |
+| `requests` | how many requests it had served, as it last reported |
+| `rss_bytes` | its resident memory, as last measured |
+| `waiting_for` | what its replacement waits for: `surge`, `unavailable` or `budget` |
+| `request_id` | the request the event is about |
+| `workers` | how many workers a restart is to replace |
+
+These types have fields. Each has `group`, `worker` and `pid` unless the
+table says otherwise:
+
+| Type | `reason` | Other fields |
+| --- | --- | --- |
+| `worker.started` | | |
+| `worker.ready` | | `uptime_ms`, the time it took to become ready |
+| `worker.recycled` | `max_requests`, `max_lifetime`, `memory` or `container_memory` | `new_pid`, `uptime_ms`, `requests`, `rss_bytes` |
+| `worker.restarted` | `restart` | `new_pid`, `uptime_ms`, `requests`, `rss_bytes` |
+| `worker.timeout_killed` | `hard_timeout`, `loop_stalled` or `gil_stalled` | `new_pid`, `uptime_ms`, `requests`, `rss_bytes` |
+| `worker.exited` | `crashed`, `start_failed` or `scaled_in` | `exit_status` or `signal`, `uptime_ms`, `requests`, `rss_bytes` |
+| `worker.oom_killed` | `oom_killed` | `signal`, `new_pid` when it was being replaced, `uptime_ms`, `requests`, `rss_bytes` |
+| `worker.loop_stalled`, `worker.gil_stalled` | `loop_stalled`, `gil_stalled` | `uptime_ms`, `requests`, `rss_bytes` |
+| `worker.swap_waiting` | why it is to be replaced, as for `worker.recycled` and `worker.restarted` | `waiting_for` |
+| `memory.leak_suspected` | `memory` | |
+| `request.soft_timeout`, `request.past_deadline` | `soft_timeout`, `deadline` | `request_id` |
+| `debug.breakpoint`, `debug.breakpoint_expired`, `debug.detached` | | |
+| `debug.attached`, `debug.profile`, `debug.trace`, `debug.memory`, `debug.exec` | | `group` and `worker` when it was asked of one worker; no `pid` |
+| `restart.started`, `restart.finished` | `cancelled` for one that was | `workers`; `group` when it was of one group; no `worker` or `pid` |
+
+A field that is not known is left out: a worker that died before it first
+reported has no `requests`, and one whose memory has not been measured
+has no `rss_bytes`. A release whose host an earlier version of Muru
+started gives the group and the reason alone. Fields may be added to a
+type, so a reader passes over those it does not know.
+
 ## How long events are kept
 
 Events are kept in the state store by age, with a cap on how many. The
@@ -103,7 +179,7 @@ successors have been removed says so:
 ```
 $ muructl events --after 40
 muru: warning: events 41 to 1203 are past retention and were removed: the oldest kept is 1204
-  1204 09:12:44 info     worker.recycled      shop@r3                  worker 2 (pid 6120) recycled after 10000 requests
+  1204 09:12:44 info     worker.recycled      shop@r3                  worker 2 (pid 6120) replaced by pid 6344: served 10000 requests (max_requests 10000)
 ```
 
 `--after 0` lists from the oldest kept and warns of nothing. With
@@ -128,7 +204,8 @@ recycled, replaced or exited, requests past a timeout or the deadline,
 debugging sessions. They keep the last 256 in memory for as long as
 they run, across reloads, numbered from 1, each with the release that
 raised it as its subject (`shop@r2` after the first reload).
-`--after` and `--follow` work as they do against the daemon. Each event
+`--after`, `--follow` and the options that [show some of the
+events](#showing-some-of-the-events) work as they do against the daemon. Each event
 is printed to the run's terminal as well.
 
 ## Webhooks
@@ -142,7 +219,7 @@ name = "ops"
 url = "https://hooks.example.com/muru"
 secret_file = "/etc/muru/hooks/ops.secret"
 types = ["release.*", "traffic.*", "edge.*"]
-levels = ["notice", "warning", "error"]
+level = "notice"
 ```
 
 | Key | Effect |
@@ -151,7 +228,7 @@ levels = ["notice", "warning", "error"]
 | `url` | where deliveries go, `http://` or `https://` |
 | `secret`, `secret_file` | the key deliveries are signed with, inline or read from a file; one of them is required |
 | `types` | patterns the event type must match (`*` matches anything); every type when omitted |
-| `levels` | levels delivered; every level when omitted |
+| `level` | the least serious level delivered, `info`, `notice`, `warning` or `error`: `warning` delivers warnings and errors; every level when omitted |
 
 Each delivery is an HTTP POST with one event as CloudEvents 1.0 JSON:
 
@@ -161,6 +238,15 @@ Each delivery is an HTTP POST with one event as CloudEvents 1.0 JSON:
  "time": "2026-10-24T12:20:03.418Z", "datacontenttype": "application/json",
  "muruseq": 42, "level": "info",
  "data": {"message": "ready: 2 workers listening"}}
+```
+
+`data` has the event's [fields](#the-fields-of-an-event) beside the
+message, for a type that has any:
+
+```json
+"data": {"message": "worker 1 (pid 5120) exited with status 1, restarting",
+         "group": "default", "worker": 1, "pid": 5120, "reason": "crashed",
+         "exit_status": 1, "uptime_ms": 2875310, "requests": 9120}
 ```
 
 The headers carry the same identification and the signature:

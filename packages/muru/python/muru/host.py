@@ -507,6 +507,16 @@ def resolve_app(
 
 UNNAMED_EVENTS = frozenset({"worker.started", "worker.ready"})
 
+# Issue 511: the reasons of the events a worker raises through the host,
+# and those of them that say how the worker was doing.
+
+STALL_EVENTS = frozenset({"worker.loop_stalled", "worker.gil_stalled"})
+REPORTED_REASONS = {
+    "worker.loop_stalled": "loop_stalled",
+    "worker.gil_stalled": "gil_stalled",
+    "request.soft_timeout": "soft_timeout",
+}
+
 # Section 11.5: how many events a host holds that no supervisor has said
 # it recorded, for the one that connects next. Past it the oldest held
 # goes.
@@ -1042,6 +1052,11 @@ class Group:
     max_requests: int | None = None
     max_lifetime: float | None = None
 
+    # Section 6.4: the GIL switch interval of the group's workers, in
+    # microseconds; the release's when None.
+
+    switch_interval: int | None = None
+
     # Section 7.8: how many workers the group may run over and under its
     # count while workers are swapped; the release's when None.
 
@@ -1248,6 +1263,44 @@ def parse_group_recycle(text: str) -> tuple[str, dict[str, float | None]]:
         raise argparse.ArgumentTypeError(f"{text!r} is not {form}")
 
     return name, {"max_requests": requests, "max_lifetime": lifetime}
+
+
+def parse_group_switch_interval(text: str) -> tuple[str, dict[str, int]]:
+    """Parse NAME=MICROSECONDS, a count of at least 1."""
+
+    name, _, value = text.partition("=")
+
+    try:
+        interval = int(value)
+    except ValueError:
+        interval = 0
+
+    if not name or interval < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=MICROSECONDS")
+
+    return name, {"switch_interval": interval}
+
+
+def switch_interval() -> int:
+    """Return the GIL switch interval in force, in the whole microseconds Python keeps."""
+
+    return round(sys.getswitchinterval() * 1e6)
+
+
+def set_switch_interval(microseconds: int) -> None:
+    """Set the GIL switch interval.
+
+    Python takes seconds and cuts them to whole microseconds, so half of
+    one is added to have it keep the count given.
+    """
+
+    sys.setswitchinterval((microseconds + 0.5) / 1e6)
+
+
+def describe_switch_interval(microseconds: int) -> str:
+    """Return a GIL switch interval as the configuration writes it, such as ``0.5ms``."""
+
+    return f"{microseconds / 1000:.10g}ms"
 
 
 def parse_group_swap(text: str) -> tuple[str, dict[str, int]]:
@@ -1525,6 +1578,8 @@ class Host:
         control: str | None = None,
         max_requests: int | None = None,
         max_lifetime: float | None = None,
+        switch_interval: int | None = None,
+        interval_before_load: int | None = None,
         soft_timeout: float | None = None,
         hard_timeout: float | None = None,
         hard_drain_grace: float = 10.0,
@@ -1565,6 +1620,14 @@ class Host:
         self.concurrency = concurrency
         self.max_requests = max_requests
         self.max_lifetime = max_lifetime
+
+        # Section 6.4: the switch interval the release is configured with,
+        # and the one in force before the host imported the application,
+        # None when each worker imports it. A worker that finds another
+        # after its fork leaves it, as the application set it.
+
+        self.switch_interval = switch_interval
+        self.interval_before_load = interval_before_load
         self.max_surge = max_surge
         self.max_unavailable = max_unavailable
         self.soft_timeout = soft_timeout
@@ -1811,6 +1874,9 @@ class Host:
             memory=self.memory if group.memory is None else group.memory,
             max_requests=self.max_requests if group.max_requests is None else group.max_requests,
             max_lifetime=self.max_lifetime if group.max_lifetime is None else group.max_lifetime,
+            switch_interval=(
+                self.switch_interval if group.switch_interval is None else group.switch_interval
+            ),
             max_surge=self.max_surge if group.max_surge is None else group.max_surge,
             max_unavailable=(
                 self.max_unavailable if group.max_unavailable is None else group.max_unavailable
@@ -2083,9 +2149,50 @@ class Host:
             self.routed[index] = path
 
         self.emit(
-            "worker.started", "info", f"worker {self.worker_name(index)} started as pid {pid}"
+            "worker.started",
+            "info",
+            f"worker {self.worker_name(index)} started as pid {pid}",
+            data=self.worker_data(index, pid),
         )
         return pid
+
+    def apply_switch_interval(self, group: Group) -> None:
+        """Give this worker its group's GIL switch interval, unless the application set one.
+
+        Section 6.4: called before anything of the application runs in the
+        worker. What the application set while the host imported it came
+        through the fork, and holds.
+        """
+
+        if group.switch_interval is None:
+            return
+
+        if self.interval_before_load in (None, switch_interval()):
+            set_switch_interval(group.switch_interval)
+
+    def note_switch_interval(self, index: int) -> None:
+        """Say once for each group that the application's switch interval holds over the setting.
+
+        Section 6.4: called when the application has loaded and its hooks
+        have run. The group's first worker says it, and no replacement.
+        """
+
+        group, within = self.placement[index]
+        in_force = switch_interval()
+
+        if (
+            group.switch_interval is None
+            or group.switch_interval == in_force
+            or within != 0
+            or self.generation.get(index, 0) != 0
+        ):
+            return
+
+        log(
+            f"the application set the GIL switch interval to "
+            f"{describe_switch_interval(in_force)}, which holds over switch_interval = "
+            f"{describe_switch_interval(group.switch_interval)} of worker group {group.name}"
+        )
 
     def worker(
         self,
@@ -2173,6 +2280,7 @@ class Host:
         release = self.release
         context = replace(release.context, worker_id=within, group=group.name)
         set_context(context)
+        self.apply_switch_interval(group)
 
         loop: _asgi.Loop | None = None
         lifespan: _asgi.Lifespan | None = None
@@ -2458,6 +2566,7 @@ class Host:
 
             _asgi.start_registered(loop)
             hooks.call("on_ready", context)
+            self.note_switch_interval(index)
         except _signals.Stopped as stopped:
             # Issue 673: told to stop before it served. What started is
             # shut down as a stop would, within the exit grace, and
@@ -3367,6 +3476,7 @@ class Host:
         group: str | None = None,
         reason: str | None = None,
         evidence: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
     ) -> None:
         """Log a worker event and pass it to the supervisor.
 
@@ -3377,6 +3487,8 @@ class Host:
         kind, except for the start-up lines every worker has. `evidence`
         names the requests the event is about, with the stacks of the
         threads serving them, for a development run's records (issue 706).
+        `data` is what the message says as fields (issue 511), the group
+        and the reason among them.
         The event is numbered and held until a supervisor says it is
         recorded, and sent again to the one that connects next if none
         does (section 11.5, issue 982): a send that succeeds says only
@@ -3404,8 +3516,34 @@ class Host:
         if evidence is not None:
             event["evidence"] = evidence
 
+        fields = {"group": group, "reason": reason, **(data or {})}
+        fields = {name: value for name, value in fields.items() if value not in (None, "")}
+
+        if fields:
+            event["data"] = fields
+
         self.hold_event(event)
         self.send_to_supervisor(event)
+
+    def worker_data(
+        self, index: int, pid: int | None, state: WorkerState | None = None, **more: Any
+    ) -> dict[str, Any]:
+        """Return the fields of an event about a worker (issue 511).
+
+        With its state, they include how long it has run, and what it
+        last reported of its requests and its memory, when it has. A
+        field that is None is left out of the event.
+        """
+
+        group, within = self.placement[index]
+        data: dict[str, Any] = {"group": group.name, "worker": within, "pid": pid, **more}
+
+        if state is not None:
+            data["uptime_ms"] = int((time.monotonic() - state.started_at) * 1000)
+            data["requests"] = state.requests if state.ready else None
+            data["rss_bytes"] = state.memory.get("rss")
+
+        return data
 
     # Section 11.7: the supervisor's questions, answered by the host or
     # passed to the workers.
@@ -3586,10 +3724,14 @@ class Host:
         if force:
             state.debug_sessions = 0
             self.replace(
-                state, "restarted on request, killed at once", "worker.restarted", hard=True
+                state,
+                "restarted on request, killed at once",
+                "worker.restarted",
+                RESTART_CAUSE,
+                hard=True,
             )
         else:
-            self.replace(state, "restarted on request", "worker.restarted")
+            self.replace(state, "restarted on request", "worker.restarted", RESTART_CAUSE)
 
         replacement = self.replacing[state.index]
 
@@ -3748,6 +3890,7 @@ class Host:
                 + ("is" if workers == 1 else "are")
                 + " to be replaced, each in its turn",
                 group=name or None,
+                data={"workers": workers},
             )
             self.advance_restart()
 
@@ -3874,6 +4017,7 @@ class Host:
             message,
             group=restart.group or None,
             reason="cancelled" if restart.cancelled is not None else None,
+            data={"workers": restart.total},
         )
 
     def tell_restart(self) -> None:
@@ -4247,11 +4391,19 @@ class Host:
             # past the soft timeout with where it was.
 
             if "event" in report:
+                kind = str(report["event"])
                 self.emit(
-                    str(report["event"]),
+                    kind,
                     str(report.get("level", "warning")),
                     f"worker {self.worker_name(state.index)} "
                     f"(pid {state.pid}): {report.get('message', '')}",
+                    data=self.worker_data(
+                        state.index,
+                        state.pid,
+                        state if kind in STALL_EVENTS else None,
+                        reason=REPORTED_REASONS.get(kind),
+                        request_id=report.get("request_id"),
+                    ),
                 )
 
                 if report["event"] == "debug.detached":
@@ -4327,6 +4479,7 @@ class Host:
                     for key in (
                         "cpu_ms",
                         "gil_enabled",
+                        "switch_interval_us",
                         "gil_wait",
                         "gil_wait_us",
                         "loop_lag",
@@ -4420,7 +4573,7 @@ class Host:
             "memory",
         )
 
-    def note_memory_recycle(self, index: int) -> None:
+    def note_memory_recycle(self, index: int, pid: int) -> None:
         """Warn when one worker index keeps recycling for memory."""
 
         now = time.monotonic()
@@ -4440,6 +4593,7 @@ class Host:
                 "warning",
                 f"worker {self.worker_name(index)} "
                 f"was recycled for memory {len(recent)} times in the last hour",
+                data=self.worker_data(index, pid, reason="memory"),
             )
 
     def status_due(self) -> None:
@@ -4546,6 +4700,11 @@ class Host:
             "worker.ready",
             "info",
             f"worker {self.worker_name(state.index)} (pid {state.pid}) is ready",
+            data=self.worker_data(
+                state.index,
+                state.pid,
+                uptime_ms=int((time.monotonic() - state.started_at) * 1000),
+            ),
         )
         self.start_failures[state.index] = 0
         self.join_profiles(state)
@@ -4669,6 +4828,7 @@ class Host:
                 "requests": [request_id],
                 "threads": [evidence_thread(thread) for thread in serving],
             },
+            data=self.worker_data(state.index, state.pid, request_id=request_id),
         )
 
     def past_deadline_ended(
@@ -4927,7 +5087,7 @@ class Host:
         log(f"worker {self.worker_name(index)} (pid {state.pid}) {reason}; replacing it")
 
         if cause == "memory":
-            self.note_memory_recycle(index)
+            self.note_memory_recycle(index, state.pid)
 
         if cause in MEMORY_CAUSES:
             self.capture_objects(state, replacement)
@@ -5209,7 +5369,8 @@ class Host:
             f"worker {self.worker_name(swap.index)} (pid {swap.pid}) waits to be replaced "
             f"({swap.reason}): {words}",
             group=group.name,
-            reason=word,
+            reason=swap.cause,
+            data=self.worker_data(swap.index, swap.pid, waiting_for=word),
         )
 
     def away_from_group(self, index: int) -> int | None:
@@ -5299,6 +5460,12 @@ class Host:
             group=self.group_of(replacement.index).name,
             reason=replacement.cause,
             evidence=replacement.evidence,
+            data=self.worker_data(
+                replacement.index,
+                replacement.old_pid,
+                self.states.get(replacement.old_pid),
+                new_pid=replacement.new_pid,
+            ),
         )
 
     def abandon_requests(
@@ -5795,6 +5962,10 @@ class Host:
             if self.stopping:
                 continue
 
+            # Issue 511: the fields of whichever event says it has gone.
+
+            ended = self.worker_data(index, pid, gone, **exit_fields(status))
+
             replacement = self.replacing.get(index)
             killed_here = (
                 replacement is not None and replacement.old_pid == pid and replacement.killed
@@ -5815,6 +5986,7 @@ class Host:
                         index,
                         f"worker {self.worker_name(index)} (pid {pid}) "
                         "was killed by the kernel for memory",
+                        ended,
                     )
                     continue
 
@@ -5824,6 +5996,7 @@ class Host:
                     f"worker {self.worker_name(index)} (pid {pid}) stopped: scaled in",
                     group=self.group_of(index).name,
                     reason="scaled_in",
+                    data=ended,
                 )
                 continue
 
@@ -5843,6 +6016,7 @@ class Host:
                         f"worker {self.worker_name(index)} (pid {pid}) "
                         "was killed by the kernel for memory while "
                         f"being replaced by pid {replacement.new_pid}",
+                        {**ended, "new_pid": replacement.new_pid},
                     )
                     continue
 
@@ -5865,6 +6039,7 @@ class Host:
                     group=self.group_of(index).name,
                     reason=replacement.cause,
                     evidence=replacement.evidence,
+                    data=self.worker_data(index, pid, gone, new_pid=replacement.new_pid),
                 )
                 continue
 
@@ -5885,6 +6060,7 @@ class Host:
                             f"worker {self.worker_name(index)} "
                             f"replacement (pid {pid}) was killed by the kernel "
                             f"for memory before it was ready; pid {old.pid} keeps serving",
+                            ended,
                         )
                         continue
 
@@ -5895,6 +6071,7 @@ class Host:
                         f"{describe(status)} before it was ready; pid {old.pid} keeps serving",
                         group=self.group_of(index).name,
                         reason="start_failed",
+                        data=ended,
                     )
                     continue
 
@@ -5931,6 +6108,7 @@ class Host:
                             f"{describe(status)}; it is given up",
                             group=group.name,
                             reason="oom_killed" if oom_killed else "start_failed",
+                            data=ended,
                         )
                         self.announce()
                         continue
@@ -5940,6 +6118,7 @@ class Host:
                             index,
                             f"worker {self.worker_name(index)} (pid {pid}) "
                             "was killed by the kernel for memory",
+                            ended,
                         )
 
                     log(
@@ -5965,6 +6144,7 @@ class Host:
                     index,
                     f"worker {self.worker_name(index)} (pid {pid}) "
                     "was killed by the kernel for memory, restarting",
+                    ended,
                 )
             elif timed_out:
                 self.emit(
@@ -5974,6 +6154,7 @@ class Host:
                     f"the start timeout of {self.start_timeout_of(index):g} s, restarting",
                     group=self.group_of(index).name,
                     reason="start_failed",
+                    data=ended,
                 )
             else:
                 self.emit(
@@ -5983,6 +6164,7 @@ class Host:
                     f"exited with {describe(status)}, restarting",
                     group=self.group_of(index).name,
                     reason="crashed",
+                    data=ended,
                 )
 
             self.restart_after[index] = time.monotonic() + RESTART_DELAY_SECONDS
@@ -6029,7 +6211,7 @@ class Host:
         self.oom_kills += 1
         return True
 
-    def report_oom_kill(self, index: int, message: str) -> None:
+    def report_oom_kill(self, index: int, message: str, data: dict[str, Any]) -> None:
         """Raise the event for a worker the kernel killed for memory."""
 
         self.emit(
@@ -6038,6 +6220,7 @@ class Host:
             message,
             group=self.group_of(index).name,
             reason="oom_killed",
+            data=data,
         )
 
     def restart_due(self) -> None:
@@ -6447,6 +6630,16 @@ def children_of(pid: int) -> set[int]:
     return children
 
 
+def exit_fields(status: int) -> dict[str, Any]:
+    """Return a waitpid status as the fields of an event: the exit status or the signal."""
+
+    if os.WIFEXITED(status):
+        return {"exit_status": os.WEXITSTATUS(status)}
+    if os.WIFSIGNALED(status):
+        return {"signal": signal.Signals(os.WTERMSIG(status)).name}
+    return {}
+
+
 def describe(status: int) -> str:
     """Describe a waitpid status in words."""
 
@@ -6703,6 +6896,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "without",
     )
     parser.add_argument(
+        "--group-switch-interval",
+        action="append",
+        default=[],
+        type=parse_group_switch_interval,
+        metavar="NAME=MICROSECONDS",
+        help="a named group's GIL switch interval; the release's without",
+    )
+    parser.add_argument(
         "--mount",
         action="append",
         default=[],
@@ -6761,6 +6962,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=None,
         metavar="SECONDS",
         help="replace a worker after this long, with jitter",
+    )
+    parser.add_argument(
+        "--switch-interval",
+        type=int,
+        default=None,
+        metavar="MICROSECONDS",
+        help="the GIL switch interval, unless the application sets one; Python's own without",
     )
     parser.add_argument(
         "--max-surge",
@@ -7114,9 +7322,19 @@ def _main(argv: list[str] | None) -> int:
 
     gc.disable()
     loaded_ms = 0.0
+    interval_before_load: int | None = None
 
     if args.preload != "false":
         started = time.monotonic()
+
+        # Section 6.4: the release's switch interval is in force before
+        # anything of the application is imported, and what is in force is
+        # kept, so that a worker can tell one the application set.
+
+        if args.switch_interval is not None:
+            set_switch_interval(args.switch_interval)
+
+        interval_before_load = switch_interval()
 
         # Section 6.15: the instrumentation modules are in place before the
         # import check takes its baseline and before anything of the
@@ -7287,6 +7505,7 @@ def _main(argv: list[str] | None) -> int:
                 memory=dict(args.group_memory).get(group.name),
                 **dict(args.group_recycle).get(group.name, {}),
                 **dict(args.group_swap).get(group.name, {}),
+                **dict(args.group_switch_interval).get(group.name, {}),
                 optional=group.name in args.optional_group,
                 mounts=dict(args.group_mounts).get(group.name, ()),
             )
@@ -7298,6 +7517,8 @@ def _main(argv: list[str] | None) -> int:
         control=args.control,
         max_requests=args.max_requests,
         max_lifetime=args.max_lifetime,
+        switch_interval=args.switch_interval,
+        interval_before_load=interval_before_load,
         max_surge=args.max_surge,
         max_unavailable=args.max_unavailable,
         soft_timeout=args.soft_timeout,

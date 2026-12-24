@@ -371,6 +371,10 @@ def test_invalid_groups_are_refused(daemon: Daemon, tmp_path: Path) -> None:
             "worker group hot: max_lifetime:",
         ),
         (
+            "[app.shop.release.r1.groups.hot]\npaths = ['/x']\nswitch_interval = '0ms'\n",
+            "worker group hot: switch_interval:",
+        ),
+        (
             "[app.shop.release.r1.groups.hot]\npaths = ['/x']\nmax_surge = 0\n",
             "worker group hot: max_surge and max_unavailable are both 0",
         ),

@@ -388,6 +388,25 @@ enum Command {
         )]
         lines: u32,
 
+        /// Only events whose type matches this pattern, such as
+        /// worker.*, where * stands for any run of characters and ? for
+        /// one; may be given more than once.
+        #[arg(long = "type", value_name = "PATTERN")]
+        types: Vec<String>,
+
+        /// Only events about this application or a release of it, or
+        /// with app@release about that release.
+        #[arg(long, value_name = "APP[@RELEASE]")]
+        app: Option<String>,
+
+        /// Only events of this level or a more serious one.
+        #[arg(long, value_name = "LEVEL", value_parser = muru_controller::events::LEVELS)]
+        level: Option<String>,
+
+        /// Only events no older than this, such as 30m or 2d.
+        #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
+        since: Option<Duration>,
+
         #[command(flatten)]
         socket: admin::SocketArgs,
 
@@ -735,6 +754,12 @@ struct RunArgs {
     /// Requests an ASGI worker's event loop takes at once (default 1000).
     #[arg(long, value_name = "N")]
     concurrency: Option<usize>,
+
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms (default Python's own, 5ms). A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    switch_interval: Option<u64>,
 
     /// Import the application in the host before forking: auto preloads
     /// when the import is fork-safe and imports per worker otherwise, true
@@ -1968,9 +1993,23 @@ fn main() -> anyhow::Result<()> {
             follow,
             after,
             lines,
+            types,
+            app,
+            level,
+            since,
             socket,
             output,
-        } => runtime.block_on(admin::events(follow, after, lines, socket, output.json)),
+        } => {
+            let filter = admin::event_filter(types, app, level, since);
+            runtime.block_on(admin::events(
+                follow,
+                after,
+                lines,
+                filter,
+                socket,
+                output.json,
+            ))
+        }
         Command::Logs(args) => runtime.block_on(async move {
             match args.command.clone() {
                 Some(admin::LogsCommand::Reopen {
@@ -3139,6 +3178,8 @@ struct Resolved {
     mounts: std::collections::BTreeMap<String, muru_config::Mount>,
     /// Logging defaults from the table (section 11.4).
     logging: Option<muru_config::Logging>,
+    /// The GIL switch interval, in microseconds (section 6.4).
+    switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced (section 7.7).
     max_requests: Option<u64>,
     /// How long a worker lives before it is replaced (section 7.7).
@@ -4024,6 +4065,14 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
                 Some(logging)
             }
             None => None,
+        },
+        switch_interval_us: match (args.switch_interval, &table.switch_interval) {
+            (Some(us), _) => Some(us),
+            (None, Some(text)) => Some(
+                muru_config::parse_switch_interval(text)
+                    .map_err(|error| anyhow::anyhow!("[tool.muru] switch_interval: {error}"))?,
+            ),
+            (None, None) => None,
         },
         max_requests,
         max_lifetime: match (args.max_lifetime, &table.max_lifetime) {
@@ -5313,6 +5362,14 @@ fn host_spec(
                 concurrency: group.concurrency.unwrap_or(resolved.concurrency),
                 timeouts: group_timeouts(name, group.timeouts.as_ref(), &timeouts)?,
                 memory: group_memory(name, group.memory.as_ref(), &memory)?,
+                switch_interval_us: match &group.switch_interval {
+                    Some(text) => {
+                        Some(muru_config::parse_switch_interval(text).map_err(|error| {
+                            anyhow::anyhow!("[tool.muru.groups.{name}] switch_interval: {error}")
+                        })?)
+                    }
+                    None => resolved.switch_interval_us,
+                },
                 max_requests: match group.max_requests {
                     Some(0) => {
                         anyhow::bail!("[tool.muru.groups.{name}] max_requests must be at least 1")
@@ -5405,6 +5462,7 @@ fn host_spec(
             .as_ref()
             .and_then(|logging| logging.python.clone())
             .unwrap_or_default(),
+        switch_interval_us: resolved.switch_interval_us,
         max_requests: resolved.max_requests,
         max_lifetime: resolved.max_lifetime,
         max_surge: resolved.max_surge,
@@ -7686,7 +7744,7 @@ async fn run_with(
                             }
                         }
                     }
-                    muru_controller::host::HostMessage::Event { kind, level, message, group, reason, evidence, time_unix_ms, number } => {
+                    muru_controller::host::HostMessage::Event { kind, level, message, group, reason, data, evidence, time_unix_ms, number } => {
                         // Issue 982: the host is told the event is
                         // recorded, and one it sends again, to a
                         // connection made again before it heard so, is
@@ -7712,7 +7770,7 @@ async fn run_with(
 
                         let release = format!("r{}", current.release);
                         run_admin::count_worker_event(&label, &release, &kind, &group, &reason);
-                        run_events.record_at(&kind, &format!("{label}@{release}"), &level, &message, time_unix_ms);
+                        run_events.record_at(&kind, &format!("{label}@{release}"), &level, &message, data.map(|data| *data), time_unix_ms);
 
                         if let (Some(mut evidence), Some(recorder)) = (evidence, &recorder) {
                             if KILLS.contains(&kind.as_str()) {

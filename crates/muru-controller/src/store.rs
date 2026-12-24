@@ -9,10 +9,13 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+use muru_proto::admin::v1::EventData;
+
 use muru_config::{
     ClientClass, Host as VirtualHost, Overlay, RateLimit, RequestFilter, Route, Service, Upstream,
 };
 
+use crate::events::EventFilter;
 use crate::model::{
     App, CommandRun, Event, OverlayState, Release, ReleaseSpec, ReleaseState, Rollout, RunRecord,
     now_unix_ms,
@@ -87,7 +90,8 @@ CREATE TABLE IF NOT EXISTS events (
     type TEXT NOT NULL,
     subject TEXT NOT NULL,
     level TEXT NOT NULL,
-    message TEXT NOT NULL
+    message TEXT NOT NULL,
+    data TEXT
 );
 CREATE TABLE IF NOT EXISTS host_events (
     app TEXT NOT NULL,
@@ -279,26 +283,49 @@ impl Default for EventRetention {
 }
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
-/// Insert an event that happened at `happened_unix_ms`, or now when none
-/// is given, and drop the oldest beyond `max_count`, which is at least 1,
-/// so the event inserted stays. A time ahead of the clock is taken as
-/// now.
+/// An event to record.
+#[derive(Debug, Clone, Copy)]
+pub struct NewEvent<'a> {
+    /// The event type.
+    pub kind: &'a str,
+    /// What it is about.
+    pub subject: &'a str,
+    /// The level.
+    pub level: &'static str,
+    /// What happened.
+    pub message: &'a str,
+    /// The same as fields, for a type that has any.
+    pub data: Option<&'a EventData>,
+    /// When it happened, for one recorded late; none for now. A time
+    /// ahead of the clock is taken as now.
+    pub happened_unix_ms: Option<u64>,
+}
+
+/// Insert an event and drop the oldest beyond `max_count`, which is at
+/// least 1, so the event inserted stays.
 fn insert_event(
     connection: &Connection,
     max_count: u64,
-    kind: &str,
-    subject: &str,
-    level: &'static str,
-    message: &str,
-    happened_unix_ms: Option<u64>,
+    event: &NewEvent<'_>,
 ) -> Result<Event, StoreError> {
+    let NewEvent {
+        kind,
+        subject,
+        level,
+        message,
+        data,
+        happened_unix_ms,
+    } = *event;
+
     let now = now_unix_ms();
     let time_unix_ms = happened_unix_ms.map_or(now, |happened| happened.min(now));
+    let encoded = data.and_then(|data| serde_json::to_string(data).ok());
     connection.execute(
-        "INSERT INTO events (time_unix_ms, type, subject, level, message) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![time_unix_ms as i64, kind, subject, level, message],
+        "INSERT INTO events (time_unix_ms, type, subject, level, message, data) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![time_unix_ms as i64, kind, subject, level, message, encoded],
     )?;
     let sequence = connection.last_insert_rowid() as u64;
     connection.execute(
@@ -313,6 +340,7 @@ fn insert_event(
         subject: subject.to_owned(),
         level,
         message: message.to_owned(),
+        data: data.cloned(),
     })
 }
 
@@ -331,6 +359,8 @@ pub struct HostEvent<'a> {
     pub level: &'static str,
     /// What happened.
     pub message: &'a str,
+    /// The same as fields.
+    pub data: Option<&'a EventData>,
     /// When it happened, for one the host held; none for now.
     pub happened_unix_ms: Option<u64>,
 }
@@ -392,7 +422,8 @@ impl Store {
         // (issue 1202), the version of the daemon that last ran first,
         // and what the lock of each build on a uv cache named (issue
         // 1257), and version 31 the request filters of applied files
-        // (issue 1422).
+        // (issue 1422), and version 32 an event's data (issue 511), added
+        // to an older table here.
 
         let version: Option<i64> = connection
             .query_row("SELECT version FROM schema LIMIT 1", [], |row| row.get(0))
@@ -2076,35 +2107,23 @@ impl Store {
         level: &'static str,
         message: &str,
     ) -> Result<Event, StoreError> {
-        self.append_event_at(kind, subject, level, message, None)
+        self.append_new_event(&NewEvent {
+            kind,
+            subject,
+            level,
+            message,
+            data: None,
+            happened_unix_ms: None,
+        })
     }
 
-    /// Append an event that happened at `happened_unix_ms`, or now when
-    /// none is given, and return it with its sequence number, which is
-    /// the next whatever its time: an event recorded late sits in the
-    /// order it was recorded in with the time it happened (section 11.5).
-    /// A time ahead of the clock is taken as now.
-    pub fn append_event_at(
-        &self,
-        kind: &str,
-        subject: &str,
-        level: &'static str,
-        message: &str,
-        happened_unix_ms: Option<u64>,
-    ) -> Result<Event, StoreError> {
+    /// Append an event with its data and the time it happened, and
+    /// return it with its sequence number, which is the next whatever
+    /// its time: an event recorded late sits in the order it was
+    /// recorded in with the time it happened (section 11.5).
+    pub fn append_new_event(&self, event: &NewEvent<'_>) -> Result<Event, StoreError> {
         let max_count = self.event_max_count();
-
-        self.with(|connection| {
-            insert_event(
-                connection,
-                max_count,
-                kind,
-                subject,
-                level,
-                message,
-                happened_unix_ms,
-            )
-        })
+        self.with(|connection| insert_event(connection, max_count, event))
     }
 
     /// Append an event a release's host raised, unless it is recorded
@@ -2122,6 +2141,7 @@ impl Store {
             kind,
             level,
             message,
+            data,
             happened_unix_ms,
         } = *raised;
 
@@ -2145,11 +2165,14 @@ impl Store {
         let event = insert_event(
             &transaction,
             max_count,
-            kind,
-            &format!("{app}@{release}"),
-            level,
-            message,
-            happened_unix_ms,
+            &NewEvent {
+                kind,
+                subject: &format!("{app}@{release}"),
+                level,
+                message,
+                data,
+                happened_unix_ms,
+            },
         )?;
 
         // A release that has been removed since has nothing to keep
@@ -2296,11 +2319,14 @@ impl Store {
         let event = insert_event(
             &transaction,
             max_count,
-            "events.sink.lost",
-            sink,
-            "warning",
-            &describe(first, last),
-            None,
+            &NewEvent {
+                kind: "events.sink.lost",
+                subject: sink,
+                level: "warning",
+                message: &describe(first, last),
+                data: None,
+                happened_unix_ms: None,
+            },
         )?;
         transaction.execute(
             "UPDATE event_sinks SET delivered = ?2 WHERE name = ?1",
@@ -2673,38 +2699,63 @@ impl Store {
 
     /// Events after a sequence number, oldest first, up to `limit`.
     pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>, StoreError> {
-        self.events_where(
-            "WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
-            after,
-            limit,
-        )
+        self.events_after_matching(after, limit, &EventFilter::default())
+    }
+
+    /// Events after a sequence number that a filter lets through, oldest
+    /// first, up to `limit` of them.
+    pub fn events_after_matching(
+        &self,
+        after: u64,
+        limit: usize,
+        filter: &EventFilter,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.events_in_order("ASC", after, limit, filter)
     }
 
     /// The newest `count` events after a sequence number, oldest first,
     /// as the tail of a log reads.
     pub fn events_latest(&self, after: u64, count: usize) -> Result<Vec<Event>, StoreError> {
-        let mut events = self.events_where(
-            "WHERE sequence > ?1 ORDER BY sequence DESC LIMIT ?2",
-            after,
-            count,
-        )?;
+        self.events_latest_matching(after, count, &EventFilter::default())
+    }
+
+    /// The newest `count` events after a sequence number that a filter
+    /// lets through, oldest first.
+    pub fn events_latest_matching(
+        &self,
+        after: u64,
+        count: usize,
+        filter: &EventFilter,
+    ) -> Result<Vec<Event>, StoreError> {
+        let mut events = self.events_in_order("DESC", after, count, filter)?;
         events.reverse();
         Ok(events)
     }
 
-    /// The events a clause over the sequence (`?1`) and a count (`?2`)
-    /// picks, in the order it gives.
-    fn events_where(
+    /// The first `count` events after a sequence number that a filter
+    /// lets through, in an order of their sequence, `ASC` or `DESC`. The
+    /// rows are read one at a time, so no more are than it takes.
+    fn events_in_order(
         &self,
-        clause: &str,
+        order: &str,
         after: u64,
         count: usize,
+        filter: &EventFilter,
     ) -> Result<Vec<Event>, StoreError> {
         self.with(|connection| {
+            // A command that reads the store of an earlier version's
+            // daemon leaves it as it is, with no data to read.
+
+            let data = match connection.prepare("SELECT data FROM events LIMIT 0") {
+                Ok(_) => "data",
+                Err(_) => "NULL",
+            };
+
             let mut statement = connection.prepare(&format!(
-                "SELECT sequence, time_unix_ms, type, subject, level, message FROM events {clause}"
+                "SELECT sequence, time_unix_ms, type, subject, level, message, {data} \
+                 FROM events WHERE sequence > ?1 ORDER BY sequence {order}"
             ))?;
-            let rows = statement.query_map(params![after as i64, count as i64], |row| {
+            let rows = statement.query_map([after as i64], |row| {
                 Ok(Event {
                     sequence: row.get::<_, i64>(0)? as u64,
                     time_unix_ms: row.get::<_, i64>(1)? as u64,
@@ -2712,10 +2763,19 @@ impl Store {
                     subject: row.get(3)?,
                     level: level_from(row.get::<_, String>(4)?),
                     message: row.get(5)?,
+                    data: row
+                        .get::<_, Option<String>>(6)?
+                        .and_then(|data| serde_json::from_str(&data).ok()),
                 })
             })?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(StoreError::from)
+            rows.filter(|event| {
+                event
+                    .as_ref()
+                    .map_or(true, |event| filter.lets_through(event))
+            })
+            .take(count)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
         })
     }
 }
@@ -2786,8 +2846,9 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
 /// Add the identity columns of version 4, the priority of version 9, the
 /// access log choice of version 11, the data directory of version 21 and
 /// the named places of version 28 and the named values of version 29 to
-/// an applications table that predates them, and a run's grace after SIGTERM of version 27 to a runs table
-/// that does.
+/// an applications table that predates them, a run's grace after SIGTERM
+/// of version 27 to a runs table that does, and the data of version 32
+/// to an events table that does.
 fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
     add_columns(
         connection,
@@ -2820,7 +2881,8 @@ fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
             ("number", "INTEGER"),
             ("preview_secret", "TEXT"),
         ],
-    )
+    )?;
+    add_columns(connection, "events", &[("data", "TEXT")])
 }
 
 /// Give a preview secret to every release that has none (version 23,
@@ -3358,6 +3420,7 @@ pub(crate) mod tests {
             logging: Default::default(),
             max_requests: None,
             max_lifetime_ms: None,
+            switch_interval_us: None,
             max_surge: muru_config::DEFAULT_MAX_SURGE,
             max_unavailable: muru_config::DEFAULT_MAX_UNAVAILABLE,
             timeouts: Default::default(),
@@ -3898,6 +3961,11 @@ pub(crate) mod tests {
         store.ensure_app("shop").unwrap();
         store.create_release("shop", "r1", &spec()).unwrap();
         let first = EventNumber { stream: 7, seq: 1 };
+        let data = EventData {
+            worker: Some(1),
+            pid: Some(5120),
+            ..EventData::default()
+        };
         let record = |number: EventNumber| {
             store
                 .append_host_event(&HostEvent {
@@ -3907,6 +3975,7 @@ pub(crate) mod tests {
                     kind: "worker.started",
                     level: "info",
                     message: "started",
+                    data: Some(&data),
                     happened_unix_ms: None,
                 })
                 .unwrap()
@@ -3916,7 +3985,10 @@ pub(crate) mod tests {
         // same host is not recorded again, one after it is, and another
         // host of the release starts its numbers again.
 
-        assert_eq!(record(first).unwrap().subject, "shop@r1");
+        let recorded = record(first).unwrap();
+        assert_eq!(recorded.subject, "shop@r1");
+        assert_eq!(recorded.data, Some(data.clone()));
+        assert_eq!(store.events_after(0, 1).unwrap(), [recorded]);
         assert!(record(first).is_none());
         assert!(record(EventNumber { stream: 7, seq: 3 }).is_some());
         assert!(record(EventNumber { stream: 7, seq: 2 }).is_none());
@@ -3929,6 +4001,50 @@ pub(crate) mod tests {
         store.delete_release("shop", "r1").unwrap();
         assert!(record(EventNumber { stream: 8, seq: 1 }).is_some());
         assert!(record(EventNumber { stream: 8, seq: 1 }).is_some());
+    }
+
+    #[test]
+    fn an_events_table_of_an_earlier_version_is_read_and_then_given_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muru.sqlite");
+        let store = Store::open(&path).unwrap();
+        store
+            .append_event("release.ready", "shop@r1", "info", "ready")
+            .unwrap();
+        store
+            .with(|connection| {
+                connection.execute("ALTER TABLE events DROP COLUMN data", [])?;
+                connection.execute("UPDATE schema SET version = 31", [])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        // A command only reads it; the daemon that opens it adds the
+        // column.
+
+        let read = Store::open_read_only(&path).unwrap();
+        assert_eq!(read.events_after(0, 10).unwrap()[0].data, None);
+        drop(read);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), Some(SCHEMA_VERSION));
+        let data = EventData {
+            reason: Some("crashed".to_owned()),
+            ..EventData::default()
+        };
+        store
+            .append_new_event(&NewEvent {
+                kind: "worker.exited",
+                subject: "shop@r1",
+                level: "warning",
+                message: "gone",
+                data: Some(&data),
+                happened_unix_ms: None,
+            })
+            .unwrap();
+        let kept = store.events_after(0, 10).unwrap();
+        assert_eq!((&kept[0].data, &kept[1].data), (&None, &Some(data)));
     }
 
     #[test]
@@ -3952,13 +4068,14 @@ pub(crate) mod tests {
             .append_event("daemon.started", "daemon", "info", "up")
             .unwrap();
         let held = store
-            .append_event_at(
-                "worker.recycled",
-                "shop@r1",
-                "info",
-                "held",
-                Some(1_700_000_000_000),
-            )
+            .append_new_event(&NewEvent {
+                kind: "worker.recycled",
+                subject: "shop@r1",
+                level: "info",
+                message: "held",
+                data: None,
+                happened_unix_ms: Some(1_700_000_000_000),
+            })
             .unwrap();
         assert_eq!(held.sequence, first.sequence + 1);
         assert_eq!(held.time_unix_ms, 1_700_000_000_000);
@@ -3966,13 +4083,14 @@ pub(crate) mod tests {
         // A time ahead of the clock is taken as now.
 
         let ahead = store
-            .append_event_at(
-                "worker.recycled",
-                "shop@r1",
-                "info",
-                "ahead",
-                Some(u64::MAX / 2),
-            )
+            .append_new_event(&NewEvent {
+                kind: "worker.recycled",
+                subject: "shop@r1",
+                level: "info",
+                message: "ahead",
+                data: None,
+                happened_unix_ms: Some(u64::MAX / 2),
+            })
             .unwrap();
         assert!(ahead.time_unix_ms >= first.time_unix_ms);
         assert!(ahead.time_unix_ms <= now_unix_ms());
@@ -3993,7 +4111,14 @@ pub(crate) mod tests {
 
         for &time in times {
             store
-                .append_event_at("worker.recycled", "shop@r1", "info", "recycled", Some(time))
+                .append_new_event(&NewEvent {
+                    kind: "worker.recycled",
+                    subject: "shop@r1",
+                    level: "info",
+                    message: "recycled",
+                    data: None,
+                    happened_unix_ms: Some(time),
+                })
                 .unwrap();
         }
 

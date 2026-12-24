@@ -158,8 +158,10 @@ timeouts = { start_timeout = "10m" }
 ```
 
 Each key a group leaves out is the release's: its `timeouts` and
-`memory` tables and its `max_requests`, `max_lifetime`, `max_surge` and
-`max_unavailable`, or the `--timeout`, `--memory`, `--max-requests`,
+`memory` tables and its
+[`switch_interval`](../how-it-works/process-models.md#the-gil-switch-interval),
+`max_requests`, `max_lifetime`, `max_surge` and `max_unavailable`, or
+the `--timeout`, `--memory`, `--switch-interval`, `--max-requests`,
 `--max-lifetime`, `--max-surge` and `--max-unavailable` settings given
 on the command line. `shutdown_timeout`, `websocket_drain_grace` and `exit_grace` belong to
 the release, since they bound how long every worker gets to stop, and a

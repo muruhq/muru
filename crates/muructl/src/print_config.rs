@@ -488,6 +488,14 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         ));
     }
 
+    if let Some(us) = resolved.switch_interval_us {
+        top.push(Row::new(
+            "switch_interval",
+            muru_config::format_switch_interval(us),
+            app(args.switch_interval.is_some(), "switch_interval"),
+        ));
+    }
+
     if let Some(lifetime) = resolved.max_lifetime {
         top.push(Row::new(
             "max_lifetime",
@@ -1147,6 +1155,14 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
 
     if let Some(requests) = resolved.max_requests {
         top.push(Row::new("max_requests", requests, app("max_requests")));
+    }
+
+    if let Some(us) = resolved.switch_interval_us {
+        top.push(Row::new(
+            "switch_interval",
+            muru_config::format_switch_interval(us),
+            app("switch_interval"),
+        ));
     }
 
     if let Some(lifetime) = resolved.max_lifetime {

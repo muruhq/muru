@@ -427,8 +427,19 @@ fn civil(days: u64) -> (u64, u64, u64) {
     (year as u64, month as u64, day as u64)
 }
 
-/// Compress an archive in place, replacing it with the compressed file.
-/// Returns the path it ends up at.
+/// How long an unfinished archive must have gone unwritten to be taken
+/// for what an interrupted compression left. This process compresses one
+/// at a time and holds `ARCHIVES` as it does, but a `muructl logs rotate`
+/// started without the daemon may still be writing one.
+const INTERRUPTED_AFTER: Duration = Duration::from_secs(600);
+
+/// Compress an archive, replacing it with the compressed file. Returns
+/// the path it ends up at.
+///
+/// The compressed file is written under a name of its own and renamed
+/// once it is whole and on disk, so a file with an archive's name is
+/// always complete (issue 1436). The archive itself is removed only
+/// after that, and is left as it was when anything fails.
 fn compress(archive: &Path, how: Compress) -> std::io::Result<PathBuf> {
     let suffix = match how {
         Compress::Off => return Ok(archive.to_path_buf()),
@@ -438,26 +449,81 @@ fn compress(archive: &Path, how: Compress) -> std::io::Result<PathBuf> {
 
     let mut target = archive.as_os_str().to_owned();
     target.push(format!(".{suffix}"));
-    let target = PathBuf::from(target);
-    let mut input = std::fs::File::open(archive)?;
-    let output = std::fs::File::create(&target)?;
+    let mut partial = target.clone();
+    partial.push(crate::log_files::PARTIAL_SUFFIX);
+    let (target, partial) = (PathBuf::from(target), PathBuf::from(partial));
 
-    match how {
-        Compress::Zstd => {
-            let mut encoder = zstd::stream::write::Encoder::new(output, 3)?;
-            std::io::copy(&mut input, &mut encoder)?;
-            encoder.finish()?;
-        }
-        Compress::Gzip => {
-            let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
-            std::io::copy(&mut input, &mut encoder)?;
-            encoder.finish()?;
-        }
-        Compress::Off => {}
+    let finished =
+        write_compressed(archive, &partial, how).and_then(|()| std::fs::rename(&partial, &target));
+
+    if let Err(error) = finished {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
     }
 
     std::fs::remove_file(archive)?;
     Ok(target)
+}
+
+/// Write an archive's compressed form to `partial`, with the archive's
+/// mode and owner from before its first byte (issue 1444).
+fn write_compressed(archive: &Path, partial: &Path, how: Compress) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut input = std::fs::File::open(archive)?;
+
+    // Private until it has the archive's mode, so nobody the mode shuts
+    // out can open it in between.
+
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(partial)?;
+    match_mode_and_owner(&output, partial, &input.metadata()?)?;
+
+    let output = match how {
+        Compress::Zstd => {
+            let mut encoder = zstd::stream::write::Encoder::new(output, 3)?;
+            std::io::copy(&mut input, &mut encoder)?;
+            encoder.finish()?
+        }
+        Compress::Gzip => {
+            let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
+            std::io::copy(&mut input, &mut encoder)?;
+            encoder.finish()?
+        }
+        Compress::Off => output,
+    };
+
+    output.sync_all()
+}
+
+/// Remove the unfinished archives among `files` that nothing is writing
+/// any more. The archive each was made from is still there, whole.
+fn remove_interrupted(files: impl IntoIterator<Item = PathBuf>, now: SystemTime) {
+    for path in files {
+        let old = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age >= INTERRUPTED_AFTER)
+            });
+
+        if !old {
+            continue;
+        }
+
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "removed a log archive whose compression was interrupted");
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "removing an unfinished log archive failed");
+            }
+        }
+    }
 }
 
 /// What the policy says to remove, as `muructl logs prune` takes it:
@@ -477,7 +543,9 @@ fn rules(policy: &Policy, now: SystemTime) -> crate::log_files::PruneRules {
 /// keeps: those beyond the newest `keep`, by name, which sorts by time
 /// since the stamp leads, and those older than `max_age`, by when they
 /// were last written, as `muructl logs prune` judges both (issue 1260).
-/// Returns what was removed, named within the log's directory.
+/// Returns what was removed, named within the log's directory. What an
+/// interrupted compression of the log left goes too, and is not among
+/// them, since it is no archive.
 fn prune(base: &Path, policy: &Policy, now: SystemTime) -> Vec<pb::PrunedFile> {
     let (Some(directory), Some(name)) = (
         base.parent(),
@@ -491,8 +559,21 @@ fn prune(base: &Path, policy: &Policy, now: SystemTime) -> Vec<pb::PrunedFile> {
         return Vec::new();
     };
 
+    let entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+
+    remove_interrupted(
+        entries
+            .iter()
+            .filter(|entry| {
+                crate::log_files::partial_base(&entry.file_name().to_string_lossy())
+                    == Some(name.as_str())
+            })
+            .map(std::fs::DirEntry::path),
+        now,
+    );
+
     let mut archives: Vec<crate::log_files::Archive> = entries
-        .flatten()
+        .into_iter()
         .filter_map(|entry| {
             let candidate = entry.file_name().into_string().ok()?;
             let metadata = entry.metadata().ok()?;
@@ -530,12 +611,20 @@ fn prune(base: &Path, policy: &Policy, now: SystemTime) -> Vec<pb::PrunedFile> {
 /// log directory (issue 1260), as the daemon does when it starts and
 /// once an hour, since a log that is not written is not rotated and its
 /// archives must still age out. A command's runs' files are left, as
-/// `muructl logs prune` leaves them. Returns what was removed, named
-/// within the log directory.
+/// `muructl logs prune` leaves them. What an interrupted compression left
+/// of any log goes too. Returns the archives removed, named within the
+/// log directory.
 pub fn prune_all(directory: &Path, policy: &Policy, now: SystemTime) -> Vec<pb::PrunedFile> {
     let _archives = ARCHIVES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    match crate::log_files::partials(directory) {
+        Ok(partials) => remove_interrupted(partials, now),
+        Err(error) => {
+            tracing::warn!(%error, "looking for unfinished log archives failed");
+        }
+    }
 
     let logs = match crate::log_files::list(directory, None) {
         Ok(logs) => logs,
@@ -730,6 +819,113 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(std::fs::read(&first).unwrap(), b"one");
         assert_eq!(std::fs::read(&second).unwrap(), b"two");
+    }
+
+    #[test]
+    fn a_compressed_archive_is_whole_and_keeps_the_logs_mode() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        for (how, suffix) in [(Compress::Gzip, "gz"), (Compress::Zstd, "zst")] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("a.log.20260101-000000");
+            std::fs::write(&archive, "a line\n".repeat(1000)).unwrap();
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let finished = compress(&archive, how).unwrap();
+            let name = format!("a.log.20260101-000000.{suffix}");
+            assert_eq!(names(dir.path()), [name.as_str()]);
+            let mode = std::fs::metadata(&finished).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+
+            let file = std::fs::File::open(&finished).unwrap();
+            let mut text = String::new();
+
+            match how {
+                Compress::Gzip => flate2::read::GzDecoder::new(file)
+                    .read_to_string(&mut text)
+                    .unwrap(),
+                _ => zstd::stream::read::Decoder::new(file)
+                    .unwrap()
+                    .read_to_string(&mut text)
+                    .unwrap(),
+            };
+
+            assert_eq!(text, "a line\n".repeat(1000));
+        }
+    }
+
+    #[test]
+    fn a_compression_that_fails_leaves_the_archive_and_nothing_else() {
+        // A directory has the compressed name, so the last step, the
+        // rename to it, cannot be made.
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.log.20260101-000000");
+        std::fs::write(&archive, "a line\n").unwrap();
+        std::fs::create_dir(dir.path().join("a.log.20260101-000000.gz")).unwrap();
+
+        assert!(compress(&archive, Compress::Gzip).is_err());
+        assert_eq!(
+            names(dir.path()),
+            ["a.log.20260101-000000", "a.log.20260101-000000.gz"]
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), b"a line\n");
+    }
+
+    #[test]
+    fn what_an_interrupted_compression_left_is_removed_once_it_is_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let services = dir.path().join("apps/shop/services");
+        std::fs::create_dir_all(&services).unwrap();
+
+        let partial = |directory: &Path, name: &str, age: Duration| {
+            let file = std::fs::File::create(directory.join(name)).unwrap();
+            file.set_modified(now - age).unwrap();
+        };
+        let old = INTERRUPTED_AFTER * 2;
+        partial(dir.path(), "b.log.20260101-000000.zst.partial", old);
+        partial(
+            dir.path(),
+            "b.log.20260102-000000.zst.partial",
+            Duration::ZERO,
+        );
+        partial(dir.path(), "other.log.20260101-000000.gz.partial", old);
+        partial(dir.path(), "notes.partial", old);
+        partial(&services, "mail.log.20260101-000000.gz.partial", old);
+        std::fs::write(dir.path().join("b.log.20260101-000000"), "whole").unwrap();
+
+        // After a rotation, those of the log; one still being written
+        // stays, and so does the archive the old one was made from.
+
+        let policy = keeping(Some(5), None);
+        assert!(prune(&dir.path().join("b.log"), &policy, now).is_empty());
+        assert_eq!(
+            names(dir.path()),
+            [
+                "apps",
+                "b.log.20260101-000000",
+                "b.log.20260102-000000.zst.partial",
+                "notes.partial",
+                "other.log.20260101-000000.gz.partial",
+            ]
+        );
+
+        // At the daemon's start and each hour, those of every log, and
+        // no file that is not an archive's.
+
+        assert!(prune_all(dir.path(), &policy, now).is_empty());
+        assert_eq!(
+            names(dir.path()),
+            [
+                "apps",
+                "b.log.20260101-000000",
+                "b.log.20260102-000000.zst.partial",
+                "notes.partial",
+            ]
+        );
+        assert!(names(&services).is_empty());
     }
 
     /// A policy that keeps `keep` archives and those younger than

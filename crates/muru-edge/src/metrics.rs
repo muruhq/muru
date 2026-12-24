@@ -1603,21 +1603,23 @@ pub fn module_samples(
 /// bounds (section 7.3), as the samples of a Prometheus histogram:
 /// `counts` holds the count at or below each bound and then the count of
 /// all, and `sum_us` the sum of the observations in microseconds. Counts
-/// of another shape, or without an observation, give no samples.
+/// over the earlier bounds are given with those; of any other shape, or
+/// without an observation, they give no samples.
 pub fn signal_histogram(
     name: &str,
     labels: &[(&str, &str)],
     counts: &[u64],
     sum_us: u64,
 ) -> Vec<Sample> {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
     let mut samples = Vec::new();
 
-    let Some(&total) = counts.last() else {
+    let (Some(&total), Some(bounds)) =
+        (counts.last(), muru_proto::worker::v1::signal_bounds(counts))
+    else {
         return samples;
     };
 
-    if counts.len() != bounds.len() + 1 || total == 0 {
+    if total == 0 {
         return samples;
     }
 
@@ -2333,7 +2335,7 @@ mod tests {
         // Three observations: one within 0.1 ms, one within 5 ms and one
         // beyond every bound, summing to 60.00305 s.
 
-        let counts = [1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3];
+        let counts = [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3];
         let labels = [("app", "shop"), ("worker", "0")];
         let samples = signal_histogram("muru_gil_wait_seconds", &labels, &counts, 60_003_050);
         let text = render(&samples);
@@ -2367,9 +2369,22 @@ mod tests {
             "{text}"
         );
 
+        assert!(text.contains("le=\"0.0025\"} 1\n"), "{text}");
+        assert!(text.contains("le=\"0.005\"} 2\n"), "{text}");
+
+        // A worker on an earlier runtime library counts over fewer
+        // bounds, which are the ones named, and none it did not count.
+
+        let earlier = [1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3];
+        let samples = signal_histogram("muru_gil_wait_seconds", &labels, &earlier, 60_003_050);
+        let text = render(&samples);
+        assert!(text.contains("le=\"0.005\"} 2\n"), "{text}");
+        assert!(text.contains("le=\"+Inf\"} 3\n"), "{text}");
+        assert!(!text.contains("le=\"0.0025\""), "{text}");
+
         // Nothing observed, or counts of another shape, give nothing.
 
-        assert!(signal_histogram("muru_loop_lag_seconds", &labels, &[0; 11], 0).is_empty());
+        assert!(signal_histogram("muru_loop_lag_seconds", &labels, &[0; 16], 0).is_empty());
         assert!(signal_histogram("muru_loop_lag_seconds", &labels, &[1, 2], 7).is_empty());
     }
 

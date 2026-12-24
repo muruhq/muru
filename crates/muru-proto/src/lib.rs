@@ -28,9 +28,28 @@ pub mod worker {
         /// wait and event loop lag histograms a worker reports to its
         /// host, each reported as the cumulative count at or below each
         /// bound and then the count of all.
-        pub const SIGNAL_BOUNDS_US: [u64; 10] = [
+        /// They are the steps of the edge's request histograms (issue
+        /// 1406), so the two can be compared bucket for bucket.
+        pub const SIGNAL_BOUNDS_US: [u64; 15] = [
+            100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
+            1_000_000, 2_500_000, 5_000_000,
+        ];
+
+        /// The bounds before issue 1406. A release keeps the runtime
+        /// library it started with, so its workers go on counting over
+        /// these until it is replaced.
+        const EARLIER_SIGNAL_BOUNDS_US: [u64; 10] = [
             100, 500, 1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000,
         ];
+
+        /// The bounds a worker counted `counts` over, told by how many
+        /// there are: one for each bound and the count of all. None for
+        /// counts of any other shape, which cannot be read.
+        pub fn signal_bounds(counts: &[u64]) -> Option<&'static [u64]> {
+            [&SIGNAL_BOUNDS_US[..], &EARLIER_SIGNAL_BOUNDS_US[..]]
+                .into_iter()
+                .find(|bounds| counts.len() == bounds.len() + 1)
+        }
     }
 }
 

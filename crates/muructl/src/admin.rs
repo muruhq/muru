@@ -3293,7 +3293,7 @@ fn print_memory(response: &pb::DebugResponse) {
                     idle.iter().zip(&busy).map(|(a, b)| a + b).collect()
                 })
                 .unwrap_or_default();
-            let p95 = signal_p95_ms(&pauses).map_or("-".to_owned(), |ms| {
+            let p95 = muru_controller::scaling::p95_ms(&pauses).map_or("-".to_owned(), |ms| {
                 muru_controller::scaling::describe_p95(
                     ms,
                     muru_controller::scaling::SIGNAL_LARGEST_MS,
@@ -3598,26 +3598,6 @@ async fn ask(
 }
 
 /// A worker's answer as JSON, when it answered.
-/// The 95th percentile of a worker's cumulative histogram over the
-/// signal bounds, in milliseconds: the bound holding 95 percent of the
-/// observations, infinity past the last, or none without any.
-fn signal_p95_ms(counts: &[u64]) -> Option<f64> {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
-    let total = *counts.last()?;
-
-    if total == 0 || counts.len() != bounds.len() + 1 {
-        return None;
-    }
-
-    let target = total as f64 * 0.95;
-    let index = counts.iter().position(|count| *count as f64 >= target)?;
-    Some(
-        bounds
-            .get(index)
-            .map_or(f64::INFINITY, |bound| *bound as f64 / 1000.0),
-    )
-}
-
 fn parse_result(answer: &pb::WorkerDebug) -> Option<serde_json::Value> {
     if !answer.ok {
         return None;
@@ -4106,6 +4086,20 @@ fn print_inspect(response: &pb::DebugResponse) {
             .map(|thread| thread["name"].as_str().unwrap_or("?").to_owned())
             .collect();
         println!("  threads: {}", threads.join(", "));
+
+        // Section 6.4: the interval in force, whoever set it.
+
+        if let Some(us) = settings["switch_interval_us"].as_u64() {
+            println!(
+                "  switch interval: {}{}",
+                muru_config::format_switch_interval(us),
+                if settings["gil_enabled"].as_bool() == Some(false) {
+                    ", which does nothing without a GIL"
+                } else {
+                    ""
+                }
+            );
+        }
 
         if let Some(count) = result["descriptors"]["count"].as_u64() {
             println!("  {count} open descriptors");
@@ -5795,6 +5789,12 @@ pub struct ReleaseArgs {
     #[arg(long, value_name = "N")]
     pub(crate) concurrency: Option<u32>,
 
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms. A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    pub(crate) switch_interval: Option<u64>,
+
     /// The preload mode: auto, true or false.
     #[arg(long, value_name = "MODE")]
     pub(crate) preload: Option<muru_config::Preload>,
@@ -7396,6 +7396,7 @@ impl ReleaseArgs {
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval,
             preload: self
                 .preload
                 .map(|value| value.as_str().to_owned())
@@ -9309,9 +9310,9 @@ pub enum AppCommand {
     Set(Box<AppSetArgs>),
 
     /// Remove release settings from the application, by key: processes,
-    /// threads, sync_threads, concurrency, max_requests, max_lifetime,
-    /// max_surge, max_unavailable, keep_releases, timeouts.KEY, memory.KEY, env.NAME,
-    /// or env for every variable.
+    /// threads, sync_threads, concurrency, switch_interval, max_requests,
+    /// max_lifetime, max_surge, max_unavailable, keep_releases,
+    /// timeouts.KEY, memory.KEY, env.NAME, or env for every variable.
     Unset(Box<AppUnsetArgs>),
 
     /// Show the release settings the application gives its releases.
@@ -9349,6 +9350,12 @@ pub struct AppSetArgs {
     /// Requests an ASGI worker's event loop takes at once.
     #[arg(long, value_name = "N")]
     concurrency: Option<u32>,
+
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms. A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    switch_interval: Option<u64>,
 
     /// Replace a worker after this many requests, with jitter.
     #[arg(long, value_name = "N")]
@@ -9495,6 +9502,7 @@ impl AppSetArgs {
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval,
             max_requests: self.max_requests,
             max_lifetime_ms: self
                 .max_lifetime
@@ -13625,12 +13633,30 @@ fn warn_past_retention(answer: &pb::ListEventsResponse) {
     }
 }
 
-/// Show or follow the events: the newest `lines` of them, or with
-/// `after` the first `lines` after that sequence number.
+/// The filter the options of `muructl events` ask for.
+pub fn event_filter(
+    types: Vec<String>,
+    app: Option<String>,
+    level: Option<String>,
+    since: Option<std::time::Duration>,
+) -> pb::EventFilter {
+    pb::EventFilter {
+        types,
+        app: app.unwrap_or_default(),
+        level: level.unwrap_or_default(),
+        since_unix_ms: since.map_or(0, |since| {
+            now_unix_ms().saturating_sub(since.as_millis() as u64)
+        }),
+    }
+}
+
+/// Show or follow the events a filter lets through: the newest `lines`
+/// of them, or with `after` the first `lines` after that sequence number.
 pub async fn events(
     follow: bool,
     after: Option<u64>,
     lines: u32,
+    filter: pb::EventFilter,
     socket: SocketArgs,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -13642,11 +13668,13 @@ pub async fn events(
                 after,
                 limit: lines,
                 last: 0,
+                filter: Some(filter),
             },
             None => pb::ListEventsRequest {
                 after: 0,
                 limit: 0,
                 last: lines,
+                filter: Some(filter),
             },
         };
 
@@ -13678,16 +13706,18 @@ pub async fn events(
 
     match after {
         None => {
-            backlog = client
+            let page = client
                 .list_events(pb::ListEventsRequest {
                     after: 0,
                     limit: 0,
                     last: lines,
+                    filter: Some(filter.clone()),
                 })
                 .await
                 .map_err(explain)?
-                .into_inner()
-                .events;
+                .into_inner();
+            warn_past_retention(&page);
+            backlog = page.events;
         }
         Some(after) => loop {
             let cursor = backlog
@@ -13698,6 +13728,7 @@ pub async fn events(
                     after: cursor,
                     limit: 1000,
                     last: 0,
+                    filter: Some(filter.clone()),
                 })
                 .await
                 .map_err(explain)?
@@ -13728,7 +13759,11 @@ pub async fn events(
     }
 
     let mut stream = client
-        .watch_events(pb::WatchEventsRequest { after, last: 0 })
+        .watch_events(pb::WatchEventsRequest {
+            after,
+            last: 0,
+            filter: Some(filter),
+        })
         .await
         .map_err(explain)?
         .into_inner();
@@ -17851,6 +17886,7 @@ tls = { ca = "ca.pem" }
             subject: "shop@r1".to_owned(),
             level: "info".to_owned(),
             message: "a message".to_owned(),
+            data: None,
         };
         let lines = super::events_table(&[
             event(9, "release.ready"),

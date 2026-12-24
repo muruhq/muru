@@ -474,6 +474,10 @@ pub struct GroupSpec {
     /// release's when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryPolicy>,
+    /// The GIL switch interval of the group's workers, in microseconds;
+    /// the release's when absent (section 6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker of the group serves before it is replaced; the
     /// release's when absent (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -681,6 +685,10 @@ pub struct ReleaseSpec {
     /// Python logging defaults (section 11.4).
     #[serde(default)]
     pub logging: muru_config::PythonLogging,
+    /// The GIL switch interval, in microseconds; Python's own when absent
+    /// (section 6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u64>,
@@ -2586,6 +2594,8 @@ pub struct Event {
     pub level: &'static str,
     /// The sentence.
     pub message: String,
+    /// What the sentence says, as fields, for a type that has any.
+    pub data: Option<muru_proto::admin::v1::EventData>,
 }
 
 /// An overlay's state (section 9.10): active, with what made it so, or

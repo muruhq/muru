@@ -666,10 +666,10 @@ two files set: the keys of its `[app.NAME]` table go in one file.
 The application's own table holds the [settings on the
 application](#settings-on-the-application) that `muructl app set` sets,
 with the same keys: `env`, `processes`, `threads`, `sync_threads`,
-`concurrency`, `max_requests`, `max_lifetime`, `max_surge`,
-`max_unavailable`, a `timeouts` table of the host's timeouts and a
-`memory` table. The file states them in full, as
-it states the application's user, so applying a file whose application
+`concurrency`, `switch_interval`, `max_requests`, `max_lifetime`,
+`max_surge`, `max_unavailable`, a `timeouts` table of the host's
+timeouts and a `memory` table. The file states them in full, as it
+states the application's user, so applying a file whose application
 has none removes those `muructl app set` gave, and `muructl deployment
 export` writes them, so settings made at a terminal can be kept in a
 file:
@@ -827,7 +827,7 @@ concurrency = 1000                      # default
 preload = "auto"                        # default
 ...
 
-# Not set, and off unless set: timeouts.soft_timeout, timeouts.hard_timeout, memory.soft_limit, memory.hard_limit, max_requests, max_lifetime.
+# Not set, and off unless set: timeouts.soft_timeout, timeouts.hard_timeout, memory.soft_limit, memory.hard_limit, switch_interval, max_requests, max_lifetime.
 # python is not set: the daemon finds the interpreter when the file is applied,
 # as a deploy does.
 ```

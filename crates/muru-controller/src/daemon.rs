@@ -9728,13 +9728,25 @@ impl Daemon {
                     |worker| format!("worker {worker}"),
                 );
 
+                // Issue 511: which worker, when one was named.
+
+                let data = worker
+                    .as_ref()
+                    .map(|worker| muru_proto::admin::v1::EventData {
+                        group: Some(worker.group.clone()),
+                        worker: Some(worker.index),
+                        ..Default::default()
+                    });
+
                 if op == "attach" {
-                    self.events.emit(
-                        "debug.attached",
-                        &format!("{app}@{id}"),
-                        "warning",
-                        &format!("a debugger session opened in {whom}"),
-                    );
+                    self.events.emit_new(&crate::store::NewEvent {
+                        kind: "debug.attached",
+                        subject: &format!("{app}@{id}"),
+                        level: "warning",
+                        message: &format!("a debugger session opened in {whom}"),
+                        data: data.as_ref(),
+                        happened_unix_ms: None,
+                    });
                 }
 
                 if matches!(op.as_str(), "profile" | "trace" | "memory" | "exec") {
@@ -9758,8 +9770,14 @@ impl Daemon {
                     };
 
                     let level = if op == "exec" { "warning" } else { "info" };
-                    self.events
-                        .emit(&format!("debug.{op}"), &subject, level, &detail);
+                    self.events.emit_new(&crate::store::NewEvent {
+                        kind: &format!("debug.{op}"),
+                        subject: &subject,
+                        level,
+                        message: &detail,
+                        data: data.as_ref(),
+                        happened_unix_ms: None,
+                    });
                 }
 
                 let control = self
@@ -10694,6 +10712,7 @@ impl Daemon {
                 .read()
                 .expect("python logging poisoned")
                 .layered(&spec.logging),
+            switch_interval_us: spec.switch_interval_us,
             max_requests: spec.max_requests,
             max_lifetime: spec.max_lifetime_ms.map(Duration::from_millis),
             max_surge: spec.swap().0,
@@ -10732,6 +10751,7 @@ impl Daemon {
                     concurrency: group.concurrency as usize,
                     timeouts: group.timeouts.resolve(&spec.timeouts),
                     memory: group.memory.clone().unwrap_or_else(|| spec.memory.clone()),
+                    switch_interval_us: group.switch_interval_us.or(spec.switch_interval_us),
                     max_requests: group.max_requests.or(spec.max_requests),
                     max_lifetime: group
                         .max_lifetime_ms
@@ -17279,6 +17299,7 @@ impl Daemon {
                 message,
                 group,
                 reason,
+                data,
                 time_unix_ms,
                 number,
                 ..
@@ -17306,6 +17327,7 @@ impl Daemon {
                             kind: &kind,
                             level,
                             message: &message,
+                            data: data.as_deref(),
                             happened_unix_ms: time_unix_ms,
                         });
 
@@ -17321,13 +17343,14 @@ impl Daemon {
                         recorded.unwrap_or(false)
                     }
                     None => {
-                        self.events.emit_at(
-                            &kind,
-                            &format!("{app}@{id}"),
+                        self.events.emit_new(&crate::store::NewEvent {
+                            kind: &kind,
+                            subject: &format!("{app}@{id}"),
                             level,
-                            &message,
-                            time_unix_ms,
-                        );
+                            message: &message,
+                            data: data.as_deref(),
+                            happened_unix_ms: time_unix_ms,
+                        });
                         true
                     }
                 };

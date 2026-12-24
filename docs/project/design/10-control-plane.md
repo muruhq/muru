@@ -81,7 +81,7 @@ flowchart LR
 | --- | --- |
 | Live, no disruption | route, limit, proxy, error page, weight and certificate changes, applied in the next snapshot |
 | Scaling | workers to fork or drain, schedules to activate |
-| New release | code, interpreter, environment, entrypoint or mount changes, and thread count, max_requests, max_lifetime, max_surge, max_unavailable, memory policy or hook changes, including any build step and how traffic would move under the application's default strategy |
+| New release | code, interpreter, environment, entrypoint or mount changes, and thread count, switch_interval, max_requests, max_lifetime, max_surge, max_unavailable, memory policy or hook changes, including any build step and how traffic would move under the application's default strategy |
 | Removal | releases, routes or hosts to drain and delete (only with --prune) |
 
 muructl deploy --dry-run asks the daemon the same of one deploy: the id the release would take, each setting with the layer it would come from (the flags, the application's settings, the source's settings, or the default), whether an environment would be built, what becomes of the release that serves, and what would refuse the deploy: an id already taken, a deploy freeze, a setting that fails its check or a release the node's memory budget has no room for. It installs nothing, so an interpreter a deploy would fetch is reported as missing. A deploy always plans a change, so its exit code is 0 when it would go ahead and 1 when it would be refused. It warns of what the deploy would warn of (issue 1426), on standard error: the daemon's own warnings (`DeployPlan.warnings`: a client class nothing defines, and applied files that declare the application and do not have the release), what a snapshot leaves out that the release names (`source_notes`) and each limit a cap would lower (`lowered`).
@@ -113,7 +113,7 @@ For scripts and CI: --json gives the same report in machine-readable form, and t
 | --- | --- | --- |
 | Hosts, routes, weights, limits, timeouts, error pages, proxies, certificates | snapshot swap | none |
 | Worker counts, scaling settings, schedules | host forks or drains | none |
-| Code, interpreter, environment, entrypoints, mounts, thread counts, max_requests, max_lifetime, max_surge, max_unavailable, memory policy, hooks | new release | none |
+| Code, interpreter, environment, entrypoints, mounts, thread counts, switch_interval, max_requests, max_lifetime, max_surge, max_unavailable, memory policy, hooks | new release | none |
 | Edge pools and process counts | edge processes added or replaced with handoff | none |
 | Edge or daemon binary | handoff or re-exec | none to traffic |
 | New listener address | daemon creates socket, edge adopts it | none for existing listeners |
