@@ -677,6 +677,9 @@ pub struct Record {
     pub group: String,
     /// The mount: `default`, or a named mount's name.
     pub mount: String,
+    /// The path of the route that took the request, for the listings of
+    /// what is in flight and not for the log; empty when no route did.
+    pub route: Arc<str>,
     /// The routing snapshot's version, 0 for a development run.
     pub snapshot: u64,
     /// The HTTP method.
@@ -810,6 +813,15 @@ pub struct OpenWebSocket {
     pub received_bytes: u64,
     /// Bytes sent to the client.
     pub sent_bytes: u64,
+    /// How long ago the last message arrived from the client; none
+    /// before the first.
+    pub received_ago: Option<Duration>,
+    /// How long ago the last message went to the client; none before the
+    /// first.
+    pub sent_ago: Option<Duration>,
+    /// The path of the route that took the handshake; empty when no
+    /// route did.
+    pub route: Arc<str>,
 }
 
 /// One open WebSocket's record and running counts.
@@ -822,10 +834,28 @@ struct Socket {
     sent: AtomicU64,
     received_bytes: AtomicU64,
     sent_bytes: AtomicU64,
+    /// When the last message each way was counted, in milliseconds from
+    /// when the socket opened and one more; 0 before the first.
+    received_at: AtomicU64,
+    sent_at: AtomicU64,
 }
 
 impl Socket {
+    /// Note a message now in `at`.
+    fn mark(&self, at: &AtomicU64) {
+        let since = u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
+        at.store(since.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// How long ago `at` was marked, with the socket open for `age`.
+    fn ago(at: &AtomicU64, age: Duration) -> Option<Duration> {
+        let marked = at.load(Ordering::Relaxed).checked_sub(1)?;
+        Some(age.saturating_sub(Duration::from_millis(marked)))
+    }
+
     fn listed(&self) -> OpenWebSocket {
+        let age = self.opened.elapsed();
+
         OpenWebSocket {
             request_id: self.record.request_id.clone(),
             client: self.record.client,
@@ -837,11 +867,14 @@ impl Socket {
             path: self.record.path().to_owned(),
             worker: self.record.worker,
             opened: self.opened_at,
-            age: self.opened.elapsed(),
+            age,
             received: self.received.load(Ordering::Relaxed),
             sent: self.sent.load(Ordering::Relaxed),
             received_bytes: self.received_bytes.load(Ordering::Relaxed),
             sent_bytes: self.sent_bytes.load(Ordering::Relaxed),
+            received_ago: Self::ago(&self.received_at, age),
+            sent_ago: Self::ago(&self.sent_at, age),
+            route: Arc::clone(&self.record.route),
         }
     }
 
@@ -872,12 +905,14 @@ impl WebSocket {
         self.socket
             .received_bytes
             .fetch_add(bytes, Ordering::Relaxed);
+        self.socket.mark(&self.socket.received_at);
     }
 
     /// A message of `bytes` went to the client.
     pub fn sent(&self, bytes: u64) {
         self.socket.sent.fetch_add(1, Ordering::Relaxed);
         self.socket.sent_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.socket.mark(&self.socket.sent_at);
     }
 
     /// The socket has closed, `by` the side that closed first with `code`.
@@ -1082,23 +1117,38 @@ pub struct InFlight {
 
 impl InFlight {
     /// A worker took the request: it runs there now, on the worker's
-    /// threads or on its event loop.
-    pub fn dispatched(&self, worker: usize, on_loop: bool) {
-        let mut progress = self.live.progress.lock().expect("live request poisoned");
-        progress.running = true;
-        progress.worker = Some(worker);
-        progress.side = if on_loop { Side::Loop } else { Side::Threads };
-        progress.kind = if on_loop { Kind::Asgi } else { Kind::Wsgi };
+    /// threads or on its event loop, after waiting `queue` for it.
+    pub fn dispatched(&self, worker: usize, on_loop: bool, queue: Duration) {
+        let kind = if on_loop { Kind::Asgi } else { Kind::Wsgi };
+        self.dispatched_as(kind, worker, on_loop, queue);
+    }
+
+    fn dispatched_as(&self, kind: Kind, worker: usize, on_loop: bool, queue: Duration) {
+        // What a worker that did not start the request had said of it is
+        // forgotten.
+
+        *self.live.progress.lock().expect("live request poisoned") = Progress {
+            running: true,
+            dispatched: Some(Dispatched {
+                after: self.live.started.elapsed(),
+                queue,
+            }),
+            worker: Some(worker),
+            side: if on_loop { Side::Loop } else { Side::Threads },
+            kind,
+            ..Progress::default()
+        };
+    }
+
+    /// The worker the request went to did not start it, and it waits for
+    /// another (section 5.3).
+    pub fn queued_again(&self) {
+        *self.live.progress.lock().expect("live request poisoned") = Progress::default();
     }
 
     /// A gRPC call a worker took.
-    pub fn grpc(&self, worker: usize, on_loop: bool) {
-        self.dispatched(worker, on_loop);
-        self.live
-            .progress
-            .lock()
-            .expect("live request poisoned")
-            .kind = Kind::Grpc;
+    pub fn grpc(&self, worker: usize, on_loop: bool, queue: Duration) {
+        self.dispatched_as(Kind::Grpc, worker, on_loop, queue);
     }
 
     /// The request went to a managed server (section 9.9).
@@ -1106,14 +1156,61 @@ impl InFlight {
         let mut progress = self.live.progress.lock().expect("live request poisoned");
         progress.running = true;
         progress.kind = Kind::Upstream;
+        progress.dispatched = Some(Dispatched {
+            after: self.live.started.elapsed(),
+            queue: Duration::ZERO,
+        });
+    }
+
+    /// The worker says which of its application threads the request is on
+    /// (section 5.5, issue 510), by its index among them.
+    pub fn on_thread(&self, thread: u32) {
+        self.live
+            .progress
+            .lock()
+            .expect("live request poisoned")
+            .thread = Some(thread);
+    }
+
+    /// The response head arrived with `status`, `application` after the
+    /// request was dispatched, and what follows is the body. A worker's
+    /// head names the thread that ran the request, which is the one it is
+    /// on unless it has been handed to the event loop since.
+    pub fn responding(&self, status: u16, application: Duration, thread: Option<u32>) {
+        let mut progress = self.live.progress.lock().expect("live request poisoned");
+        progress.head = Some((status, application));
+
+        if progress.side == Side::Threads {
+            progress.thread = thread.or(progress.thread);
+        }
+    }
+
+    /// `bytes` of the response's body have been sent so far.
+    pub fn sent(&self, bytes: u64) {
+        self.live.bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The edge sends the response's body, or a piece of it, from a file
+    /// the worker handed it (section 5.7).
+    pub fn sent_by_edge(&self) {
+        self.live
+            .progress
+            .lock()
+            .expect("live request poisoned")
+            .sent_by_edge = true;
     }
 
     /// The worker handed the request to its other interface (section
-    /// 6.14), so it counts against that side now.
+    /// 6.14), so it counts against that side now. On the event loop it
+    /// is on no thread, whatever thread it was on before.
     pub fn handed(&self, to_loop: bool) {
         let mut progress = self.live.progress.lock().expect("live request poisoned");
         progress.side = if to_loop { Side::Loop } else { Side::Threads };
         progress.kind = Kind::Handoff;
+
+        if to_loop {
+            progress.thread = None;
+        }
     }
 
     /// The response head asked for immediate flushing: the response
@@ -1154,6 +1251,10 @@ pub(crate) struct Live {
     has_app_path: bool,
     names: Option<[Option<String>; 2]>,
     progress: Mutex<Progress>,
+    /// The bytes of the response's body sent so far. They grow with
+    /// every piece, so like the age they are no part of the progress,
+    /// whose changes a watcher is told of.
+    bytes: AtomicU64,
 }
 
 /// The texts of a request in flight, one after the other in a single
@@ -1161,7 +1262,7 @@ pub(crate) struct Live {
 struct Texts {
     all: Box<str>,
     /// Where each ends, by the number a [`Text`] has.
-    ends: [u32; 10],
+    ends: [u32; 12],
 }
 
 /// A text of a request in flight, by its place among them.
@@ -1177,13 +1278,15 @@ enum Text {
     Method,
     Target,
     AppPath,
+    Mount,
+    Route,
 }
 
 impl Texts {
     fn of(record: &Record) -> Self {
         // In the order of `Text`.
 
-        let texts: [&str; 10] = [
+        let texts: [&str; 12] = [
             &record.request_id,
             &record.app,
             &record.release,
@@ -1194,6 +1297,8 @@ impl Texts {
             &record.method,
             &record.target,
             record.app_path.as_deref().unwrap_or(""),
+            &record.mount,
+            &record.route,
         ];
         let mut all = String::with_capacity(texts.iter().map(|text| text.len()).sum());
 
@@ -1220,10 +1325,28 @@ impl Texts {
 pub(crate) struct Progress {
     /// A worker or a managed server has it; until then it is queued.
     running: bool,
+    /// When what has it took it; none while it is queued.
+    dispatched: Option<Dispatched>,
     worker: Option<usize>,
+    /// The application thread of the worker it is on, once the worker
+    /// has said.
+    thread: Option<u32>,
     side: Side,
     kind: Kind,
     streaming: bool,
+    /// The response's status, and how long after the dispatch its head
+    /// arrived; none until it has.
+    head: Option<(u16, Duration)>,
+    sent_by_edge: bool,
+}
+
+/// When a request in flight went to a worker or a managed server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Dispatched {
+    /// How long after it arrived.
+    after: Duration,
+    /// How much of that it waited for a worker.
+    queue: Duration,
 }
 
 /// The count a request in flight is charged to.
@@ -1288,6 +1411,29 @@ pub struct LiveRequest {
     pub worker: Option<usize>,
     /// The count it is charged to.
     pub side: Side,
+    /// The mount, `default` or a named mount's name; empty for a request
+    /// that went to an upstream or a managed server.
+    pub mount: String,
+    /// The path of the route that took it; empty when no route did.
+    pub route: String,
+    /// Where it is: `queued`, `waiting for head` or `sending body`.
+    pub phase: &'static str,
+    /// How long it waited for a worker; none while it does.
+    pub queue: Option<Duration>,
+    /// When it went to its worker; none while it is queued.
+    pub dispatched: Option<SystemTime>,
+    /// The application thread it is on, by its index among its worker's;
+    /// none while that is not known, and when it is on none.
+    pub thread: Option<u32>,
+    /// The response's status; none until its head has arrived.
+    pub status: Option<u16>,
+    /// The time from its dispatch until the response head arrived; none
+    /// until it has.
+    pub application: Option<Duration>,
+    /// The bytes of the response's body sent so far.
+    pub bytes: u64,
+    /// The edge sends the body from a file the worker handed it.
+    pub sent_by_edge: bool,
 }
 
 impl Live {
@@ -1387,6 +1533,25 @@ impl Live {
             kind: kind.to_owned(),
             worker: progress.worker,
             side: progress.side,
+            mount: match progress.kind {
+                Kind::Upstream => String::new(),
+                _ => self.texts.get(Text::Mount).to_owned(),
+            },
+            route: self.texts.get(Text::Route).to_owned(),
+            phase: match (progress.running, progress.head) {
+                (false, _) => "queued",
+                (true, None) => "waiting for head",
+                (true, Some(_)) => "sending body",
+            },
+            queue: progress.dispatched.map(|dispatched| dispatched.queue),
+            dispatched: progress
+                .dispatched
+                .map(|dispatched| self.started_at + dispatched.after),
+            thread: progress.thread,
+            status: progress.head.map(|(status, _)| status),
+            application: progress.head.map(|(_, application)| application),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            sent_by_edge: progress.sent_by_edge,
         }
     }
 }
@@ -1511,6 +1676,7 @@ impl AccessLog {
             has_app_path: record.app_path.is_some(),
             names: record.names.clone(),
             progress: Mutex::new(Progress::default()),
+            bytes: AtomicU64::new(0),
         });
         self.live[shard(id)]
             .lock()
@@ -1656,6 +1822,8 @@ impl AccessLog {
             sent: AtomicU64::new(0),
             received_bytes: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
+            received_at: AtomicU64::new(0),
+            sent_at: AtomicU64::new(0),
         });
         let id = self.next_websocket.fetch_add(1, Ordering::Relaxed);
         self.metrics.open_websocket(&socket.key());
@@ -2741,6 +2909,7 @@ pub(crate) mod tests {
             user_agent: None,
             group: DEFAULT.to_owned(),
             mount: DEFAULT.to_owned(),
+            route: Arc::from("/"),
             snapshot: 0,
             method: "GET".to_owned(),
             target: target.to_owned(),
@@ -2822,7 +2991,9 @@ pub(crate) mod tests {
         let both = choice(&["errors", "slow:500ms"]);
         assert!(!shows(&both, &record("", 200, "/", quick)));
         assert!(shows(&both, &record("", 500, "/", quick)));
-        assert!(shows(&both, &record("", 404, "/", quick)));
+        assert!(shows(&both, &record("", 403, "/", quick)));
+        assert!(!shows(&both, &record("", 404, "/", quick)));
+        assert!(shows(&both, &record("", 404, "/", slow)));
         assert!(shows(&both, &record("", 200, "/", slow)));
         assert!(!shows(&both, &record("", 500, "/healthz?x=1", slow)));
         assert!(!shows(&both, &record("", 500, "/healthz/deep", slow)));

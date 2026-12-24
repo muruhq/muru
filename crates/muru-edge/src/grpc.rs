@@ -344,6 +344,10 @@ pub(crate) async fn handle(
     let (back, reader, response_head) = loop {
         let mut opening = false;
 
+        if retried {
+            recording.in_flight.queued_again();
+        }
+
         let acquired = tokio::time::timeout(
             queue_timeout.saturating_sub(queued.elapsed()),
             pool.acquire_avoiding(&head.mount, avoid, false, &mut opening),
@@ -391,7 +395,9 @@ pub(crate) async fn handle(
         recording.record.worker = Some(lease.number);
         recording.record.retried = retried;
         recording.connected(lease.connect);
-        recording.in_flight.grpc(lease.number, lease.on_loop);
+        recording
+            .in_flight
+            .grpc(lease.number, lease.on_loop, recording.record.queue);
         let dispatched = Instant::now();
         let worker = lease.worker;
         let mut reader = lease.conn.reader;
@@ -450,6 +456,9 @@ pub(crate) async fn handle(
             }
             Ok(Ok(Some(next))) if next.kind == kind::RESPONSE => {
                 replay.release();
+                recording
+                    .in_flight
+                    .responding(200, recording.record.application, None);
                 break (
                     back,
                     reader,
@@ -670,6 +679,11 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
     let frame = match next {
         Ok(Ok(Some(next))) if next.kind == kind::MESSAGE => {
             state.bytes += next.payload.len() as u64;
+
+            if let Some(recording) = &state.recording {
+                recording.in_flight.sent(state.bytes);
+            }
+
             let data = state.framed(0, &next.payload);
             state.reader = Some(reader);
             Frame::data(data)

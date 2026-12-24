@@ -11,7 +11,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -155,6 +155,12 @@ pub struct RequestInfo {
     pub thread: Option<u64>,
     /// That thread's native identifier, for a reader from outside.
     pub native: Option<u64>,
+    /// That thread's index among the worker's application threads, as the
+    /// access record has it (issue 1408), and when it took the request.
+    pub on_thread: Option<(u32, Instant)>,
+    /// The edge has been told of that thread with a THREAD frame (section
+    /// 5.5, issue 510).
+    pub thread_told: bool,
     /// The threads of the event loop's pool for synchronous code that
     /// are running the request's code now (section 6.6), by their Python
     /// identifiers: an ASGI request holds one for each `sync_to_async`
@@ -189,6 +195,13 @@ pub struct RequestInfo {
     pub timing: Arc<crate::timing::Timing>,
 }
 
+/// How long a request is on its thread before the edge is told which it
+/// is (section 5.5). Most requests are over by then and cost no frame.
+const TOLD_AFTER: Duration = Duration::from_millis(200);
+
+/// The least time between two looks for threads to tell of.
+const TOLD_SPACING: Duration = Duration::from_millis(25);
+
 /// Which of a condemned worker's requests to give up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Abandon {
@@ -198,11 +211,25 @@ pub enum Abandon {
     All,
 }
 
+/// What an application thread waits for in a bridge call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Wait {
+    /// More of the request body.
+    Input = 1,
+    /// Room for more of the response, which the client takes slower than
+    /// the application makes it.
+    Output = 2,
+}
+
 /// The soft timeout's way into a bridge call the application thread is
 /// waiting in (section 7.6): a wait on the body channel or the response
 /// channel races against this, so the thread returns to Python bytecode
 /// at once, where the injected exception is raised.
 pub struct Interrupt {
+    /// What the application thread waits for in the bridge now, as a
+    /// `Wait`; 0 for nothing (section 11.7).
+    waiting: AtomicU8,
     fired: AtomicBool,
     /// Whether the request body stopped before its end (issue 1234).
     body_cut: AtomicBool,
@@ -213,6 +240,7 @@ pub struct Interrupt {
 impl Interrupt {
     fn new(runtime: tokio::runtime::Handle) -> Self {
         Self {
+            waiting: AtomicU8::new(0),
             fired: AtomicBool::new(false),
             body_cut: AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
@@ -244,10 +272,24 @@ impl Interrupt {
         self.body_cut.load(Ordering::SeqCst)
     }
 
-    /// Block the calling thread on `future`, returning None if the
-    /// interrupt fires first. Called with the interpreter detached.
-    pub fn block_on<F: std::future::Future>(&self, future: F) -> Option<F::Output> {
-        self.runtime.block_on(async {
+    /// What the application thread waits for in the bridge now, as
+    /// inspection names it: `input` for more of the request body,
+    /// `output` for room for its response, none for nothing.
+    pub fn waiting(&self) -> Option<&'static str> {
+        match self.waiting.load(Ordering::Relaxed) {
+            1 => Some("input"),
+            2 => Some("output"),
+            _ => None,
+        }
+    }
+
+    /// Block the calling thread on `future`, a wait for `wait`,
+    /// returning None if the interrupt fires first. Called with the
+    /// interpreter detached.
+    pub fn block_on<F: std::future::Future>(&self, wait: Wait, future: F) -> Option<F::Output> {
+        self.waiting.store(wait as u8, Ordering::Relaxed);
+
+        let output = self.runtime.block_on(async {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -260,12 +302,43 @@ impl Interrupt {
                 output = future => Some(output),
                 () = notified => None,
             }
-        })
+        });
+
+        self.waiting.store(0, Ordering::Relaxed);
+        output
     }
 }
 
 /// A unit of work for an application thread.
-pub type Job = Box<dyn for<'py> FnOnce(Python<'py>) + Send + 'static>;
+pub struct Job {
+    /// The request it serves, noted as being on the thread as soon as the
+    /// thread takes the job, before its wait for the GIL.
+    request: Option<(Arc<Shared>, u64)>,
+    run: Box<dyn for<'py> FnOnce(Python<'py>) + Send + 'static>,
+}
+
+impl Job {
+    /// A job that serves the request with this id in `shared`.
+    pub fn serving(
+        shared: Arc<Shared>,
+        request: u64,
+        run: impl for<'py> FnOnce(Python<'py>) + Send + 'static,
+    ) -> Self {
+        Self {
+            request: Some((shared, request)),
+            run: Box::new(run),
+        }
+    }
+
+    /// The calling thread has taken the job. This needs no interpreter:
+    /// a request that waits for the GIL behind one that never lets go of
+    /// it is on its thread all the same.
+    fn taken(&self) {
+        if let Some((shared, request)) = &self.request {
+            shared.request_on_this_thread(*request);
+        }
+    }
+}
 
 /// The names of the threads the runtime created, by Python thread
 /// identifier, for inspection (section 11.7): Python's threading module
@@ -365,6 +438,19 @@ pub struct RequestSummary {
     pub sync: Vec<u64>,
     /// Those threads' native identifiers.
     pub sync_native: Vec<u64>,
+    /// The application thread it is on, by its index among the worker's.
+    pub thread_index: Option<u32>,
+    /// The soft timeout has fired for it.
+    pub timed_out: bool,
+    /// It is exempt from the timeouts.
+    pub exempt: bool,
+    /// The worker gave it up: the edge has answered the client.
+    pub abandoned: bool,
+    /// How far its WSGI application is: `call`, `iteration` or `close`;
+    /// none before the call and for an ASGI application.
+    pub app_phase: Option<&'static str>,
+    /// What its thread waits for in the bridge: `input` or `output`.
+    pub blocked_on: Option<&'static str>,
 }
 
 /// The runtime's thread names by Python identifier, as a dict.
@@ -485,6 +571,11 @@ pub struct Shared {
     /// bytes and have not yet finished with it.
     link_open: AtomicU32,
     link_busy: AtomicU32,
+    /// The task that tells the edge of the threads requests are on
+    /// (section 5.5) found no request in flight and waits for one, and
+    /// what wakes it. The flag changes only under the lock of `active`.
+    teller_idle: AtomicBool,
+    teller_wake: tokio::sync::Notify,
 }
 
 /// Counts a link connection as open, or as busy with a request, until it
@@ -535,6 +626,8 @@ impl Shared {
             link_stopped: tokio::sync::watch::channel(false).0,
             link_open: AtomicU32::new(0),
             link_busy: AtomicU32::new(0),
+            teller_idle: AtomicBool::new(false),
+            teller_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -750,42 +843,49 @@ impl Shared {
         self.total.fetch_add(1, Ordering::Relaxed);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let interrupt = Arc::new(Interrupt::new(tokio::runtime::Handle::current()));
-        self.active
-            .lock()
-            .expect("active requests poisoned")
-            .insert(
-                id,
-                RequestInfo {
-                    started: Instant::now(),
-                    request_id: head.request_id.clone(),
-                    method: head.method.clone(),
-                    deadline_unix_ms: head.deadline_unix_ms,
-                    path: if head.query.is_empty() {
-                        String::from_utf8_lossy(&head.raw_path).into_owned()
-                    } else {
-                        format!(
-                            "{}?{}",
-                            String::from_utf8_lossy(&head.raw_path),
-                            String::from_utf8_lossy(&head.query)
-                        )
-                    },
-                    thread: None,
-                    native: None,
-                    sync: Vec::new(),
-                    sync_native: Vec::new(),
-                    channel: None,
-                    interrupt: Arc::clone(&interrupt),
-                    timed_out: false,
-                    exempt: false,
-                    websocket: false,
-                    outgoing: None,
-                    abandoned: false,
-                    trace: head
-                        .record
-                        .then(|| Arc::new(crate::record::Trace::new(Instant::now(), "iterable"))),
-                    timing: Arc::clone(&timing),
+        let mut active = self.active.lock().expect("active requests poisoned");
+
+        if self.teller_idle.load(Ordering::Relaxed) {
+            self.teller_idle.store(false, Ordering::Relaxed);
+            self.teller_wake.notify_one();
+        }
+
+        active.insert(
+            id,
+            RequestInfo {
+                started: Instant::now(),
+                request_id: head.request_id.clone(),
+                method: head.method.clone(),
+                deadline_unix_ms: head.deadline_unix_ms,
+                path: if head.query.is_empty() {
+                    String::from_utf8_lossy(&head.raw_path).into_owned()
+                } else {
+                    format!(
+                        "{}?{}",
+                        String::from_utf8_lossy(&head.raw_path),
+                        String::from_utf8_lossy(&head.query)
+                    )
                 },
-            );
+                thread: None,
+                native: None,
+                on_thread: None,
+                thread_told: false,
+                sync: Vec::new(),
+                sync_native: Vec::new(),
+                channel: None,
+                interrupt: Arc::clone(&interrupt),
+                timed_out: false,
+                exempt: false,
+                websocket: false,
+                outgoing: None,
+                abandoned: false,
+                trace: head
+                    .record
+                    .then(|| Arc::new(crate::record::Trace::new(Instant::now(), "iterable"))),
+                timing: Arc::clone(&timing),
+            },
+        );
+        drop(active);
         (id, interrupt, timing)
     }
 
@@ -1122,6 +1222,7 @@ impl Shared {
 
         info.thread = None;
         info.native = None;
+        info.on_thread = None;
         info.channel = Some(channel);
     }
 
@@ -1232,7 +1333,8 @@ impl Shared {
         }
     }
 
-    /// Note which Python thread serves a request: the calling one.
+    /// Note which Python thread serves a request: the calling one, which
+    /// need not be attached to the interpreter.
     pub fn request_on_this_thread(&self, id: u64) {
         // SAFETY: PyThread_get_thread_ident reads the calling thread's
         // identifier and needs no interpreter state.
@@ -1247,7 +1349,89 @@ impl Shared {
         {
             info.thread = Some(thread as u64);
             info.native = Some(native_thread_id());
+            info.on_thread = thread_index().map(|index| (index, Instant::now()));
+            info.thread_told = false;
         }
+    }
+
+    /// The thread that took a request has ended without serving it: it is
+    /// on none.
+    pub fn request_off_thread(&self, id: u64) {
+        if let Some(info) = self
+            .active
+            .lock()
+            .expect("active requests poisoned")
+            .get_mut(&id)
+        {
+            info.thread = None;
+            info.native = None;
+            info.on_thread = None;
+        }
+    }
+
+    /// Tell the edge of the application threads requests are on, for as
+    /// long as the worker serves (section 5.5, issue 510): a THREAD frame
+    /// for each request that has been on its thread for `TOLD_AFTER` with
+    /// no response head yet, which carries the thread itself. It runs on
+    /// the link's runtime and never needs the interpreter, so a request
+    /// that holds the GIL has its thread told like any other. One look
+    /// over the requests in flight serves them all, at most five a second
+    /// while no request is near its time, and none while the worker is
+    /// idle.
+    pub async fn tell_threads(self: Arc<Self>) {
+        loop {
+            match self.tell_threads_due(Instant::now()) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => {
+                    self.teller_wake.notified().await;
+                    tokio::time::sleep(TOLD_AFTER).await;
+                }
+            }
+        }
+    }
+
+    /// Tell the edge of the threads due to be told at `now`, and return
+    /// how long until the next look, or none when no request is in
+    /// flight and the next one is to wake the task.
+    fn tell_threads_due(&self, now: Instant) -> Option<Duration> {
+        let mut active = self.active.lock().expect("active requests poisoned");
+
+        if active.is_empty() {
+            self.teller_idle.store(true, Ordering::Relaxed);
+            return None;
+        }
+
+        let mut next = TOLD_AFTER;
+
+        for info in active.values_mut() {
+            let Some((thread, since)) = info.on_thread else {
+                continue;
+            };
+
+            if info.thread_told || info.abandoned || info.timing.head_produced() {
+                continue;
+            }
+
+            let been = now.saturating_duration_since(since);
+
+            if been < TOLD_AFTER {
+                next = next.min(TOLD_AFTER - been);
+                continue;
+            }
+
+            // Sent under the lock, so a request handed to the event loop,
+            // which takes the lock before it says so to the edge, is
+            // never told of its thread after that. A full channel has a
+            // response on its way or is tried again at the next look.
+
+            if let Some(outgoing) = &info.outgoing {
+                info.thread_told = outgoing
+                    .try_send(crate::wsgi::Outgoing::Thread { index: thread })
+                    .is_ok();
+            }
+        }
+
+        Some(next.max(TOLD_SPACING))
     }
 
     /// The requests in flight as Python dicts, for inspection: the
@@ -1295,6 +1479,12 @@ impl Shared {
                 native: info.native,
                 sync: info.sync.clone(),
                 sync_native: info.sync_native.clone(),
+                thread_index: info.on_thread.map(|(index, _)| index),
+                timed_out: info.timed_out,
+                exempt: info.exempt,
+                abandoned: info.abandoned,
+                app_phase: info.thread.and_then(|_| info.timing.phase()),
+                blocked_on: info.interrupt.waiting(),
             })
             .collect()
     }
@@ -1742,11 +1932,14 @@ fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
 
         let (next, ready, ready_mono_ns) = py.detach(|| {
             let next = receiver.lock().expect("pool receiver poisoned").recv();
-            (
-                next,
-                std::time::Instant::now(),
-                muru_proto::clock::monotonic_ns(),
-            )
+            let ready = std::time::Instant::now();
+            let ready_mono_ns = muru_proto::clock::monotonic_ns();
+
+            if let Ok(job) = &next {
+                job.taken();
+            }
+
+            (next, ready, ready_mono_ns)
         });
         let waited = ready.elapsed();
         crate::signals::GIL_WAIT.record(waited);
@@ -1777,18 +1970,18 @@ fn run_in_context(py: Python<'_>, job: Job) {
 
         if context.is_null() {
             report_error(py, "copying the context");
-            job(py);
+            (job.run)(py);
             return;
         }
 
         if ffi::PyContext_Enter(context) != 0 {
             report_error(py, "entering the context");
             ffi::Py_DECREF(context);
-            job(py);
+            (job.run)(py);
             return;
         }
 
-        job(py);
+        (job.run)(py);
 
         if ffi::PyContext_Exit(context) != 0 {
             report_error(py, "leaving the context");

@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::time::UNIX_EPOCH;
 
+use muru_proto::admin::v1 as admin;
 use muru_proto::edge::v1 as pb;
 
 use crate::access::AccessLog;
@@ -98,6 +99,9 @@ pub fn report(log: &AccessLog, app: &str, limit: usize) -> pb::WebSockets {
             sent: socket.sent,
             received_bytes: socket.received_bytes,
             sent_bytes: socket.sent_bytes,
+            received_ago_ms: socket.received_ago.map(crate::requests::millis),
+            sent_ago_ms: socket.sent_ago.map(crate::requests::millis),
+            route_path: socket.route.to_string(),
         })
         .collect();
 
@@ -186,6 +190,47 @@ fn normalize(segment: &str) -> String {
         "{id}".to_owned()
     } else {
         segment.to_owned()
+    }
+}
+
+/// The report as the admin API answers it, which the daemon and a
+/// development run both serve.
+pub fn admin_list(report: pb::WebSockets) -> admin::WebSocketList {
+    admin::WebSocketList {
+        open: report.open,
+        endpoints: report
+            .endpoints
+            .into_iter()
+            .map(|endpoint| admin::WebSocketEndpoint {
+                app: endpoint.app,
+                pattern: endpoint.pattern,
+                open: endpoint.open,
+            })
+            .collect(),
+        sockets: report
+            .sockets
+            .into_iter()
+            .map(|socket| admin::OpenWebSocket {
+                request_id: socket.request_id,
+                client: socket.client,
+                app: socket.app,
+                release: socket.release,
+                host: socket.host,
+                group: socket.group,
+                mount: socket.mount,
+                path: socket.path,
+                worker: socket.worker,
+                opened_unix_ms: socket.opened_unix_ms,
+                received: socket.received,
+                sent: socket.sent,
+                received_bytes: socket.received_bytes,
+                sent_bytes: socket.sent_bytes,
+                received_ago_ms: socket.received_ago_ms,
+                sent_ago_ms: socket.sent_ago_ms,
+                route_path: socket.route_path,
+                in_worker: None,
+            })
+            .collect(),
     }
 }
 

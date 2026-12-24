@@ -4268,6 +4268,12 @@ pub struct WebSocketsArgs {
     #[arg(long)]
     pub list: bool,
 
+    /// With --list, ask the workers about their WebSockets too: the
+    /// threads that run synchronous code for each. A worker that does
+    /// not answer within a second leaves its columns empty.
+    #[arg(long, requires = "list")]
+    pub detail: bool,
+
     /// How many to list with --list.
     #[arg(long, default_value = "100", value_name = "COUNT")]
     pub limit: u32,
@@ -4287,6 +4293,7 @@ pub async fn websockets(args: WebSocketsArgs) -> anyhow::Result<()> {
         .list_web_sockets(pb::ListWebSocketsRequest {
             app: args.app.unwrap_or_default(),
             limit: if args.list { args.limit } else { 0 },
+            detail: args.detail,
         })
         .await
         .map_err(explain)?
@@ -4314,31 +4321,7 @@ pub async fn websockets(args: WebSocketsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!(
-        "{:<20} {:<9} {:<16} {:<32} {:<16} {:>8} {:>8} {:<6} REQUEST-ID",
-        "OPENED", "FOR", "RELEASE", "PATH", "CLIENT", "RECEIVED", "SENT", "WORKER"
-    );
-
-    for socket in &list.sockets {
-        println!(
-            "{:<20} {:<9} {:<16} {:<32} {:<16} {:>8} {:>8} {:<6} {}",
-            format_time(socket.opened_unix_ms),
-            muru_dashboard::uptime(std::time::Duration::from_millis(
-                now_unix_ms().saturating_sub(socket.opened_unix_ms)
-            )),
-            format!("{}@{}", socket.app, socket.release),
-            socket.path,
-            socket.client,
-            socket.received,
-            socket.sent,
-            if socket.worker < 0 {
-                "-".to_owned()
-            } else {
-                socket.worker.to_string()
-            },
-            socket.request_id
-        );
-    }
+    crate::instances::print_table(&websocket_rows(&list.sockets, args.detail));
 
     if list.open as usize > list.sockets.len() {
         println!(
@@ -4349,6 +4332,180 @@ pub async fn websockets(args: WebSocketsArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// A value of a listing, `-` when there is none.
+fn value_or_dash(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
+}
+
+/// A worker's index as the edge gives it, negative for none.
+fn worker_or_dash(worker: i32) -> String {
+    value_or_dash((worker >= 0).then_some(worker))
+}
+
+/// The threads that run synchronous code for a request or a WebSocket,
+/// as their Python identifiers.
+fn sync_threads(said: Option<&pb::InWorker>) -> String {
+    let threads: Vec<String> = said
+        .iter()
+        .flat_map(|said| &said.sync_threads)
+        .map(u64::to_string)
+        .collect();
+    value_or_dash((!threads.is_empty()).then(|| threads.join(",")))
+}
+
+/// The table `muructl websockets --list` prints, its header first.
+fn websocket_rows(sockets: &[pb::OpenWebSocket], detail: bool) -> Vec<Vec<String>> {
+    let ago = |ms: Option<u64>| value_or_dash(ms.map(muru_dashboard::inspect::age));
+    let mut header = vec![
+        "OPENED",
+        "FOR",
+        "RELEASE",
+        "ROUTE",
+        "PATH",
+        "CLIENT",
+        "RECEIVED",
+        "LAST-RECEIVED",
+        "SENT",
+        "LAST-SENT",
+        "WORKER",
+    ];
+
+    if detail {
+        header.push("SYNC-THREADS");
+    }
+
+    header.push("REQUEST-ID");
+
+    let mut rows = vec![header.into_iter().map(str::to_owned).collect()];
+
+    for socket in sockets {
+        let mut row = vec![
+            format_time(socket.opened_unix_ms),
+            muru_dashboard::uptime(std::time::Duration::from_millis(
+                now_unix_ms().saturating_sub(socket.opened_unix_ms),
+            )),
+            format!("{}@{}", socket.app, socket.release),
+            value_or_dash(Some(&socket.route_path).filter(|path| !path.is_empty())),
+            socket.path.clone(),
+            socket.client.clone(),
+            socket.received.to_string(),
+            ago(socket.received_ago_ms),
+            socket.sent.to_string(),
+            ago(socket.sent_ago_ms),
+            worker_or_dash(socket.worker),
+        ];
+
+        if detail {
+            row.push(sync_threads(socket.in_worker.as_ref()));
+        }
+
+        row.push(socket.request_id.clone());
+        rows.push(row);
+    }
+
+    rows
+}
+
+/// The table `muructl requests --list` prints, its header first. The
+/// mount and the client class have a column when a request has one that
+/// is not the default.
+fn request_rows(requests: &[pb::InFlightRequest], detail: bool) -> Vec<Vec<String>> {
+    let named = |value: &str| !value.is_empty() && value != "default";
+    let mounts = requests.iter().any(|request| named(&request.mount));
+    let classes = requests.iter().any(|request| named(&request.client_class));
+    let text = |value: &str| value_or_dash(Some(value).filter(|value| !value.is_empty()));
+    let millis = |ms: Option<f64>| {
+        value_or_dash(ms.map(|ms| {
+            muru_edge::access::format_duration(Duration::from_secs_f64(ms.max(0.0) / 1000.0))
+        }))
+    };
+
+    let mut header = vec![
+        "AGE", "PHASE", "KIND", "WORKER", "THREAD", "QUEUED", "STATUS", "HEAD", "BYTES",
+    ];
+
+    if detail {
+        header.extend([
+            "NATIVE",
+            "APPLICATION",
+            "BLOCKED",
+            "SYNC-THREADS",
+            "TIMEOUT",
+        ]);
+    }
+
+    header.push("ROUTE");
+
+    if mounts {
+        header.push("MOUNT");
+    }
+
+    if classes {
+        header.push("CLASS");
+    }
+
+    header.extend(["REQUEST", "CLIENT", "REQUEST-ID"]);
+
+    let mut rows = vec![header.into_iter().map(str::to_owned).collect()];
+
+    for request in requests {
+        let said = request.in_worker.as_ref();
+        let responding = request.status.is_some();
+        let mut row = vec![
+            muru_dashboard::inspect::age(request.age_ms),
+            match request.phase.as_str() {
+                "waiting for head" => "waiting",
+                "sending body" if request.sent_by_edge => "sending-file",
+                "sending body" => "sending",
+                other => other,
+            }
+            .to_owned(),
+            request.kind.clone(),
+            worker_or_dash(request.worker),
+            value_or_dash(request.thread.or_else(|| said.and_then(|said| said.thread))),
+            millis(request.queue_ms),
+            value_or_dash(request.status),
+            millis(request.app_ms),
+            value_or_dash(responding.then(|| muru_edge::access::format_bytes(request.bytes))),
+        ];
+
+        if detail {
+            row.extend([
+                value_or_dash(said.and_then(|said| said.native_thread)),
+                text(said.map_or("", |said| &said.app_phase)),
+                text(said.map_or("", |said| &said.blocked_on)),
+                sync_threads(said),
+                match said {
+                    Some(said) if said.abandoned => "abandoned",
+                    Some(said) if said.timed_out => "timed-out",
+                    Some(said) if said.exempt => "exempt",
+                    _ => "-",
+                }
+                .to_owned(),
+            ]);
+        }
+
+        row.push(text(&request.route_path));
+
+        if mounts {
+            row.push(text(&request.mount));
+        }
+
+        if classes {
+            row.push(text(&request.client_class));
+        }
+
+        row.extend([
+            format!("{} {}", request.method, request.target),
+            request.client.clone(),
+            request.request_id.clone(),
+        ]);
+        rows.push(row);
+    }
+
+    rows
 }
 
 /// Print a development run's record of one request (section 11.7).
@@ -4540,6 +4697,14 @@ pub struct RequestsArgs {
     #[arg(long)]
     pub list: bool,
 
+    /// With --list, ask the workers about their requests too: the
+    /// native ID of each one's thread, how far its application is, what
+    /// its thread waits for, the threads that run synchronous code for
+    /// it, and what the timeouts have made of it. A worker that does not
+    /// answer within a second leaves its columns empty.
+    #[arg(long, requires = "list")]
+    pub detail: bool,
+
     /// How many to list with --list.
     #[arg(long, default_value = "100", value_name = "COUNT")]
     pub limit: u32,
@@ -4575,7 +4740,8 @@ pub struct RequestsArgs {
     pub query: Option<String>,
 
     /// With --follow, only the requests that match at least one of
-    /// these request filters: a filter's name, slow:DURATION or
+    /// these request filters: a filter's name,
+    /// http-errors:STATUS (4xx, 5xx or one such as 404), slow:DURATION or
     /// path:PATTERN, or all or none alone.
     #[arg(
         long,
@@ -4614,6 +4780,23 @@ pub struct RequestsArgs {
         value_delimiter = ','
     )]
     pub mark: Option<Vec<String>>,
+
+    /// With --follow and --one-in or --max-per-second, print every
+    /// request that matches one of these request filters, and only a
+    /// sample of the others. It chooses nothing by itself: a request has
+    /// to pass the other options too.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub keep: Option<Vec<String>>,
+
+    /// With --keep, print about this many of those requests a second at
+    /// most. --max-per-second then holds for the others alone.
+    #[arg(long, requires = "keep", value_name = "COUNT")]
+    pub keep_per_second: Option<u32>,
 
     /// With --follow, refuse to start when a list names a request
     /// filter that is not defined, instead of warning of it.
@@ -4673,6 +4856,10 @@ fn finished_line(request: &pb::FinishedRequest) -> String {
 
     if !request.marked.is_empty() {
         line += &format!(" marked={}", request.marked.join(","));
+    }
+
+    if request.kept {
+        line += " kept";
     }
 
     line
@@ -4833,6 +5020,8 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
     let any_of = any_of.transpose()?.unwrap_or_default();
     let all_of = args.all_of.map(|list| chosen("--all-of", &list));
     let all_of = all_of.transpose()?.unwrap_or_default();
+    let keep = entries(&args.keep.unwrap_or_default());
+    let mut keep_unknown = !keep.is_empty();
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let mut batches = client
         .watch_requests(pb::WatchRequestsRequest {
@@ -4847,6 +5036,8 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
             all_of,
             none_of: entries(&args.none_of.unwrap_or_default()),
             mark: entries(&args.mark.unwrap_or_default()),
+            keep,
+            keep_per_second: args.keep_per_second.unwrap_or_default(),
             strict: args.strict,
             ..Default::default()
         })
@@ -4879,6 +5070,16 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
 
                 eprintln!("muru: warning: {said}");
             }
+        }
+
+        // Every batch has the count, unless what answers does not know
+        // the option, which is then said once.
+
+        if std::mem::take(&mut keep_unknown) && batch.keep_matched.is_none() {
+            eprintln!(
+                "muru: warning: the version of Muru that answers does not know --keep, so all \
+                 requests are sampled alike"
+            );
         }
 
         if batch.missed > 0 {
@@ -4916,8 +5117,13 @@ async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
                 .map(|count| format!(", {} {}", count.entry, count.requests))
                 .collect();
 
+            let kept = batch.keep_matched.map_or_else(String::new, |matched| {
+                let shown = batch.requests.iter().filter(|request| request.kept).count();
+                format!(", {shown} of the {matched} that match --keep")
+            });
+
             eprintln!(
-                "muructl: {shown} of {} requests shown{counts}",
+                "muructl: {shown} of {} requests shown{counts}{kept}",
                 batch.matched
             );
         }
@@ -4939,6 +5145,7 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
         .list_requests(pb::ListRequestsRequest {
             app: args.app.unwrap_or_default(),
             limit: if args.list { args.limit } else { 0 },
+            detail: args.detail,
         })
         .await
         .map_err(explain)?
@@ -5023,27 +5230,7 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!(
-        "{:<8} {:<8} {:<15} {:<7} {:<40} {:<16} REQUEST-ID",
-        "AGE", "STATE", "KIND", "WORKER", "REQUEST", "CLIENT"
-    );
-
-    for request in &list.requests {
-        println!(
-            "{:<8} {:<8} {:<15} {:<7} {:<40} {:<16} {}",
-            muru_dashboard::inspect::age(request.age_ms),
-            request.state,
-            request.kind,
-            if request.worker < 0 {
-                "-".to_owned()
-            } else {
-                request.worker.to_string()
-            },
-            format!("{} {}", request.method, request.target),
-            request.client,
-            request.request_id
-        );
-    }
+    crate::instances::print_table(&request_rows(&list.requests, args.detail));
 
     if list.requests.len() < list.in_flight as usize {
         println!(

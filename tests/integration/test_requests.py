@@ -79,12 +79,14 @@ def test_requests_counts_queued_and_running_by_group_and_lists_them() -> None:
                 runtime, "requests", "--list", cwd=support.FIXTURES
             ).stdout.splitlines()
             assert listed[0].split() == [
-                "AGE", "STATE", "KIND", "WORKER", "REQUEST", "CLIENT", "REQUEST-ID",
+                "AGE", "PHASE", "KIND", "WORKER", "THREAD", "QUEUED", "STATUS", "HEAD", "BYTES",
+                "ROUTE", "REQUEST", "CLIENT", "REQUEST-ID",
             ]  # fmt: skip
             rows = [line.split() for line in listed[1:]]
-            assert [row[1] for row in rows] == ["running", "queued", "queued"], listed
-            assert rows[0][2:4] == ["wsgi", "0"] and rows[1][2:4] == ["-", "-"]
-            assert all(row[4:6] == ["GET", "/sleep?seconds=4"] for row in rows)
+            assert [row[1] for row in rows] == ["waiting", "queued", "queued"], listed
+            assert rows[0][2:5] == ["wsgi", "0", "0"]
+            assert rows[0][5] != "-" and rows[1][2:9] == ["-"] * 7
+            assert all(row[10:12] == ["GET", "/sleep?seconds=4"] for row in rows)
 
             # The listing is the oldest first, by each request's arrival.
 
@@ -134,8 +136,8 @@ def test_requests_on_an_event_loop_count_against_the_loop() -> None:
         try:
             wait_for(lambda: "asgi streaming" in words("requests", "--list"))
             listed = words("requests", "--list")
-            assert "running asgi streaming 0 GET /events?delay=2" in listed
-            assert "running asgi 0 GET /sleep?seconds=3" in listed
+            assert "sending asgi streaming 0 - " in listed
+            assert "waiting asgi 0 - " in listed
             counted = words("requests")
             assert "plain-asgi@r1 default 0 - 2 " in counted, counted
         finally:

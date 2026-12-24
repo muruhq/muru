@@ -555,6 +555,7 @@ struct ServeStaticArgs {
 
     /// Which requests the access log writes, as a list of request
     /// filters separated by commas: errors, http-errors,
+    /// http-errors:STATUS (4xx, 5xx or one such as 404),
     /// websocket-errors, slow (a second or more), slow:DURATION or
     /// path:PATTERN, or all (the default) or none alone.
     #[arg(
@@ -748,6 +749,7 @@ struct RunArgs {
 
     /// Which requests the access log writes, as a list of request
     /// filters separated by commas: errors, http-errors,
+    /// http-errors:STATUS (4xx, 5xx or one such as 404),
     /// websocket-errors, slow (a second or more), slow:DURATION or
     /// path:PATTERN, or all (the default) or none alone.
     #[arg(long, value_name = "FILTERS", value_delimiter = ',')]
@@ -8658,6 +8660,16 @@ mod tests {
                 kind: "wsgi".to_owned(),
                 worker,
                 side: muru_edge::access::Side::Threads,
+                mount: "default".to_owned(),
+                route: "/".to_owned(),
+                phase: "waiting for head",
+                queue: None,
+                dispatched: None,
+                thread: None,
+                status: None,
+                application: None,
+                bytes: 0,
+                sent_by_edge: false,
             };
         let requests = [
             live("A", "default", Some(1)),

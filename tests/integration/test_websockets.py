@@ -369,6 +369,15 @@ source = '{support.FIXTURES}'
 entrypoint = 'plain_asgi:application'
 interface = 'asgi'
 python = '{sys.executable}'
+
+[host.chat]
+names = ['chat.test']
+default = true
+
+[[route]]
+host = 'chat'
+app = 'chat'
+path = '/ws'
 """
     )
 
@@ -385,7 +394,12 @@ python = '{sys.executable}'
 
             assert "APP ENDPOINT OPEN chat /ws/echo/{id} 1" in words("websockets")
             listed = words("websockets", "chat", "--list")
-            assert "chat@r1 /ws/echo/42" in listed and " 1 1 0 " in listed
+            assert "chat@r1 /ws /ws/echo/42" in listed
+            answer = json.loads(daemon.muructl("websockets", "--list", "--detail", "--json").stdout)
+            (row,) = answer["sockets"]
+            assert (row["received"], row["sent"], row["worker"]) == (1, 1, 0)
+            assert row["route_path"] == "/ws" and row["in_worker"]["exempt"] is True
+            assert 0 <= row["received_ago_ms"] <= 10_000 and 0 <= row["sent_ago_ms"] <= 10_000
 
             # The counts in status and release show are sampled each second.
 

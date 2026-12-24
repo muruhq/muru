@@ -756,6 +756,9 @@ message OpenWebSocket {
   uint64 sent = 12;                     // messages to the client
   uint64 received_bytes = 13;
   uint64 sent_bytes = 14;
+  optional uint64 received_ago_ms = 15; // since the last message from the client; absent before the first
+  optional uint64 sent_ago_ms = 16;     // since the last message to the client; absent before the first
+  string route_path = 17;               // the path of the route that took its handshake, as configured
 }
 
 message RequestsRequest {
@@ -806,4 +809,14 @@ message InFlightRequest {
   string virtual_host = 14;             // that host's name in the configuration; empty when none took the request
   string client_class = 15;
   string app_path = 16;                 // the path the application sees, when it is not the one the client asked for
+  string mount = 17;                    // the mount, default or a named mount's name; empty for a request to an upstream or a managed server
+  string route_path = 18;               // the path of the route that took it, as configured; empty when no route did
+  string phase = 19;                    // queued, waiting for head, or sending body once the response head has arrived
+  optional double queue_ms = 20;        // how long it waited for a worker, as in the access record; absent while it is queued
+  optional uint64 dispatched_unix_ms = 21;// when it was given to its worker or managed server; absent while it is queued
+  optional uint32 thread = 22;          // the application thread it is on, by its index among its worker's, as in the access record. Absent, which is not 0, while it is queued, while it is on an event loop, and until its worker has said: from its response head, or once it has been on the thread for about 200 ms
+  optional uint32 status = 23;          // the response's status; absent until its head has arrived
+  optional double app_ms = 24;          // from its dispatch until the response head arrived, as in the access record; absent until it has
+  uint64 bytes = 25;                    // bytes of the response's body sent so far. Like an age it is not a change WatchRequests tells of
+  bool sent_by_edge = 26;               // the edge sends the body from a file the application handed it
 }

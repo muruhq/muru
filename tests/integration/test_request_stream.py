@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -169,14 +170,14 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
         socket,
         "--json",
         "--any-of",
-        "errors,bots",
+        "http-errors:404,bots",
         "--none-of",
         "path:/item/*/hidden",
         "--for",
         "4s",
     )
     counted = Following(socket, "--json", "--all-of", "http-errors,path:/item", "--count", "2")
-    marked = Following(socket, "--mark", "errors,slow,path:/item/8")
+    marked = Following(socket, "--mark", "http-errors,errors,path:/item/8")
 
     try:
 
@@ -191,7 +192,7 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
 
         wait_for(lambda: any(" /item/8 " in line for line in marked.lines))
         line = next(line for line in marked.lines if " /item/8 " in line)
-        assert line.endswith(" marked=errors,path:/item/8"), line
+        assert line.endswith(" marked=http-errors,path:/item/8"), line
 
         # A count ends the command at once, and a period when it is over,
         # each with status 0.
@@ -228,6 +229,60 @@ def test_the_lists_choose_what_a_run_streams_and_the_command_ends_by_itself() ->
         server.stop()
 
 
+def test_what_is_kept_is_streamed_beside_a_sample_of_the_rest() -> None:
+    runtime = support.short_dir("muru-rt-")
+    server = support.start(
+        "plain_wsgi:application",
+        args=["--access-log", "none"],
+        env={"MURU_RUN_DIR": str(runtime)},
+    )
+    assert server.wait_for_log("admin socket"), server.log()
+    socket = server.admin_socket()
+    sampling = ("--max-per-second", "4", "--keep", "path:/item/*/hidden")
+    sampled = Following(socket, "--json", *sampling)
+    lines = Following(socket, *sampling)
+    limited = Following(socket, "--json", *sampling, "--keep-per-second", "4")
+
+    try:
+
+        def started() -> bool:
+            server.get("/begin")
+            return bool(sampled.lines and lines.lines and limited.lines)
+
+        wait_for(started)
+
+        for number in range(200):
+            server.get(f"/item/{number}{'/hidden' if number % 10 == 0 else ''}")
+
+        def kept(following: Following) -> list[object]:
+            return [record["target"] for record in following.records() if record["kept"]]
+
+        wait_for(lambda: "/item/190/hidden" in kept(sampled))
+        assert kept(sampled) == [f"/item/{number}/hidden" for number in range(0, 200, 10)]
+        assert len(sampled.lines) < 150, sampled.lines
+        assert 1 <= len(kept(limited)) <= 20
+
+        wait_for(lambda: any(" /item/190/hidden " in line for line in lines.lines))
+        shown = [line for line in lines.lines if " /item/" in line]
+        assert all(line.endswith(" kept") == ("/hidden " in line) for line in shown), shown
+
+        # Both options need the ones they are about.
+
+        alone = Following(socket, "--keep-per-second", "4")
+        status, said = alone.ended()
+        assert status != 0 and "--keep" in said, said
+
+        lines.process.terminate()
+        _, said = lines.ended()
+        assert " that match --keep" in said, said
+        assert "does not know --keep" not in said, said
+    finally:
+        for following in (sampled, lines, limited):
+            following.stop()
+
+        server.stop()
+
+
 def test_the_daemon_streams_the_requests_its_edge_finishes(daemon: Daemon) -> None:
     assert daemon.deploy("shop", SHOP) == "muru: release shop@r1 is ready and serving"
     socket = daemon.run_dir / "admin.sock"
@@ -247,6 +302,22 @@ def test_the_daemon_streams_the_requests_its_edge_finishes(daemon: Daemon) -> No
         assert record["worker"] is not None and record["handler_ms"] is not None
     finally:
         following.stop()
+
+    # What is kept from sampling, and its count, come through the daemon.
+
+    kept = Following(socket, "shop", "--one-in", "1000", "--keep", "path:/cart")
+
+    try:
+
+        def told() -> bool:
+            assert daemon.request("/cart").status == 200
+            return sum(line.endswith(" kept") for line in kept.lines) > 2
+
+        wait_for(told)
+    finally:
+        kept.process.terminate()
+        _, said = kept.ended()
+        assert "does not know --keep" not in said, said
 
     # Another edge would be asked again for a name that nothing defines, so
     # the daemon is what refuses it.
@@ -349,20 +420,23 @@ def test_a_reader_keeps_the_requests_in_flight_from_what_changes(tmp_path: Path)
         thread.start()
         threads.append(thread)
 
+    def brief(of: Callable[[str], object]) -> tuple[object, ...]:
+        return tuple(of(name) for name in ("target", "phase", "worker", "route_path", "mount"))
+
     def listed() -> dict[str, tuple[object, ...]]:
         """What `muructl requests` has, past the age the reader is told
         of a request at."""
 
         answer = json.loads(daemon.muructl("requests", "--list", "--json").stdout)
         return {
-            request["request_id"]: (request["target"], request["state"], request["worker"])
+            request["request_id"]: brief(request.__getitem__)
             for request in answer["requests"]
             if request["age_ms"] >= 300
         }
 
     def kept() -> dict[str, tuple[object, ...]]:
         return {
-            request_id: (request.target, request.state, request.worker)
+            request_id: brief(partial(getattr, request))
             for request_id, request in every.table.items()
         }
 
@@ -397,6 +471,7 @@ def test_a_reader_keeps_the_requests_in_flight_from_what_changes(tmp_path: Path)
         assert sorted(states) == ["queued"] * 3 + ["running"] * 2
         request = next(iter(every.table.values()))
         assert (request.app, request.client_class) == ("shop", "default") and request.host
+        assert (request.route_path, request.mount) == ("", "default")
 
         wait_for(lambda: len(some.table) == 4)
         assert "/quiet?seconds=2" not in some.targets()

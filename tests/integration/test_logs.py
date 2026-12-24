@@ -134,8 +134,8 @@ def test_what_the_access_log_writes_follows_a_reload_and_an_apply(tmp_path: Path
     try:
         daemon.deploy("shop", SHOP, "--processes", "1")
         assert daemon.request("/quiet").status == 200
-        assert daemon.request("/status/404").status == 404
-        wait_for(lambda: access_log.exists() and "/status/404" in access_log.read_text())
+        assert daemon.request("/status/503").status == 503
+        wait_for(lambda: access_log.exists() and "/status/503" in access_log.read_text())
         assert "/quiet" not in access_log.read_text()
 
         # A reload turns every request's line on, for the edge running.

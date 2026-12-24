@@ -265,6 +265,9 @@ mod tests {
                     entry.kind.clone(),
                     entry.worker,
                     entry.target.clone(),
+                    entry.thread,
+                    entry.status,
+                    entry.dispatched_unix_ms,
                 )
             };
 
@@ -319,7 +322,7 @@ mod tests {
         assert!(!changes.reset && changes.entries.is_empty() && changes.left.is_empty());
 
         let second = log.begin(&arriving("b", "/"));
-        first.dispatched(3, false);
+        first.dispatched(3, false, Duration::ZERO);
         let changes = watcher.next();
         assert_eq!(ids(&changes), ["a", "b"]);
         assert_eq!(changes.entries[0].state, "running");
@@ -342,6 +345,99 @@ mod tests {
     }
 
     #[test]
+    fn a_watcher_is_told_of_the_thread_the_dispatch_and_the_head() {
+        let log = log();
+        let mut watcher = Watcher::new(&log, asking(10));
+        let live = log.begin(&arriving("a", "/slow"));
+
+        // Queued, it has no time of dispatch and no wait, which is not a
+        // wait of nothing.
+
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!(entry.phase, "queued");
+        assert_eq!((entry.queue_ms, entry.dispatched_unix_ms), (None, None));
+        assert_eq!(
+            (entry.thread, entry.status, entry.app_ms),
+            (None, None, None)
+        );
+        assert_eq!(
+            (entry.route_path.as_str(), entry.mount.as_str()),
+            ("/", "default")
+        );
+
+        live.dispatched(1, false, Duration::from_millis(1500));
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!(entry.phase, "waiting for head");
+        assert_eq!((entry.queue_ms, entry.thread), (Some(1500.0), None));
+        assert!(entry.dispatched_unix_ms >= Some(entry.started_unix_ms));
+
+        // Thread 0 is a thread, and told again it is not a change.
+
+        live.on_thread(0);
+        assert_eq!(watcher.next().entries[0].thread, Some(0));
+        live.on_thread(0);
+        assert!(watcher.next().entries.is_empty());
+
+        live.responding(206, Duration::from_millis(40), Some(0));
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!(entry.phase, "sending body");
+        assert_eq!((entry.status, entry.app_ms), (Some(206), Some(40.0)));
+        assert_eq!(entry.thread, Some(0));
+
+        // The bytes grow without a word, and go with the next change.
+
+        live.sent(4096);
+        assert!(watcher.next().entries.is_empty());
+        live.sent_by_edge();
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!((entry.bytes, entry.sent_by_edge), (4096, true));
+        assert!(watcher.agrees());
+    }
+
+    #[test]
+    fn a_request_has_a_thread_only_while_it_is_on_one() {
+        let log = log();
+        let mut watcher = Watcher::new(&log, asking(10));
+
+        // Handed from its thread to the event loop it is on none, and the
+        // head, which names the thread it began on, does not bring it back.
+
+        let live = log.begin(&arriving("a", "/"));
+        live.dispatched(0, false, Duration::ZERO);
+        live.on_thread(3);
+        assert_eq!(watcher.next().entries[0].thread, Some(3));
+        live.handed(true);
+        assert_eq!(watcher.next().entries[0].thread, None);
+        live.responding(200, Duration::ZERO, Some(3));
+        assert_eq!(watcher.next().entries[0].thread, None);
+        drop(live);
+
+        // Handed from the event loop, it has the thread that took it, told
+        // before or after the handoff.
+
+        let live = log.begin(&arriving("b", "/"));
+        live.dispatched(0, true, Duration::ZERO);
+        live.on_thread(2);
+        live.handed(false);
+        assert_eq!(watcher.next().entries[0].thread, Some(2));
+
+        // Its worker stopped without starting it: it waits again, and what
+        // the first said of it is gone.
+
+        live.queued_again();
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!((entry.state.as_str(), entry.worker), ("queued", -1));
+        assert_eq!((entry.thread, entry.queue_ms), (None, None));
+        live.dispatched(1, false, Duration::ZERO);
+        assert_eq!(watcher.next().entries[0].thread, None);
+
+        // A response head is the first word of a quick request's thread.
+
+        live.responding(200, Duration::ZERO, Some(0));
+        assert_eq!(watcher.next().entries[0].thread, Some(0));
+    }
+
+    #[test]
     fn what_a_batch_has_no_room_for_waits_for_the_next() {
         let log = log();
         let mut watcher = Watcher::new(&log, asking(2));
@@ -355,7 +451,7 @@ mod tests {
 
         // The first of them changes, one that waits is gone unheard of.
 
-        live[0].dispatched(0, true);
+        live[0].dispatched(0, true, Duration::ZERO);
         live.remove(2);
         let changes = watcher.next();
         assert_eq!((ids(&changes), changes.waiting), (vec!["a", "d"], 1));
@@ -509,14 +605,23 @@ mod tests {
 
         for round in 0..400 {
             for step in 0..next(12) {
-                match next(5) {
+                match next(6) {
                     0 if !live.is_empty() => {
                         let place = next(live.len());
                         live.swap_remove(place);
                     }
                     1 | 2 if !live.is_empty() => {
                         let place = next(live.len());
-                        live[place].dispatched(next(4), next(2) == 0);
+                        live[place].dispatched(next(4), next(2) == 0, Duration::ZERO);
+                    }
+                    3 if !live.is_empty() => {
+                        let place = next(live.len());
+
+                        match next(3) {
+                            0 => live[place].on_thread(0),
+                            1 => live[place].handed(next(2) == 0),
+                            _ => live[place].responding(200, Duration::ZERO, Some(1)),
+                        }
                     }
                     _ => live.push(log.begin(&arriving(&format!("{round}-{step}"), "/"))),
                 }

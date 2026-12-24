@@ -2387,6 +2387,7 @@ mod tests {
             user_agent: None,
             group: "default".to_owned(),
             mount: "default".to_owned(),
+            route: "/".into(),
             snapshot: 3,
             method: "GET".to_owned(),
             target: "/".to_owned(),

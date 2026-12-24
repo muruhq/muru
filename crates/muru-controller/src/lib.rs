@@ -33,6 +33,7 @@ pub mod filters;
 pub mod guard;
 pub mod history;
 pub mod host;
+pub mod in_worker;
 pub mod instance;
 pub mod instance_memory;
 pub mod listen;

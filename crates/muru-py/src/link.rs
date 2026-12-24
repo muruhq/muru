@@ -236,6 +236,11 @@ pub fn serve(socket_path: &str, shared: Arc<Shared>, lifecycle: Lifecycle) -> Re
                 .spawn(move || gil_watch(timeout, &stop, report))?;
         }
 
+        // Section 5.5: a request that has been on its thread for a while
+        // has the edge told of it, without the interpreter.
+
+        tokio::spawn(Arc::clone(&accepting).tell_threads());
+
         // Issue 1356: a failed accept is not the end of the worker. One
         // of the listening socket itself still is.
 
@@ -975,7 +980,7 @@ fn bookkeeping_answer(id: i64, shared: &Shared) -> String {
         .into_iter()
         .map(|request| {
             format!(
-                "{{\"request_id\":{},\"method\":{},\"path\":{},\"elapsed_ms\":{},\"thread\":{},\"native\":{},\"sync_threads\":[{}],\"sync_native\":[{}]}}",
+                "{{\"request_id\":{},\"method\":{},\"path\":{},\"elapsed_ms\":{},\"thread\":{},\"native\":{},\"sync_threads\":[{}],\"sync_native\":[{}],\"thread_index\":{},\"timed_out\":{},\"exempt\":{},\"abandoned\":{},\"app_phase\":{},\"blocked_on\":{}}}",
                 serde_json_string(&request.request_id),
                 serde_json_string(&request.method),
                 serde_json_string(&request.path),
@@ -987,7 +992,19 @@ fn bookkeeping_answer(id: i64, shared: &Shared) -> String {
                     .native
                     .map_or_else(|| "null".to_owned(), |native| native.to_string()),
                 identifiers(&request.sync),
-                identifiers(&request.sync_native)
+                identifiers(&request.sync_native),
+                request
+                    .thread_index
+                    .map_or_else(|| "null".to_owned(), |index| index.to_string()),
+                request.timed_out,
+                request.exempt,
+                request.abandoned,
+                request
+                    .app_phase
+                    .map_or_else(|| "null".to_owned(), serde_json_string),
+                request
+                    .blocked_on
+                    .map_or_else(|| "null".to_owned(), serde_json_string),
             )
         })
         .collect();
@@ -1189,6 +1206,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
 
             EDGE_HOLDS.store(hello.holds, Ordering::Relaxed);
             EDGE_TOTALS.store(hello.totals, Ordering::Relaxed);
+            EDGE_THREADS.store(hello.threads, Ordering::Relaxed);
         }
         _ => return,
     }
@@ -1207,6 +1225,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
     let hello = pb::Hello {
         holds: false,
         totals: false,
+        threads: false,
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         worker_type: if default_is_asgi { "asgi" } else { "wsgi" }.to_owned(),
         slots: if shared.uses_threads() {
@@ -1489,9 +1508,7 @@ async fn handle_request(
         state: None,
     };
     let worker_shared = Arc::clone(shared);
-    let queued = pool.spawn(Box::new(move |py| {
-        worker_shared.request_on_this_thread(request_id);
-
+    let job = crate::pool::Job::serving(Arc::clone(shared), request_id, move |py| {
         if let Some(trace) = &job_trace {
             record::start_logs(py, &job_edge_id, trace);
         }
@@ -1516,9 +1533,9 @@ async fn handle_request(
             drop(uploads);
             worker_shared.request_finished(request_id);
         }
-    }));
+    });
 
-    if !queued {
+    if !pool.spawn(job) {
         shared.request_finished(request_id);
         return Err(io::Error::other(NotStarted));
     }
@@ -1550,6 +1567,10 @@ async fn handle_request(
                 // A breakpoint before the handoff or the response: the
                 // edge is told, and the wait for either goes on.
                 Some(Outgoing::Hold { held }) => write_hold(writer, held).await?,
+
+                // The same goes for a thread the request has been on
+                // for a while.
+                Some(Outgoing::Thread { index }) => write_thread(writer, index).await?,
                 other => {
                     first = other;
                     break;
@@ -2653,6 +2674,14 @@ async fn write_response_after(
                     write_hold(writer, held).await?;
                 }
             }
+            Some(Some(Outgoing::Thread { index })) => {
+                // Section 5.5: once there is a head the edge has the
+                // thread from it.
+
+                if !head_written && pending_head.is_none() && !ended {
+                    write_thread(writer, index).await?;
+                }
+            }
             Some(Some(Outgoing::Continue)) => {
                 // The application is reading the body. The edge may pass
                 // that on as 100 Continue (section 5.5); after the response
@@ -2734,6 +2763,20 @@ async fn write_hold(writer: &mut Writer, held: bool) -> io::Result<()> {
 
     let hold = pb::Hold { held }.encode_to_vec();
     frame::write(writer, kind::HOLD, 0, hold.into()).await
+}
+
+/// Whether the edge takes THREAD frames, as its HELLO said (section 5.5).
+static EDGE_THREADS: AtomicBool = AtomicBool::new(false);
+
+/// Tell the edge which application thread the request has been on for a
+/// while (section 5.5, issue 510), when the edge said it takes the frame.
+async fn write_thread(writer: &mut Writer, index: u32) -> io::Result<()> {
+    if !EDGE_THREADS.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let thread = pb::OnThread { thread: index }.encode_to_vec();
+    frame::write(writer, kind::THREAD, 0, thread.into()).await
 }
 
 /// Tell the edge a request moved to the event loop, or to the thread

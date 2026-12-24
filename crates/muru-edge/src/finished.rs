@@ -2,7 +2,7 @@
 //! streams them (design specification section 11.12): each record the
 //! access log keeps, as a message with the fields of its JSON line, in a
 //! batch every quarter of a second, with lists of request filters and
-//! sampling, and beside them, for a watcher that asks, what changed in
+//! sampling, from which one of the lists keeps requests, and beside them, for a watcher that asks, what changed in
 //! the requests in flight. The edge sends each record to a bounded
 //! channel and never waits for a watcher, so one that is slow misses
 //! records and is told how many.
@@ -51,6 +51,9 @@ pub struct Watch {
     all_of: Vec<Listed>,
     none_of: Vec<Listed>,
     mark: Vec<Listed>,
+    keep: Vec<Listed>,
+    /// The most requests a second that match `keep`; 0 for no limit.
+    keep_per_second: u32,
     strict: bool,
     /// What the lists may name.
     reach: Reach,
@@ -69,6 +72,7 @@ pub(crate) struct Lists {
     all_of: List,
     none_of: List,
     mark: List,
+    keep: List,
 }
 
 impl Lists {
@@ -83,6 +87,12 @@ impl Lists {
     /// lowest bit, or none when it does not pass the lists.
     pub(crate) fn marks(&self, tried: &mut Tried<'_>) -> Option<u64> {
         self.pass(tried).then(|| self.mark.matching(tried))
+    }
+
+    /// Whether a request that passed the lists is one that is not sampled
+    /// with the rest.
+    fn keeps(&self, tried: &mut Tried<'_>) -> bool {
+        self.keep.any(tried)
     }
 }
 
@@ -157,6 +167,8 @@ impl Watch {
             all_of: list("all_of", &request.all_of, Kind::Other)?,
             none_of: list("none_of", &request.none_of, Kind::Other)?,
             mark: list("mark", &request.mark, Kind::Other)?,
+            keep: list("keep", &request.keep, Kind::Other)?,
+            keep_per_second: request.keep_per_second,
             strict: request.strict,
             reach,
             of: of.to_owned(),
@@ -197,6 +209,7 @@ impl Watch {
             all_of: set.list(&self.all_of),
             none_of: set.list(&self.none_of),
             mark: set.list(&self.mark),
+            keep: set.list(&self.keep),
         }
     }
 
@@ -232,6 +245,7 @@ impl Watch {
             ("all_of", &lists.all_of),
             ("none_of", &lists.none_of),
             ("mark", &lists.mark),
+            ("keep", &lists.keep),
         ]
         .into_iter()
         .flat_map(|(name, list)| list.missing.iter().map(move |missing| (name, missing)))
@@ -305,20 +319,36 @@ impl Watch {
         400 + marks + sent_on + rewrites + texts.iter().map(|text| text.len()).sum::<usize>()
     }
 
-    /// The most records one batch holds: a batch's share of
-    /// `max_per_second`, at least one; none without a limit.
-    fn batch_limit(&self) -> Option<usize> {
-        (self.max_per_second > 0).then(|| {
-            let share = f64::from(self.max_per_second) * INTERVAL.as_secs_f64();
-            (share.ceil() as usize).max(1)
-        })
+    /// The most records one batch holds of the requests that are sampled:
+    /// a batch's share of `max_per_second`; none without a limit.
+    fn rest_limit(&self) -> Option<usize> {
+        share(self.max_per_second, INTERVAL)
+    }
+
+    /// The most it holds of those that match `keep`. Without sampling
+    /// there is nothing to keep them from, and every one is sent.
+    fn keep_limit(&self) -> Option<usize> {
+        if self.one_in == 1 && self.max_per_second == 0 {
+            return None;
+        }
+
+        share(self.keep_per_second, INTERVAL)
     }
 }
 
+/// What `lasted` has of so many records a second, one at least; none for
+/// no limit.
+fn share(per_second: u32, lasted: Duration) -> Option<usize> {
+    (per_second > 0).then(|| {
+        let share = f64::from(per_second) * lasted.as_secs_f64();
+        (share.ceil() as usize).max(1)
+    })
+}
+
 /// A record as the stream gives it, with what the watcher asked to be
-/// kept of its query string and the entries of its `mark` that the
-/// request matches.
-fn message(record: &Record, query: Query, marked: Vec<String>) -> pb::FinishedRequest {
+/// kept of its query string, the entries of its `mark` that the request
+/// matches, and whether one of its `keep` does.
+fn message(record: &Record, query: Query, marked: Vec<String>, kept: bool) -> pb::FinishedRequest {
     let millis = |time: Option<Duration>| time.map(|time| time.as_secs_f64() * 1000.0);
     let phases = &record.phases;
 
@@ -382,6 +412,7 @@ fn message(record: &Record, query: Query, marked: Vec<String>) -> pb::FinishedRe
         read_ms: millis(record.client_times.read),
         send_blocked_ms: millis(record.client_times.send_blocked),
         marked,
+        kept,
     }
 }
 
@@ -390,42 +421,106 @@ fn unix_ms(time: SystemTime) -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// A request kept for a batch.
-struct Kept {
-    /// Its place among those chosen.
+/// A request chosen for a batch.
+struct Chosen {
+    /// Its place among those that matched.
     order: u64,
     finished: Arc<Finished>,
     /// The entries of `mark` it matches, the first as the lowest bit.
     marks: u64,
 }
 
-/// The requests of one interval that go in its batch: every `one_in`th
-/// of those that pass the filters, and of those at most the batch's
-/// limit, each as likely to be kept as any other (a reservoir).
+/// One of the two parts a batch's requests are chosen from, those that
+/// match `keep` and the rest: at most its limit of them, each as likely
+/// to be chosen as any other of the part (a reservoir).
+#[derive(Default)]
+struct Part {
+    /// How many the limit was applied to.
+    offered: u64,
+    chosen: Vec<Chosen>,
+}
+
+impl Part {
+    /// Take a request into the part, and give back the one it leaves out
+    /// for it, which may be the same.
+    fn offer(&mut self, one: Chosen, limit: Option<usize>, random: &mut Random) -> Option<Chosen> {
+        self.offered += 1;
+
+        match limit {
+            Some(limit) if self.chosen.len() >= limit => {
+                // The part is full: this one takes the place of another
+                // with the chance that leaves each as likely.
+
+                let place = (random.next() % self.offered) as usize;
+
+                Some(match self.chosen.get_mut(place) {
+                    Some(other) => std::mem::replace(other, one),
+                    None => one,
+                })
+            }
+            _ => {
+                self.chosen.push(one);
+                None
+            }
+        }
+    }
+
+    /// Leave out one, each as likely as any other.
+    fn leave_out(&mut self, random: &mut Random) -> Option<Chosen> {
+        let most = self.chosen.len() as u64;
+        (most > 0).then(|| self.chosen.swap_remove((random.next() % most) as usize))
+    }
+}
+
+/// A xorshift generator, which is all a fair choice among a batch's
+/// requests needs.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// The requests of one interval that go in its batch: of those that
+/// pass the filters, every `one_in`th up to the batch's limit, and beside
+/// them those that match `keep`, up to a limit of their own.
 struct Interval {
     from: SystemTime,
+    began: tokio::time::Instant,
+    /// The batch before was full, so this interval has only what was
+    /// left of that one's quarter of a second.
+    cut: bool,
     finished: u64,
     matched: u64,
+    /// How many of those matched an entry of `keep` matches.
+    keep_matched: u64,
     missed: u64,
     /// How many of those matched each entry of `mark` matches.
     marked: Vec<u64>,
-    chosen: u64,
-    kept: Vec<Kept>,
-    /// What those kept come to in a message, or so, while every one that
-    /// is chosen is kept.
+    keep: Part,
+    rest: Part,
+    /// What is chosen comes to in a message, or so, of what no limit
+    /// bounds and must therefore be sent.
     bytes: usize,
 }
 
 impl Interval {
-    fn starting(from: SystemTime) -> Self {
+    fn starting(from: SystemTime, cut: bool) -> Self {
         Self {
             from,
+            began: tokio::time::Instant::now(),
+            cut,
             finished: 0,
             matched: 0,
+            keep_matched: 0,
             missed: 0,
             marked: Vec::new(),
-            chosen: 0,
-            kept: Vec::new(),
+            keep: Part::default(),
+            rest: Part::default(),
             bytes: 0,
         }
     }
@@ -453,23 +548,15 @@ struct Watching {
     told: Option<Told>,
     records: broadcast::Receiver<Arc<Finished>>,
     ticks: tokio::time::Interval,
-    /// The requests that passed the filters so far, for `one_in`.
+    /// The requests that passed the filters so far and do not match
+    /// `keep`, for `one_in`.
     passed: u64,
-    /// The state of the generator that chooses what a full batch keeps.
-    random: u64,
+    /// What chooses among the requests a limit has no room for.
+    random: Random,
     interval: Interval,
 }
 
 impl Watching {
-    /// One step of a xorshift generator, which is all a fair choice
-    /// among a batch's requests needs.
-    fn next_random(&mut self) -> u64 {
-        self.random ^= self.random << 13;
-        self.random ^= self.random >> 7;
-        self.random ^= self.random << 17;
-        self.random
-    }
-
     /// Take a record into the interval, if it passes.
     fn consider(&mut self, finished: Arc<Finished>) {
         let record = &finished.record;
@@ -489,6 +576,7 @@ impl Watching {
         let lists = self.lists.of(&self.watch, set);
         let mut tried = Tried::known(set, finished.record.facts(), &finished.answers);
         let marks = lists.marks(&mut tried);
+        let keep = marks.is_some() && lists.keeps(&mut tried);
         finished.answers.learn(&tried);
 
         let Some(marks) = marks else {
@@ -502,59 +590,94 @@ impl Watching {
             *count += marks >> place & 1;
         }
 
-        self.passed += 1;
+        if keep {
+            self.interval.keep_matched += 1;
+        } else {
+            self.passed += 1;
 
-        if !(self.passed - 1).is_multiple_of(self.watch.one_in) {
-            return;
+            if !(self.passed - 1).is_multiple_of(self.watch.one_in) {
+                return;
+            }
         }
 
-        self.interval.chosen += 1;
-
-        let kept = Kept {
-            order: self.interval.chosen,
+        let one = Chosen {
+            order: self.interval.matched,
             finished,
             marks,
         };
 
-        match self.watch.batch_limit() {
-            Some(limit) if self.interval.kept.len() >= limit => {
-                // The batch is full: this one takes the place of one
-                // kept with the chance that leaves each as likely.
+        let (rest_limit, keep_limit) = (self.watch.rest_limit(), self.watch.keep_limit());
 
-                let place = (self.next_random() % kept.order) as usize;
+        // Every request of a part without a limit is sent, so what they
+        // come to is counted, for a batch that is full to be sent early.
+        // Beside a rest without a limit, those of `keep` are counted too,
+        // and are not left out for it.
 
-                if place < limit {
-                    self.interval.kept[place] = kept;
-                }
-            }
-            Some(_) => self.interval.kept.push(kept),
-            None => {
-                self.interval.bytes += self.watch.size(&kept.finished.record);
-                self.interval.kept.push(kept);
-            }
+        let counted = rest_limit.is_none() || (keep && keep_limit.is_none());
+
+        if counted {
+            self.interval.bytes += self.watch.size(&one.finished.record);
+        }
+
+        let left_out = if keep {
+            self.interval.keep.offer(one, keep_limit, &mut self.random)
+        } else {
+            self.interval.rest.offer(one, rest_limit, &mut self.random)
+        };
+
+        if counted && let Some(left_out) = left_out {
+            self.interval.bytes -= self.watch.size(&left_out.finished.record);
         }
     }
 
-    /// Leave out of those kept under `max_per_second` as many as a batch
-    /// has no room for, each as likely to be left out as any other.
+    /// Leave out what a batch has no room for, of the parts that have a
+    /// limit: each request of a part as likely as any other of it, and
+    /// none of `keep` while there is one of the rest.
     fn fit(&mut self) {
-        if self.watch.batch_limit().is_none() {
+        let (rest_limit, keep_limit) = (self.watch.rest_limit(), self.watch.keep_limit());
+        let interval = &mut self.interval;
+
+        // A batch that was full before its interval was over, and the one
+        // that has what was left of it, have their part of the limits.
+
+        if interval.cut || interval.is_full() {
+            let lasted = interval.began.elapsed().min(INTERVAL);
+
+            for (part, limit, per_second) in [
+                (&mut interval.rest, rest_limit, self.watch.max_per_second),
+                (&mut interval.keep, keep_limit, self.watch.keep_per_second),
+            ] {
+                let most = limit.and_then(|_| share(per_second, lasted));
+
+                while most.is_some_and(|most| part.chosen.len() > most) {
+                    part.leave_out(&mut self.random);
+                }
+            }
+        }
+
+        // What is in a batch without a limit on the rest was counted as
+        // it came, and is no more than there is room for.
+
+        if rest_limit.is_none() {
             return;
         }
 
-        let size = |watch: &Watch, kept: &Kept| watch.size(&kept.finished.record);
+        let size = |chosen: &Chosen| self.watch.size(&chosen.finished.record);
+        let all = interval.keep.chosen.iter().chain(&interval.rest.chosen);
+        let mut bytes: usize = all.map(size).sum();
 
-        let mut bytes: usize = self
-            .interval
-            .kept
-            .iter()
-            .map(|kept| size(&self.watch, kept))
-            .sum();
+        while bytes > MOST_BYTES && interval.keep.chosen.len() + interval.rest.chosen.len() > 1 {
+            let left_out = match interval.rest.leave_out(&mut self.random) {
+                Some(left_out) => Some(left_out),
+                None if keep_limit.is_some() => interval.keep.leave_out(&mut self.random),
+                None => None,
+            };
 
-        while bytes > MOST_BYTES && self.interval.kept.len() > 1 {
-            let place = (self.next_random() % self.interval.kept.len() as u64) as usize;
-            let kept = self.interval.kept.swap_remove(place);
-            bytes -= size(&self.watch, &kept);
+            let Some(left_out) = left_out else {
+                break;
+            };
+
+            bytes -= size(&left_out);
         }
     }
 
@@ -577,8 +700,13 @@ impl Watching {
     fn batch(&mut self) -> pb::RequestBatch {
         self.fit();
         let now = SystemTime::now();
-        let mut interval = std::mem::replace(&mut self.interval, Interval::starting(now));
-        interval.kept.sort_by_key(|kept| kept.order);
+        let next = Interval::starting(now, self.interval.is_full());
+        let interval = std::mem::replace(&mut self.interval, next);
+
+        let mut requests: Vec<(bool, Chosen)> = Vec::new();
+        requests.extend(interval.keep.chosen.into_iter().map(|one| (true, one)));
+        requests.extend(interval.rest.chosen.into_iter().map(|one| (false, one)));
+        requests.sort_unstable_by_key(|(_, one)| one.order);
         let marks = Listed::texts(&self.watch.mark);
 
         // What a name means follows the definitions: a reload, an apply
@@ -611,15 +739,16 @@ impl Watching {
             in_flight_waiting: in_flight.waiting,
             in_flight_min_age_ms: in_flight.min_age_ms,
             in_flight_reset: in_flight.reset,
-            requests: interval
-                .kept
+            requests: requests
                 .iter()
-                .map(|kept| {
-                    let marked = self.watch.marked(kept.marks);
-                    message(&kept.finished.record, self.watch.query, marked)
+                .map(|(kept, one)| {
+                    let marked = self.watch.marked(one.marks);
+                    message(&one.finished.record, self.watch.query, marked, *kept)
                 })
                 .collect(),
             matched: interval.matched,
+            keep_matched: (!self.watch.keep.is_empty()).then_some(interval.keep_matched),
+            keep_per_second: self.watch.keep_per_second,
             missed: interval.missed,
             from_unix_ms: unix_ms(interval.from),
             until_unix_ms: unix_ms(now),
@@ -661,8 +790,8 @@ pub fn watch(
         records: log.watch(),
         ticks,
         passed: 0,
-        random: unix_ms(now) | 1,
-        interval: Interval::starting(now),
+        random: Random(unix_ms(now) | 1),
+        interval: Interval::starting(now, false),
     };
 
     futures::stream::unfold(watching, |mut watching| async move {
@@ -758,7 +887,8 @@ mod tests {
         });
 
         let line: serde_json::Value = serde_json::from_str(&json_line(&record)).expect("JSON");
-        let sent = serde_json::to_value(message(&record, Query::Keep, Vec::new())).expect("JSON");
+        let sent =
+            serde_json::to_value(message(&record, Query::Keep, Vec::new(), false)).expect("JSON");
 
         for (name, written) in line.as_object().expect("an object") {
             if name == "time" {
@@ -803,7 +933,10 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(message(&record, watch.query, Vec::new()).target, "/cart");
+        assert_eq!(
+            message(&record, watch.query, Vec::new(), false).target,
+            "/cart"
+        );
 
         let refused = Watch::parse(&pb::WatchRequestsRequest {
             query: "all".to_owned(),
@@ -1091,6 +1224,338 @@ mod tests {
         assert!(number(0) < number(1));
     }
 
+    fn failed(target: &str) -> Record {
+        record("shop", 500, target, Duration::from_millis(10))
+    }
+
+    /// How many of a batch's requests are kept, and how many are not.
+    fn parts(batch: &pb::RequestBatch) -> (usize, usize) {
+        let kept = batch.requests.iter().filter(|one| one.kept).count();
+        (kept, batch.requests.len() - kept)
+    }
+
+    fn keeping(request: pb::WatchRequestsRequest) -> Watch {
+        asking(pb::WatchRequestsRequest {
+            keep: texts(&["errors"]),
+            ..request
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_matches_keep_is_not_sampled_with_the_rest() {
+        let log = log();
+
+        let mut at_most = Box::pin(watch(
+            &log,
+            keeping(pb::WatchRequestsRequest {
+                max_per_second: 8,
+                ..Default::default()
+            }),
+        ));
+
+        let mut every_tenth = Box::pin(watch(
+            &log,
+            keeping(pb::WatchRequestsRequest {
+                one_in: 10,
+                ..Default::default()
+            }),
+        ));
+
+        let mut limited = Box::pin(watch(
+            &log,
+            keeping(pb::WatchRequestsRequest {
+                max_per_second: 8,
+                keep_per_second: 20,
+                ..Default::default()
+            }),
+        ));
+
+        let mut plain = Box::pin(watch(
+            &log,
+            asking(pb::WatchRequestsRequest {
+                max_per_second: 8,
+                keep_per_second: 20,
+                ..Default::default()
+            }),
+        ));
+
+        for number in 0..100 {
+            log.record(quick("shop", &format!("/{number}")));
+
+            if number % 10 == 5 {
+                log.record(failed(&format!("/{number}/failed")));
+            }
+        }
+
+        // All ten that failed are sent, and beside them the two that
+        // eight a second has room for, in the order they finished.
+
+        let batch = at_most.next().await.expect("a batch");
+        assert_eq!((batch.matched, batch.keep_matched), (110, Some(10)));
+        assert_eq!(parts(&batch), (10, 2));
+        assert!(
+            batch
+                .requests
+                .iter()
+                .all(|one| one.kept == (one.status == 500))
+        );
+
+        let numbers: Vec<u32> = batch
+            .requests
+            .iter()
+            .map(|one| {
+                one.target[1..]
+                    .split('/')
+                    .next()
+                    .expect("n")
+                    .parse()
+                    .expect("n")
+            })
+            .collect();
+        assert!(numbers.is_sorted(), "{numbers:?}");
+
+        // `one_in` counts the others alone.
+
+        let batch = every_tenth.next().await.expect("a batch");
+        assert_eq!((batch.matched, batch.keep_matched), (110, Some(10)));
+        assert_eq!(parts(&batch), (10, 10));
+
+        let others: Vec<&str> = batch
+            .requests
+            .iter()
+            .filter(|one| !one.kept)
+            .map(|one| one.target.as_str())
+            .collect();
+        assert_eq!(others[..3], ["/0", "/10", "/20"]);
+
+        // With a limit of its own, twenty a second is five in a batch, and
+        // the count is of all there were. The others are as many as before.
+
+        let batch = limited.next().await.expect("a batch");
+        assert_eq!((batch.matched, batch.keep_matched), (110, Some(10)));
+        assert_eq!(batch.keep_per_second, 20);
+        assert_eq!(parts(&batch), (5, 2));
+
+        // Without the list, the limit is nothing's.
+
+        let batch = plain.next().await.expect("a batch");
+        assert_eq!((batch.matched, batch.keep_matched), (110, None));
+        assert_eq!(parts(&batch), (0, 2));
+
+        // The counts begin again with each batch, and are there for none.
+
+        let batch = at_most.next().await.expect("a batch");
+        assert_eq!((batch.matched, batch.keep_matched), (0, Some(0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_chooses_nothing_and_needs_sampling_to_do_anything() {
+        let log = log();
+
+        let mut slow = Box::pin(watch(
+            &log,
+            keeping(pb::WatchRequestsRequest {
+                any_of: texts(&["slow:200ms"]),
+                none_of: texts(&["path:/healthz"]),
+                max_per_second: 4,
+                ..Default::default()
+            }),
+        ));
+
+        let mut every = Box::pin(watch(
+            &log,
+            keeping(pb::WatchRequestsRequest {
+                keep_per_second: 4,
+                ..Default::default()
+            }),
+        ));
+
+        for number in 0..5 {
+            let target = format!("/{number}");
+            log.record(failed(&target));
+            log.record(record("shop", 500, "/healthz", Duration::from_secs(1)));
+            log.record(record("shop", 500, &target, Duration::from_secs(1)));
+            log.record(record("shop", 200, &target, Duration::from_secs(1)));
+        }
+
+        // One that matches `keep` and not `any_of`, or that `none_of`
+        // leaves out, is neither sent nor counted.
+
+        let batch = slow.next().await.expect("a batch");
+        assert_eq!((batch.finished, batch.matched), (20, 10));
+        assert_eq!(batch.keep_matched, Some(5));
+        assert_eq!(parts(&batch), (5, 1));
+
+        assert!(
+            batch
+                .requests
+                .iter()
+                .all(|one| one.total_ms > 200.0 && one.target != "/healthz")
+        );
+
+        // Without sampling every request is sent, whatever the limit.
+
+        let batch = every.next().await.expect("a batch");
+        assert_eq!((batch.matched, batch.keep_matched), (20, Some(15)));
+        assert_eq!(parts(&batch), (15, 5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_name_of_keep_that_nothing_defines_is_told_of() {
+        let log = log();
+
+        let asked = pb::WatchRequestsRequest {
+            keep: texts(&["bots"]),
+            max_per_second: 4,
+            ..Default::default()
+        };
+
+        let mut batches = Box::pin(watch(&log, asking(asked.clone())));
+        let batch = batches.next().await.expect("a batch");
+        assert_eq!(batch.keep_matched, Some(0));
+        assert_eq!(batch.unresolved[0].list, "keep");
+        assert_eq!(batch.unresolved[0].entry, "bots");
+
+        let strict = asking(pb::WatchRequestsRequest {
+            strict: true,
+            ..asked
+        });
+        assert!(strict.refuse_strict(&Defined::default()).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_without_room_leaves_out_the_rest_before_what_is_kept() {
+        use prost::Message as _;
+
+        let log = log();
+        let long = format!("/{}", "x".repeat(8000));
+
+        let mut both = Box::pin(watch(
+            &log,
+            keeping(pb::WatchRequestsRequest {
+                max_per_second: 100_000,
+                keep_per_second: 100_000,
+                ..Default::default()
+            }),
+        ));
+
+        for number in 0..1000 {
+            log.record(quick("shop", &long));
+
+            if number % 10 == 0 {
+                log.record(failed(&long));
+            }
+        }
+
+        let batch = both.next().await.expect("a batch");
+        assert!(batch.encoded_len() < 3 * 1024 * 1024);
+        assert_eq!((batch.matched, batch.keep_matched), (1100, Some(100)));
+        let (kept, rest) = parts(&batch);
+        assert_eq!(kept, 100);
+        assert!((50..1000).contains(&rest), "{rest}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_kept_without_a_limit_fills_batches_and_none_is_left_out() {
+        use prost::Message as _;
+
+        let log = log();
+        let long = format!("/{}", "x".repeat(8000));
+
+        for (asked, name) in [
+            (
+                pb::WatchRequestsRequest {
+                    max_per_second: 400,
+                    ..Default::default()
+                },
+                "at most",
+            ),
+            (
+                pb::WatchRequestsRequest {
+                    one_in: 2,
+                    ..Default::default()
+                },
+                "one in two",
+            ),
+        ] {
+            let mut batches = Box::pin(watch(&log, keeping(asked)));
+
+            for _ in 0..1000 {
+                log.record(failed(&long));
+                log.record(quick("shop", &long));
+            }
+
+            let (mut kept, mut rest, mut matched, mut keep_matched) = (0, 0, 0, 0);
+
+            while matched < 2000 {
+                let batch = batches.next().await.expect("a batch");
+                assert!(batch.encoded_len() < 3 * 1024 * 1024, "{name}");
+                let sent = parts(&batch);
+
+                // The count of each batch is of what that batch sent.
+
+                assert_eq!(batch.keep_matched, Some(sent.0 as u64), "{name}");
+                kept += sent.0;
+                rest += sent.1;
+                matched += batch.matched;
+                keep_matched += batch.keep_matched.unwrap_or_default();
+            }
+
+            assert_eq!((kept, keep_matched), (1000, 1000), "{name}");
+
+            // The rest stay within the quarter of a second's hundred,
+            // though it took several batches, with one a batch at least.
+
+            match name {
+                "at most" => assert!((1..=110).contains(&rest), "{rest}"),
+                _ => assert_eq!(rest, 500),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_works_out_the_rate_of_both_parts() {
+        let log = log();
+
+        let mut batches = Box::pin(watch(
+            &log,
+            keeping(pb::WatchRequestsRequest {
+                max_per_second: 40,
+                keep_per_second: 20,
+                ..Default::default()
+            }),
+        ));
+
+        // A quarter of the failures and of the others are for `/a`, so an
+        // estimate over many batches comes to a quarter of each part.
+
+        let (mut failures, mut others) = (0.0, 0.0);
+
+        for _ in 0..200 {
+            for number in 0..100 {
+                let target = if number % 4 == 0 { "/a" } else { "/b" };
+                log.record(quick("shop", target));
+
+                if number < 20 {
+                    log.record(failed(target));
+                }
+            }
+
+            let batch = batches.next().await.expect("a batch");
+            let keep_matched = batch.keep_matched.expect("a count");
+            let (kept, rest) = parts(&batch);
+            let of = |keep: bool| {
+                let wanted = |one: &&pb::FinishedRequest| one.kept == keep && one.target == "/a";
+                batch.requests.iter().filter(wanted).count() as f64
+            };
+            failures += of(true) * keep_matched as f64 / kept as f64;
+            others += of(false) * (batch.matched - keep_matched) as f64 / rest as f64;
+        }
+
+        assert!((failures / 1000.0 - 1.0).abs() < 0.2, "{failures}");
+        assert!((others / 5000.0 - 1.0).abs() < 0.2, "{others}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_batch_is_never_more_than_a_client_takes() {
         use prost::Message as _;
@@ -1175,7 +1640,7 @@ mod tests {
             &log,
             asking(pb::WatchRequestsRequest {
                 any_of: vec!["missing-pages".to_owned()],
-                mark: vec!["errors".to_owned(), "missing-pages".to_owned()],
+                mark: vec!["http-errors".to_owned(), "missing-pages".to_owned()],
                 ..Default::default()
             }),
         ));
@@ -1201,7 +1666,7 @@ mod tests {
         let batch = batches.next().await.expect("a batch");
         assert_eq!((batch.finished, batch.matched), (2, 1));
         assert!(batch.unresolved.is_empty());
-        assert_eq!(batch.requests[0].marked, ["errors", "missing-pages"]);
+        assert_eq!(batch.requests[0].marked, ["http-errors", "missing-pages"]);
 
         // And it is gone again.
 

@@ -936,6 +936,7 @@ pub(crate) mod tests {
             user_agent: None,
             group: "default".to_owned(),
             mount: "default".to_owned(),
+            route: "/".into(),
             snapshot: 0,
             method: "GET".to_owned(),
             target: "/orders/42".to_owned(),

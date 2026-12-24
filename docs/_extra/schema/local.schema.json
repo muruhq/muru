@@ -332,7 +332,7 @@
         },
         "any_of": {
           "$ref": "#/$defs/FilterNames",
-          "description": "Request filters, at least one of which has to match: names, `slow:DURATION` and `path:PATTERN`."
+          "description": "Request filters, at least one of which has to match: names, `http-errors:STATUS`, `slow:DURATION` and `path:PATTERN`."
         },
         "app": {
           "$ref": "#/$defs/FilterNames",

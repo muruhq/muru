@@ -16,8 +16,8 @@ service Worker {
 }
 
 // Payload of a HELLO frame, exchanged once per connection in both directions
-// (section 5.2). The worker fills in every field but holds; the edge sends
-// only the version, holds and totals.
+// (section 5.2). The worker fills in every field but holds, totals
+// and threads; the edge sends only those and the version.
 message Hello {
   string protocol_version = 1;
   string worker_type = 2;           // wsgi or asgi: the side the default mount runs on
@@ -33,6 +33,7 @@ message Hello {
   bool records = 12;                // sends a RECORD frame after a response whose head asked for one (section 11.7)
   bool holds = 13;                  // from the edge: it takes HOLD frames, so a worker sends none to an edge that does not say so (section 5.5)
   bool totals = 14;                 // from the edge: it takes TOTALS frames, so a worker sends none to an edge that does not say so (section 5.3)
+  bool threads = 15;                // from the edge: it takes THREAD frames, so a worker sends none to an edge that does not say so (section 5.5)
 }
 
 // A named mount (section 6.7): the side it runs on, whose count its
@@ -409,6 +410,15 @@ message Detach {
 // 1283).
 message Hold {
   bool held = 1;                    // held now; false once the debugger has let it go
+}
+
+// Payload of a THREAD frame, worker to edge, before the response head: the
+// application thread the request is on, told once it has been there for a
+// fifth of a second and not before, so a quick request sends none (section
+// 5.5, issue 510). A request handed to the event loop after it is on no
+// thread, which its DETACH frame says.
+message OnThread {
+  uint32 thread = 1;                // the thread's index among the worker's, as in ResponseHead.thread
 }
 
 message StatusRequest {}

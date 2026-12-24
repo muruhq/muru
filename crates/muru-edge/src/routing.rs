@@ -126,6 +126,9 @@ impl Maintenance {
 
 struct Route {
     path: String,
+    /// The path again, shared with the requests the route takes, whose
+    /// listings name it (section 11.7).
+    label: Arc<str>,
     /// Section 4.5: the leading part of `path` that becomes the
     /// application's mount point, without a trailing slash; empty when
     /// the route strips nothing.
@@ -208,6 +211,7 @@ impl Route {
     /// receives it, under which the run puts its toolbar (section 4.21).
     fn stripping(&self, mut selection: Selection) -> Selection {
         selection.stripped.clone_from(&self.strip);
+        selection.route = Arc::clone(&self.label);
 
         if let Some(via) = &mut selection.detour {
             via.base = after_strip(self.path.trim_end_matches('/'), &self.strip).to_owned();
@@ -383,6 +387,9 @@ pub struct Selection {
     /// Section 4.5: the leading part of the path the route strips, which
     /// becomes the application's mount point; empty when it strips none.
     pub stripped: String,
+    /// The path of the route that took the request; empty when no route
+    /// did.
+    pub route: Arc<str>,
     /// Issue 909: a request carrying a detour's preview that went to the
     /// serving release, this one, since its path is outside the detour's.
     pub scoped_out: bool,
@@ -717,6 +724,7 @@ fn upstream_selection(upstream: &Arc<Upstream>) -> Selection {
         rules: crate::rules::Applied::default(),
         detour: None,
         stripped: String::new(),
+        route: Arc::default(),
         scoped_out: false,
         previewed: false,
         rewrite: None,
@@ -1440,6 +1448,7 @@ impl AppPools {
                     base: String::new(),
                 }),
                 stripped: String::new(),
+                route: Arc::default(),
                 scoped_out: false,
                 previewed: self.previewed_in(client.headers),
                 rewrite: None,
@@ -1523,6 +1532,7 @@ impl AppPools {
             rules,
             detour: None,
             stripped: String::new(),
+            route: Arc::default(),
             scoped_out: false,
             previewed: self.previewed_in(client.headers),
             rewrite: None,
@@ -2353,6 +2363,7 @@ impl Routing {
                     response_headers,
                     strip: route.strip_prefix.trim_end_matches('/').to_owned(),
                     path: route.path.clone(),
+                    label: Arc::from(route.path.as_str()),
                     classes: route.client_classes.clone(),
                     app: route.app.clone(),
                     upstream: upstream_named(&route.upstream, route)?,
@@ -3228,6 +3239,7 @@ impl Routing {
                 rules: crate::rules::Applied::default(),
                 detour: None,
                 stripped: String::new(),
+                route: Arc::default(),
                 scoped_out: false,
                 previewed: false,
                 rewrite: None,

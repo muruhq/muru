@@ -872,6 +872,7 @@ impl<W: Write> Bundle<'_, W> {
                     within(running.client.list_requests(pb::ListRequestsRequest {
                         app: self.target.app.clone(),
                         limit: LISTED,
+                        detail: false,
                     }))
                     .await
                 }
@@ -889,6 +890,7 @@ impl<W: Write> Bundle<'_, W> {
                     within(running.client.list_web_sockets(pb::ListWebSocketsRequest {
                         app: self.target.app.clone(),
                         limit: LISTED,
+                        detail: false,
                     }))
                     .await
                 }

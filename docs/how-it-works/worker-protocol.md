@@ -155,6 +155,7 @@ kind and flags, then its content. A request uses these:
 | `MESSAGE`, `CLOSE` | either | A whole WebSocket or gRPC message; a WebSocket's close |
 | `STOPPING` | worker | The worker takes no more requests |
 | `HOLD` | worker | A debugger holds the request at a breakpoint, or has let it go |
+| `THREAD` | worker | The application thread a request has been on for a fifth of a second |
 | `TOTALS` | worker | What the request waited for: the GIL, garbage collections and the event loop |
 
 The request's head says when the edge wrote it, and the response's
