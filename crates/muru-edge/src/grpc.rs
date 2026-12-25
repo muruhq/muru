@@ -393,13 +393,18 @@ pub(crate) async fn handle(
         };
 
         recording.record.worker = Some(lease.number);
+        recording.record.worker_pid = lease.conn.pid;
         recording.record.retried = retried;
         recording.connected(lease.connect);
-        recording
-            .in_flight
-            .grpc(lease.number, lease.on_loop, recording.record.queue);
+        recording.in_flight.grpc(
+            lease.number,
+            lease.conn.pid,
+            lease.on_loop,
+            recording.record.queue,
+        );
         let dispatched = Instant::now();
         let worker = lease.worker;
+        let pid = lease.conn.pid;
         let mut reader = lease.conn.reader;
         let mut writer = lease.conn.writer;
         let pool = lease.woken.unwrap_or_else(|| Arc::clone(&pool));
@@ -422,7 +427,7 @@ pub(crate) async fn handle(
             return recorded(recording, trailers_only(protocol, &status));
         }
 
-        let back = Return::new(Arc::clone(&pool), worker, lease.permit);
+        let back = Return::new(Arc::clone(&pool), worker, pid, lease.permit);
         let replay = crate::link::Replay::new();
 
         tokio::spawn(pump_messages(

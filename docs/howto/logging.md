@@ -356,7 +356,7 @@ A JSON line has these fields:
  "client": "127.0.0.1", "app": "shop", "release": "r1", "host": "shop.example.com",
  "virtual_host": "shop", "group": "default", "mount": "default", "method": "GET", "target": "/hello",
  "version": "HTTP/1.1", "listener": "0.0.0.0:443", "status": 200, "reason": "", "bytes": 18,
- "worker": 0,
+ "worker": 0, "worker_pid": 48188,
  "retried": false, "queue_ms": 0.2, "app_ms": 0.3, "total_ms": 0.7, "snapshot": 3,
  "redirects": [],
  "client_class": "default", "websocket": null, "handoff": null,
@@ -428,8 +428,14 @@ long the client kept the edge from sending the response, added up
 between the pieces of its body, and is part of `body_ms`; it is null
 for a response sent in one piece and for one no worker served.
 
-`thread` is the application thread of the worker that ran the request,
-beside `worker`, the worker itself. A worker numbers its application
+`worker` is the index within its group of the worker that served the
+request, and `worker_pid` the process ID of that worker, which tells it
+from the worker that had the index before it. The operating system can use
+a process ID again, so read it together with the line's time, release,
+group and index. Both are null for a response Muru made itself. The compact
+line has the index alone.
+
+`thread` is the application thread of the worker that ran the request. A worker numbers its application
 threads from 0 as it starts them, those reserved for a
 [mount](mounts.md) among them, and a thread keeps its number for as long
 as the worker lives. A WSGI request has the thread that ran it, and so

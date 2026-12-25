@@ -698,6 +698,10 @@ pub struct Record {
     pub received: u64,
     /// The index of the worker that served the request, if one did.
     pub worker: Option<usize>,
+    /// That worker's process ID (issue 1452), which tells it from the
+    /// one it replaced, whose index it has; none for a worker of an
+    /// earlier version, which does not say.
+    pub worker_pid: Option<u32>,
     /// The application thread of that worker that ran the request, by
     /// its index among the worker's (issue 1408); none for a request no
     /// worker served or one that ran on an event loop alone.
@@ -1111,12 +1115,19 @@ pub struct InFlight {
 impl InFlight {
     /// A worker took the request: it runs there now, on the worker's
     /// threads or on its event loop, after waiting `queue` for it.
-    pub fn dispatched(&self, worker: usize, on_loop: bool, queue: Duration) {
+    pub fn dispatched(&self, worker: usize, pid: Option<u32>, on_loop: bool, queue: Duration) {
         let kind = if on_loop { Kind::Asgi } else { Kind::Wsgi };
-        self.dispatched_as(kind, worker, on_loop, queue);
+        self.dispatched_as(kind, worker, pid, on_loop, queue);
     }
 
-    fn dispatched_as(&self, kind: Kind, worker: usize, on_loop: bool, queue: Duration) {
+    fn dispatched_as(
+        &self,
+        kind: Kind,
+        worker: usize,
+        pid: Option<u32>,
+        on_loop: bool,
+        queue: Duration,
+    ) {
         // What a worker that did not start the request had said of it is
         // forgotten.
 
@@ -1127,6 +1138,7 @@ impl InFlight {
                 queue,
             }),
             worker: Some(worker),
+            worker_pid: pid,
             side: if on_loop { Side::Loop } else { Side::Threads },
             kind,
             ..Progress::default()
@@ -1140,8 +1152,8 @@ impl InFlight {
     }
 
     /// A gRPC call a worker took.
-    pub fn grpc(&self, worker: usize, on_loop: bool, queue: Duration) {
-        self.dispatched_as(Kind::Grpc, worker, on_loop, queue);
+    pub fn grpc(&self, worker: usize, pid: Option<u32>, on_loop: bool, queue: Duration) {
+        self.dispatched_as(Kind::Grpc, worker, pid, on_loop, queue);
     }
 
     /// The request went to a managed server (section 9.9).
@@ -1352,6 +1364,7 @@ pub(crate) struct Progress {
     /// When what has it took it; none while it is queued.
     dispatched: Option<Dispatched>,
     worker: Option<usize>,
+    worker_pid: Option<u32>,
     /// The application thread of the worker it is on, once the worker
     /// has said.
     thread: Option<u32>,
@@ -1511,6 +1524,8 @@ pub struct LiveRequest {
     pub kind: String,
     /// The worker that has it.
     pub worker: Option<usize>,
+    /// That worker's process ID, when it said.
+    pub worker_pid: Option<u32>,
     /// The count it is charged to.
     pub side: Side,
     /// The mount, `default` or a named mount's name; empty for a request
@@ -1644,6 +1659,7 @@ impl Live {
             running: progress.running,
             kind: kind.to_owned(),
             worker: progress.worker,
+            worker_pid: progress.worker_pid,
             side: progress.side,
             mount: match progress.kind {
                 Kind::Upstream => String::new(),
@@ -2430,7 +2446,7 @@ pub fn json_line(record: &Record) -> String {
     let mut line = String::with_capacity(320);
     let _ = write!(
         line,
-        "{{\"time\":\"{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z\",\"request_id\":{},\"client\":{},\"app\":{},\"release\":{},\"host\":{},\"virtual_host\":{},\"group\":{},\"mount\":{},\"method\":{},\"target\":{},\"version\":{},\"listener\":{},\"status\":{},\"reason\":{},\"bytes\":{},\"worker\":{},\"retried\":{},\"queue_ms\":{:.3},\"app_ms\":{:.3},\"total_ms\":{:.3},\"snapshot\":{},\"redirects\":[{}],\"client_class\":{},\"websocket\":{},\"handoff\":{},\"connection\":{},\"connection_requests\":{}}}",
+        "{{\"time\":\"{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z\",\"request_id\":{},\"client\":{},\"app\":{},\"release\":{},\"host\":{},\"virtual_host\":{},\"group\":{},\"mount\":{},\"method\":{},\"target\":{},\"version\":{},\"listener\":{},\"status\":{},\"reason\":{},\"bytes\":{},\"worker\":{},\"worker_pid\":{},\"retried\":{},\"queue_ms\":{:.3},\"app_ms\":{:.3},\"total_ms\":{:.3},\"snapshot\":{},\"redirects\":[{}],\"client_class\":{},\"websocket\":{},\"handoff\":{},\"connection\":{},\"connection_requests\":{}}}",
         json_string(&record.request_id),
         json_string(&record.client.to_string()),
         json_string(&record.app),
@@ -2449,6 +2465,9 @@ pub fn json_line(record: &Record) -> String {
         record
             .worker
             .map_or_else(|| "null".to_owned(), |worker| worker.to_string()),
+        record
+            .worker_pid
+            .map_or_else(|| "null".to_owned(), |pid| pid.to_string()),
         record.retried,
         millis_f64(record.queue),
         millis_f64(record.application),
@@ -3033,6 +3052,7 @@ pub(crate) mod tests {
             bytes: 0,
             received: 0,
             worker: Some(0),
+            worker_pid: None,
             thread: None,
             retried: false,
             queue: Duration::ZERO,

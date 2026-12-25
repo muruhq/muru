@@ -120,18 +120,19 @@ shop@r7              reports      0       -              2/4      4.1s          
 
 ```console
 $ muructl requests shop --list --limit 4
-AGE     PHASE     STAGE     KIND   WORKER   THREAD   QUEUED   CPU     STATUS   HEAD   BYTES   ROUTE   REQUEST                CLIENT      REQUEST-ID
-1m02s   waiting   handler   wsgi   1        3        0.2ms    12ms    -        -      -       /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
-31.0s   waiting   loop      asgi   0        -        0.2ms    -       -        -      -       /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
-4.1s    sending   handler   wsgi   1        0        1.31s    2.64s   200      85ms   812kB   /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
-1.2s    queued    -         -      -        -        -        -       -        -      -       /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
+AGE     PHASE     STAGE     KIND   WORKER   PID     THREAD   QUEUED   CPU     STATUS   HEAD   BYTES   ROUTE   REQUEST                CLIENT      REQUEST-ID
+1m02s   waiting   handler   wsgi   1        48190   3        0.2ms    12ms    -        -      -       /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
+31.0s   waiting   loop      asgi   0        48188   -        0.2ms    -       -        -      -       /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
+4.1s    sending   handler   wsgi   1        48190   0        1.31s    2.64s   200      85ms   812kB   /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
+1.2s    queued    -         -      -        -       -        -        -       -        -      -       /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
 ```
 
 | Column | Meaning |
 | --- | --- |
 | `PHASE` | `queued` for a worker, `waiting` for the response head, `sending` the body, or `sending-file` when the edge sends it from a file the application handed it |
 | `STAGE` | [How far it has got in its worker](#how-far-a-request-has-got): `pickup`, `gil`, `prepare`, `loop` or `handler`. `-` for a request that is queued, and until its worker has said |
-| `WORKER`, `THREAD` | The worker that has the request, and which of its application threads the request is on, by the number the [access log's record](logging.md#the-json-line) has for it. `-` for a request that is queued, for one on an event loop, and for the first fifth of a second or so in its worker |
+| `WORKER`, `THREAD` | The worker that has the request, and which of its application threads the request is on, by the number the [access log's record](logging.md#the-json-line) has for it. `THREAD` is `-` for a request that is queued, for one on an event loop, and for the first fifth of a second or so in its worker |
+| `PID` | The process ID of that worker. A worker that takes the place of another has its index, and the two can both have requests for a while, which the process ID tells apart |
 | `QUEUED` | How long it waited for a worker |
 | `CPU` | The CPU time its application thread has used for it, as of the last second or so. `-` for a request that has been on no application thread, and until its worker has said |
 | `STATUS`, `HEAD` | The response's status, and how long after the worker took the request its head arrived |
@@ -150,11 +151,11 @@ leaves its columns empty:
 
 ```console
 $ muructl requests shop --list --detail --limit 4
-AGE     PHASE     STAGE     KIND   WORKER   THREAD   QUEUED   CPU     STATUS   HEAD   BYTES   PICKUP   GIL     PREPARE   LOOP    NATIVE   APPLICATION   BLOCKED   SYNC-THREADS   TIMEOUT     ROUTE   REQUEST                CLIENT      REQUEST-ID
-1m02s   waiting   handler   wsgi   1        3        0.2ms    12ms    -        -      -       0.1ms    0.3ms   0.1ms     -       48213    call          -         -              timed-out   /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
-31.0s   waiting   handler   asgi   0        -        0.2ms    -       -        -      -       0.1ms    0.2ms   0.1ms     412ms   -        -             -         140213         -           /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
-4.1s    sending   handler   wsgi   1        0        1.31s    2.64s   200      85ms   812kB   0.1ms    0.2ms   0.1ms     -       48209    iteration     output    -              -           /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
-1.2s    queued    -         -      -        -        -        -       -        -      -       -        -       -         -       -        -             -         -              -           /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
+AGE     PHASE     STAGE     KIND   WORKER   PID     THREAD   QUEUED   CPU     STATUS   HEAD   BYTES   PICKUP   GIL     PREPARE   LOOP    NATIVE   APPLICATION   BLOCKED   SYNC-THREADS   TIMEOUT     ROUTE   REQUEST                CLIENT      REQUEST-ID
+1m02s   waiting   handler   wsgi   1        48190   3        0.2ms    12ms    -        -      -       0.1ms    0.3ms   0.1ms     -       48213    call          -         -              timed-out   /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
+31.0s   waiting   handler   asgi   0        48188   -        0.2ms    -       -        -      -       0.1ms    0.2ms   0.1ms     412ms   -        -             -         140213         -           /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
+4.1s    sending   handler   wsgi   1        48190   0        1.31s    2.64s   200      85ms   812kB   0.1ms    0.2ms   0.1ms     -       48209    iteration     output    -              -           /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
+1.2s    queued    -         -      -        -       -        -        -       -        -      -       -        -       -         -       -        -             -         -              -           /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
 ```
 
 | Column | Meaning |
@@ -217,16 +218,28 @@ thread waiting at `breakpoint()`, stays with `debug stacks` and
 `debug status`. The command works against the daemon, a development run
 and `muructl serve`, and `--json` gives the same figures.
 
+### The process of a worker
+
+`muructl release show` lists each worker of a release with its index, its
+process ID and its state. The process ID of a request, in flight or
+finished, is that of one of them, and it is what `top` and `py-spy` ask
+for. The index alone does not say which process it was once a worker has
+been replaced.
+
+The operating system can use a process ID again after the process has
+ended. For an earlier request, read it together with the time, the
+release, the worker group and the index.
+
 ## Requests as they finish
 
 `muructl requests --follow` prints each request as it finishes, until
 interrupted: the time the request arrived,
-the status, the method and target, the total time, the release and the
-worker that served it.
+the status, the method and target, the total time, the release, and the
+worker that served it with [its process ID](#the-process-of-a-worker).
 
 ```console
 $ muructl requests shop --follow
-2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1 pid=48190
 2026-12-19T09:53:45.301Z 404 GET /favicon.ico 0.3ms shop@r7
 ```
 
@@ -317,9 +330,9 @@ what it catches:
 
 ```console
 $ muructl requests shop --follow --mark errors,slow:200ms
-2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
-2026-12-19T09:53:45.301Z 200 GET /reports 412.0ms shop@r7 worker=0 marked=slow:200ms
-2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 marked=errors,slow:200ms
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1 pid=48190
+2026-12-19T09:53:45.301Z 200 GET /reports 412.0ms shop@r7 worker=0 pid=48188 marked=slow:200ms
+2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 pid=48188 marked=errors,slow:200ms
 ```
 
 When sampling leaves requests out, the line on standard error that says
@@ -333,8 +346,8 @@ printed beside a sample of the rest:
 
 ```console
 $ muructl requests --follow --max-per-second 50 --keep http-errors:5xx,slow
-2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
-2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 kept
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1 pid=48190
+2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 pid=48188 kept
 muructl: 14 of 1250 requests shown, 1 of the 1 that match --keep
 ```
 
@@ -440,6 +453,7 @@ client asked for. These fields say where it is:
 | `phase` | `queued`, `waiting for head` or `sending body` |
 | `queue_ms` | How long it waited for a worker, as `queue_ms` of its record will have it. Not set while it is queued |
 | `dispatched_unix_ms` | When a worker took it. Not set while it is queued |
+| `worker`, `worker_pid` | The worker that has it, by its index within its group, and [its process ID](#the-process-of-a-worker). `worker` is -1 and `worker_pid` is not set while it is queued |
 | `thread` | The application thread it is on, by the number `thread` of its record has. Not set, which is not the same as thread 0, while the request is queued, while it is on an event loop, and until its worker has said |
 | `stage` | [How far it has got in its worker](#how-far-a-request-has-got): `pickup`, `gil`, `prepare`, `loop` or `handler`. Empty until its worker has said |
 | `pickup_ms`, `gil_ms`, `prepare_ms`, `loop_ms` | How long it was at each stage before `handler`, as the fields of the same names of its record will have it. Not set until it is past the stage, and for one it does not go through |

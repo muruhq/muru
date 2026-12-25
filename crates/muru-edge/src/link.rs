@@ -88,6 +88,11 @@ pub(crate) type Writer = OwnedWriteHalf;
 pub(crate) struct Conn {
     pub(crate) reader: Reader,
     pub(crate) writer: Writer,
+    /// The process ID the worker gave in its HELLO here (issue 1452):
+    /// one that starts again may listen where the one before it did, so
+    /// it is the connection that says which process has a request. None
+    /// for a worker of an earlier version.
+    pub(crate) pid: Option<u32>,
 }
 
 /// How long a connection stays idle in a worker's pool before it is
@@ -1510,7 +1515,16 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         }
     };
 
-    Ok((Conn { reader, writer }, hello))
+    let pid = Some(hello.pid).filter(|pid| *pid != 0);
+
+    Ok((
+        Conn {
+            reader,
+            writer,
+            pid,
+        },
+        hello,
+    ))
 }
 
 /// Whether a response head is an event stream's: a `Content-Type` of
@@ -1563,6 +1577,7 @@ async fn read_record(mut reader: Reader, noted: &crate::development::Request) ->
 pub(crate) struct Return {
     pool: Arc<LinkPool>,
     worker: usize,
+    pid: Option<u32>,
     state: Mutex<ReturnState>,
     /// Signaled when the request direction should stop: the response has
     /// ended, or failed.
@@ -1600,10 +1615,16 @@ struct ReturnState {
 }
 
 impl Return {
-    pub(crate) fn new(pool: Arc<LinkPool>, worker: usize, permit: Slot) -> Arc<Self> {
+    pub(crate) fn new(
+        pool: Arc<LinkPool>,
+        worker: usize,
+        pid: Option<u32>,
+        permit: Slot,
+    ) -> Arc<Self> {
         Arc::new(Self {
             pool,
             worker,
+            pid,
             state: Mutex::new(ReturnState {
                 reader: None,
                 writer: None,
@@ -1784,7 +1805,14 @@ impl Return {
         let (reader, writer) = (state.reader.take(), state.writer.take());
 
         if let (Some(reader), Some(writer), false) = (reader, writer, state.broken) {
-            self.pool.put_back(self.worker, Conn { reader, writer });
+            self.pool.put_back(
+                self.worker,
+                Conn {
+                    reader,
+                    writer,
+                    pid: self.pid,
+                },
+            );
         }
 
         // Release the slot after the connection is back in the pool, so the
@@ -2266,6 +2294,7 @@ impl Recording {
             bytes: 0,
             received: 0,
             worker: None,
+            worker_pid: None,
             thread: None,
             retried: false,
             queue: Duration::ZERO,
@@ -3056,12 +3085,17 @@ async fn handle_inner(
                 pool = woken;
             }
 
-            let Conn { reader, mut writer } = conn;
+            let Conn {
+                reader,
+                mut writer,
+                pid,
+            } = conn;
             recording.record.worker = Some(number);
+            recording.record.worker_pid = pid;
             recording.record.retried = retried;
             recording
                 .in_flight
-                .dispatched(number, on_loop, recording.record.queue);
+                .dispatched(number, pid, on_loop, recording.record.queue);
 
             // Section 5.6: a worker that takes websocket scopes gets the
             // upgrade as one, with no body; any other worker sees an ordinary
@@ -3120,7 +3154,7 @@ async fn handle_inner(
 
             match written {
                 Ok(()) => {
-                    let back = Return::new(Arc::clone(&pool), worker, permit);
+                    let back = Return::new(Arc::clone(&pool), worker, pid, permit);
 
                     if let Some(noted) = noted {
                         back.expect_record(Arc::clone(noted));
@@ -5992,7 +6026,12 @@ mod tests {
         let (edge, worker) = UnixStream::pair().unwrap();
         let (read_half, writer) = edge.into_split();
         let reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
-        (Conn { reader, writer }, worker.into_std().unwrap())
+        let conn = Conn {
+            reader,
+            writer,
+            pid: None,
+        };
+        (conn, worker.into_std().unwrap())
     }
 
     /// Whether the edge has closed the connection the worker's end is

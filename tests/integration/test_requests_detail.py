@@ -396,8 +396,8 @@ def test_the_listing_says_how_far_a_response_is_and_what_a_thread_waits_for(
 
     header, *rows = detail.words("requests", "--list", "--detail").splitlines()
     assert header.split() == [
-        "AGE", "PHASE", "STAGE", "KIND", "WORKER", "THREAD", "QUEUED", "CPU", "STATUS", "HEAD",
-        "BYTES", "PICKUP", "GIL", "PREPARE", "LOOP", "NATIVE", "APPLICATION", "BLOCKED",
+        "AGE", "PHASE", "STAGE", "KIND", "WORKER", "PID", "THREAD", "QUEUED", "CPU", "STATUS",
+        "HEAD", "BYTES", "PICKUP", "GIL", "PREPARE", "LOOP", "NATIVE", "APPLICATION", "BLOCKED",
         "SYNC-THREADS", "TIMEOUT", "ROUTE", "REQUEST", "CLIENT", "REQUEST-ID",
     ]  # fmt: skip
     assert " sending " in rows[0] and " iteration " in rows[0]

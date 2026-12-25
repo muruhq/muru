@@ -136,6 +136,7 @@ fn message(request: LiveRequest) -> pb::InFlightRequest {
         loop_ms: request.steps.event_loop.map(fractional),
         cpu_ms: request.cpu.map(fractional),
         progress_at_ms: request.said_at.map(fractional),
+        worker_pid: request.worker_pid,
     }
 }
 
@@ -182,6 +183,7 @@ fn admin_request(request: pb::InFlightRequest, marked: Vec<String>) -> admin::In
         loop_ms: request.loop_ms,
         cpu_ms: request.cpu_ms,
         progress_at_ms: request.progress_at_ms,
+        worker_pid: request.worker_pid,
     }
 }
 

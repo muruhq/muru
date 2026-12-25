@@ -2414,6 +2414,7 @@ mod tests {
             bytes: 10,
             received: 0,
             worker,
+            worker_pid: None,
             thread: None,
             retried: false,
             queue: Duration::from_millis(1),

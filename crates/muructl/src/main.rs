@@ -8717,6 +8717,7 @@ mod tests {
                 running: worker.is_some(),
                 kind: "wsgi".to_owned(),
                 worker,
+                worker_pid: worker.map(|_| 4321),
                 side: muru_edge::access::Side::Threads,
                 mount: "default".to_owned(),
                 route: "/".to_owned(),

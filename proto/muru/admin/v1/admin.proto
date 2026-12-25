@@ -810,6 +810,7 @@ message FinishedRequest {
   optional double send_blocked_ms = 47;  // and the client keeping the response from being sent
   repeated string marked = 48;      // the entries of the call's mark that the request matches, as they were written
   bool kept = 49;                   // it matches an entry of the call's keep, so it was not sampled with the others
+  optional uint32 worker_pid = 50;  // the process ID of that worker, which tells it from the one that had its index before, or has it still while it finishes its requests. The system can use a process ID again, so for an earlier request it is read with the time, the release, the group and the index. Absent when no worker served it, and for a worker that does not say
 }
 
 // How a WebSocket ended.
@@ -877,6 +878,7 @@ message RequestRecord {
   optional double gc_pause_ms = 48; // the garbage collections that ran while it was in flight
   optional double loop_held_ms = 49;  // ASGI: its waits for the event loop, at its start and at each wake
   optional double edge_lag_ms = 50;   // the latest the edge's own heartbeat woke while the request was served; absent when it did not wake in that time
+  optional uint32 worker_pid = 51;  // the process ID of that worker; absent when no worker served it, and for a worker that does not say
 }
 
 // Evidence of a timeout or a killed worker (issue 706), as the event
@@ -1107,6 +1109,7 @@ message InFlightRequest {
   optional double loop_ms = 33;         // its wait for the event loop to first run its task
   optional double cpu_ms = 34;          // the CPU time, user and system, its application thread had used for it at progress_at_ms: a new reading comes while it is on the thread, at 500 ms, at 1 s and every second from then. Threads and processes the application starts are not counted. Absent for a request that has been on no thread, and until its worker has said
   optional double progress_at_ms = 35;  // when its worker last said how far it had got, from when the worker received it; absent until it has
+  optional uint32 worker_pid = 36;         // the process ID of that worker, which tells it from the one that had its index before, or has it still while it finishes its requests. The system can use a process ID again, so for an earlier request it is read with the time, the release, the group and the index. Absent, which is not 0, while the request is queued, when no worker has it, and for a worker that does not say
 }
 
 // What a worker says of a request it has, which it answers without the

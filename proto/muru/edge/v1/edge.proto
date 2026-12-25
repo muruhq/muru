@@ -826,4 +826,5 @@ message InFlightRequest {
   optional double loop_ms = 31;         // its wait for the event loop to first run its task
   optional double cpu_ms = 32;          // the CPU time, user and system, its application thread had used for it at progress_at_ms: a new reading comes while it is on the thread, at 500 ms, at 1 s and every second from then. Threads and processes the application starts are not counted. Absent for a request that has been on no thread, and until its worker has said
   optional double progress_at_ms = 33;  // when its worker last said how far it had got, from when the worker received it; absent until it has
+  optional uint32 worker_pid = 34;      // the process ID of that worker. Absent, which is not 0, while the request is queued, when no worker has it, and for a worker that does not say
 }

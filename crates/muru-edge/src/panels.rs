@@ -1355,6 +1355,11 @@ fn place(record: &admin::RequestRecord) -> admin::Panel {
             .worker
             .map_or_else(|| "-".to_owned(), |worker| worker.to_string()),
     ));
+
+    if let Some(pid) = record.worker_pid {
+        values.push(value("worker pid", pid.to_string()));
+    }
+
     if let Some(worker) = record
         .from_worker
         .as_ref()

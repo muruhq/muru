@@ -371,6 +371,7 @@ fn message(record: &Record, query: Query, marked: Vec<String>, kept: bool) -> pb
         bytes: record.bytes,
         received: record.received,
         worker: record.worker.map(|worker| worker as u32),
+        worker_pid: record.worker_pid,
         thread: record.thread,
         retried: record.retried,
         queue_ms: record.queue.as_secs_f64() * 1000.0,

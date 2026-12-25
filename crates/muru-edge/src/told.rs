@@ -348,7 +348,7 @@ mod tests {
         assert!(!changes.reset && changes.entries.is_empty() && changes.left.is_empty());
 
         let second = log.begin(&arriving("b", "/"));
-        first.dispatched(3, false, Duration::ZERO);
+        first.dispatched(3, Some(77), false, Duration::ZERO);
         let changes = watcher.next();
         assert_eq!(ids(&changes), ["a", "b"]);
         assert_eq!(changes.entries[0].state, "running");
@@ -391,7 +391,7 @@ mod tests {
             ("/", "default")
         );
 
-        live.dispatched(1, false, Duration::from_millis(1500));
+        live.dispatched(1, Some(77), false, Duration::from_millis(1500));
         let entry = watcher.next().entries.remove(0);
         assert_eq!(entry.phase, "waiting for head");
         assert_eq!((entry.queue_ms, entry.thread), (Some(1500.0), None));
@@ -425,7 +425,7 @@ mod tests {
         let log = log();
         let mut watcher = Watcher::new(&log, asking(10));
         let live = log.begin(&arriving("a", "/"));
-        live.dispatched(0, false, Duration::ZERO);
+        live.dispatched(0, Some(77), false, Duration::ZERO);
         let entry = watcher.next().entries.remove(0);
         assert_eq!((entry.stage.as_str(), entry.progress_at_ms), ("", None));
         assert_eq!((entry.pickup_ms, entry.cpu_ms), (None, None));
@@ -507,7 +507,7 @@ mod tests {
         // head, which names the thread it began on, does not bring it back.
 
         let live = log.begin(&arriving("a", "/"));
-        live.dispatched(0, false, Duration::ZERO);
+        live.dispatched(0, Some(77), false, Duration::ZERO);
         live.progressed(&on(3));
         assert_eq!(watcher.next().entries[0].thread, Some(3));
         live.handed(true);
@@ -520,7 +520,7 @@ mod tests {
         // before or after the handoff.
 
         let live = log.begin(&arriving("b", "/"));
-        live.dispatched(0, true, Duration::ZERO);
+        live.dispatched(0, Some(77), true, Duration::ZERO);
         live.progressed(&on(2));
         live.handed(false);
         assert_eq!(watcher.next().entries[0].thread, Some(2));
@@ -532,7 +532,7 @@ mod tests {
         let entry = watcher.next().entries.remove(0);
         assert_eq!((entry.state.as_str(), entry.worker), ("queued", -1));
         assert_eq!((entry.thread, entry.queue_ms), (None, None));
-        live.dispatched(1, false, Duration::ZERO);
+        live.dispatched(1, Some(77), false, Duration::ZERO);
         assert_eq!(watcher.next().entries[0].thread, None);
 
         // A response head is the first word of a quick request's thread.
@@ -555,7 +555,7 @@ mod tests {
 
         // The first of them changes, one that waits is gone unheard of.
 
-        live[0].dispatched(0, true, Duration::ZERO);
+        live[0].dispatched(0, Some(77), true, Duration::ZERO);
         live.remove(2);
         let changes = watcher.next();
         assert_eq!((ids(&changes), changes.waiting), (vec!["a", "d"], 1));
@@ -716,7 +716,7 @@ mod tests {
                     }
                     1 | 2 if !live.is_empty() => {
                         let place = next(live.len());
-                        live[place].dispatched(next(4), next(2) == 0, Duration::ZERO);
+                        live[place].dispatched(next(4), Some(77), next(2) == 0, Duration::ZERO);
                     }
                     3 if !live.is_empty() => {
                         let place = next(live.len());

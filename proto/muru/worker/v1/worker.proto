@@ -34,6 +34,7 @@ message Hello {
   bool holds = 13;                  // from the edge: it takes HOLD frames, so a worker sends none to an edge that does not say so (section 5.5)
   bool totals = 14;                 // from the edge: it takes TOTALS frames, so a worker sends none to an edge that does not say so (section 5.3)
   bool progress = 15;               // from the edge: it takes PROGRESS frames, so a worker sends none to an edge that does not say so (section 5.5)
+  uint32 pid = 16;                  // the worker's process ID, which the edge gives beside its index: a replacement takes the index, and has its own process
 }
 
 // A named mount (section 6.7): the side it runs on, whose count its
