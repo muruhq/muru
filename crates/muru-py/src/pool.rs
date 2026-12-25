@@ -1381,7 +1381,10 @@ impl Shared {
     }
 
     /// The calling thread is done with a request it took, which another
-    /// thread finishes, or ended without serving it: it is on none.
+    /// thread finishes, or ended without serving it: it is on none. A
+    /// timeout exception injected as the request ended, which nothing
+    /// raised, is withdrawn, or the thread's next request would have it.
+    /// Called attached to the interpreter.
     pub fn request_off_thread(&self, id: u64) {
         if let Some(info) = self
             .active
@@ -1389,6 +1392,20 @@ impl Shared {
             .expect("active requests poisoned")
             .get_mut(&id)
         {
+            if info.timed_out
+                && let Some(thread) = info.thread
+            {
+                // SAFETY: called on the request's own thread, attached; a
+                // null exception withdraws a pending one.
+
+                unsafe {
+                    ffi::PyThreadState_SetAsyncExc(
+                        thread as std::os::raw::c_long,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+
             info.thread = None;
             info.native = None;
             info.on_thread = None;
