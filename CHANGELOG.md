@@ -9,6 +9,174 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a49 (2026-12-25)
+
+### Added
+
+- Added each request's phase, application thread, wait for a worker, status,
+  time to the response head, bytes sent, mount and route to
+  `muructl requests --list` and to the requests in flight of `WatchRequests`,
+  and the time of the last message each way to `muructl websockets --list`.
+  Added `--detail` to both, for what only the worker knows, such as whether the
+  application is waiting for the client. ([#510](https://github.com/muruhq/muru/issues/510))
+- Added `--type`, `--app`, `--level` and `--since` to `muructl events`, and gave
+  events about workers, requests and restarts their details as fields, `data`,
+  in its `--json` output and in webhook deliveries: which worker, its pid, why,
+  how it exited, how long it ran and how many requests it served among them. ([#511](https://github.com/muruhq/muru/issues/511))
+- Added the `switch_interval` setting for applications and worker groups, and
+  `--switch-interval` to `muructl run`, `serve`, `deploy` and `app set`: Python's
+  GIL switch interval, for workers whose threads both compute and make short
+  waits. An interval the application's own code sets holds over it. ([#533](https://github.com/muruhq/muru/issues/533))
+- Added the history the dashboard's charts draw to the admin API: `GetHistory`
+  answers with the points of the last hour at one second or of the last day at
+  one minute, each value under its name, and `WatchHistory` streams each new
+  point. A development run records the history without a dashboard, as
+  `muructl serve` now does, and `muructl debug bundle` writes the history of
+  its window as `figures/history.json`. ([#560](https://github.com/muruhq/muru/issues/560))
+- Added a stream of the requests as they finish to the admin API:
+  `WatchRequests` sends a batch about every quarter of a second, each request
+  a typed record with the fields of the access log's JSON line, whether or not
+  the access log is written. It filters by application, release, worker group
+  and virtual host, samples with `one_in` and `max_per_second` and says how
+  many requests there were, and tells a reader that fell behind how many
+  records it missed instead of holding up the edge. `muructl requests --follow`
+  prints the stream, with `--json` for one object a line. ([#1407](https://github.com/muruhq/muru/issues/1407))
+- Added `thread` to the access log's JSON line: the application thread of the
+  worker that ran the request, by its number among the worker's threads, and
+  null for a request that ran on an event loop alone or that Muru answered
+  itself. ([#1408](https://github.com/muruhq/muru/issues/1408))
+- Added request filters. A `[[request_filter]]` table gives a name to some
+  requests by their path, host, method, client class, application, virtual host,
+  worker group, status, time, reason or WebSocket close, or by other filters.
+  The operator, one application's table, `muru.local.toml`, `muru.serve.toml` and
+  a project (`[[tool.muru.request_filter]]`) can each define them, and `errors`,
+  `http-errors`, `websocket-errors` and `slow` are Muru's own.
+  `muructl requests --follow` takes lists of them as `--any-of`, `--all-of` and
+  `--none-of`, applied on the server and before sampling, and `--mark` says which
+  each request matches. `--for` and `--count` end the command by itself, and
+  `muructl filters` shows what is defined and what names it.
+  `WatchRequests` of the admin API also tells of the requests in flight when it
+  is asked with `in_flight_limit`: what is new, what changed and what left since
+  the batch before. ([#1422](https://github.com/muruhq/muru/issues/1422))
+- Added `--strict` to `muructl deploy --dry-run`, `muructl apply --dry-run`
+  and `muructl daemon config check`, which makes any warning exit with 1, as
+  an error does, so that a script or a pipeline can stop at one. The last
+  line says when `--strict` alone is why. `muructl daemon config check` now
+  gives what it warns of as `warnings` in its `--json` answer. ([#1423](https://github.com/muruhq/muru/issues/1423))
+- `muructl daemon reload` and `muructl apply` now say which applications'
+  client classes a node-wide class replaced, or put back in force by being
+  taken away, and `muructl daemon config check` and `muructl apply --dry-run`
+  say it before the change. An apply no longer refuses to remove a node-wide
+  class that a worker group names when the application defines it too. ([#1424](https://github.com/muruhq/muru/issues/1424))
+- Added the events `client_class.undefined` and `client_class.resolved`, for a
+  release that takes requests and names a client class nothing defines.
+  `muructl release show` lists such a class as not defined, and a reload or an
+  apply that takes a class away warns of each release it leaves so. ([#1425](https://github.com/muruhq/muru/issues/1425))
+- Added the request filter entry `http-errors:STATUS`, wherever a list of
+  filters is taken. It matches the responses with a status of one class,
+  `http-errors:4xx` or `http-errors:5xx`, or with one status, such as
+  `http-errors:404`. ([#1438](https://github.com/muruhq/muru/issues/1438))
+- Added `keep` and `keep_per_second` to `WatchRequests`, and `--keep` and
+  `--keep-per-second` to `muructl requests --follow`: the requests that match
+  the list are sent beside a sample of the others, with a limit and a count of
+  their own. ([#1439](https://github.com/muruhq/muru/issues/1439))
+- Added to `muructl requests --list` and to the requests in flight of
+  `WatchRequests` how far a request without a response has got in its worker,
+  such as waiting for the GIL or for the event loop, how long it was at each
+  step before that, and the CPU time its application thread has used for it,
+  which is read again every second. ([#1451](https://github.com/muruhq/muru/issues/1451))
+- Added the process ID of the worker that has or had a request, beside its
+  index, to `muructl requests`, `muructl debug request`, `WatchRequests` and
+  the access log's JSON lines, so that requests of a worker and of the one
+  that replaced it can be told apart. ([#1452](https://github.com/muruhq/muru/issues/1452))
+- Added the CPU time each request used on its application thread, as `cpu_ms`
+  on the access log's JSON lines, `muructl debug request` and
+  `WatchRequests`, and in the metrics as `muru_request_cpu_seconds` and, for
+  each worker, `muru_worker_request_cpu_seconds_total`.
+  `request_cpu = false`, in the daemon's `[metrics]` table and in the tables of
+  `muructl run` and `muructl serve`, and `--no-request-cpu` turn it off. ([#1453](https://github.com/muruhq/muru/issues/1453))
+- Added metrics that add up time as it passes:
+  `muru_worker_threads_held_seconds_total` for the time requests hold a
+  worker's application threads and `muru_queue_waiting_seconds_total` for the
+  time requests wait for a slot. `muru_request_oldest_seconds` has the age of
+  the oldest request queued and running in each group, for an alert on one
+  that is stuck. ([#1454](https://github.com/muruhq/muru/issues/1454))
+
+### Changed
+
+- Renamed the `STATE` column of `muructl requests --list` to `PHASE`, which says
+  whether a request is queued, waiting for its response head or sending its body. ([#510](https://github.com/muruhq/muru/issues/510))
+- The "GIL bound" diagnosis now compares the wait for the GIL with the workers'
+  switch interval, in place of a fixed 10 ms. ([#533](https://github.com/muruhq/muru/issues/533))
+- The histograms of a worker's GIL waits, event loop lag, handoff waits and
+  garbage collection pauses, and of the edge's loop lag, have buckets at 0.25,
+  2.5, 25, 250 and 2500 ms too, so that they match those of the request metrics. ([#1406](https://github.com/muruhq/muru/issues/1406))
+- Changed what `access_log` and `access_log_exclude` take, in every table,
+  option and `MURU_SERVE_` variable: each is now a list of request filters, such
+  as `["errors", "slow:500ms"]` and `["path:/healthz"]`. `on` is `all`, `off` is
+  `none`, a path is a segment pattern with `path:` before it, and `slow`,
+  `--slow` and `MURU_SERVE_SLOW` are gone. `access_log = "errors"` is still
+  valid and no longer writes the slow requests: `["errors", "slow"]` does.
+  `muructl requests --list` shows as much of a query string as
+  `access_log_query` keeps in the access log. ([#1422](https://github.com/muruhq/muru/issues/1422))
+- Changed the request filter `errors` to leave out 404 responses, so
+  `access_log = "errors"` no longer writes them. `["errors", "http-errors:404"]`
+  has them as well, and `http-errors` still matches every 4xx and 5xx response. ([#1442](https://github.com/muruhq/muru/issues/1442))
+- Replaced the `levels` list of an `[[events.sink]]` entry with `level`, which
+  delivers events of that level and the more serious ones, as `--level` of
+  `muructl events` shows them. A file that has `levels` is refused:
+  `levels = ["warning", "error"]` becomes `level = "warning"`. ([#1448](https://github.com/muruhq/muru/issues/1448))
+- `muru_request_duration_seconds` and `muru_request_phase_seconds` have
+  buckets at 30, 60, 120 and 300 seconds after the one at 10, as do
+  `muru_request_wait_seconds` and `muru_request_cpu_seconds`. A percentile
+  above 10 seconds is now a figure on the dashboard, in a rollout's gates, in
+  named conditions and in what is said of a group's queue. ([#1455](https://github.com/muruhq/muru/issues/1455))
+
+### Removed
+
+- Removed `muructl logging access`, with the admin API's `OverrideAccessLog`,
+  the events `access_log.changed` and `access_log.reverted` and the MCP tool
+  `access_log`. `muructl requests --follow` with `--any-of`, `--none-of` and
+  `--for` shows the requests asked for without changing the log. ([#1422](https://github.com/muruhq/muru/issues/1422))
+
+### Fixed
+
+- Fixed the metrics history sometimes giving two points for one second and
+  none for the next, when a reading was taken late. ([#1389](https://github.com/muruhq/muru/issues/1389))
+- Fixed following a log that is written fast, as `muructl logs --access
+  --follow` and `TailLogs` do: the daemon no longer falls further and further
+  behind while holding a core and growing by gigabytes. A follower more than
+  16 MiB behind the end of the file now moves to its last lines and says how
+  many bytes it skipped, in `skipped_bytes` of a `LogLine` with no line, which
+  `muructl logs` prints on standard error. ([#1413](https://github.com/muruhq/muru/issues/1413))
+- Fixed `muructl deploy --dry-run` leaving out warnings the deploy gives: a
+  limit that a cap lowers and a place that a snapshot leaves out were listed
+  among the plan's other lines, and applied files that declare the
+  application and do not have the release were not mentioned. ([#1426](https://github.com/muruhq/muru/issues/1426))
+- Fixed `muructl apply`, its `--dry-run` and `muructl deployment diff` saying
+  nothing of a limit that a release they add asks for and a cap lowers: it is
+  a warning, as in `muructl deploy`. A deploy's dry run now counts the caps
+  that `muru.deploy.toml` changes, where it held the release to the ones
+  before. ([#1428](https://github.com/muruhq/muru/issues/1428))
+- Fixed `muructl doctor store` reporting a fault for a client class, a rate
+  limit or a condition that the daemon's file or a project defines. ([#1433](https://github.com/muruhq/muru/issues/1433))
+- Fixed `muructl requests --follow` and `WatchRequests` losing the requests of a
+  busy server, without counting them, when a quarter of a second of them came to
+  more than 4 MiB. A batch is now sent as soon as it is full. ([#1435](https://github.com/muruhq/muru/issues/1435))
+- A rotated log's `.zst` or `.gz` archive appears under that name only once it is
+  complete. It was there while it was still being written, so a reader could take
+  a truncated file. ([#1436](https://github.com/muruhq/muru/issues/1436))
+- Fixed `muructl release show` and `muructl processes` leaving out a worker
+  that is being replaced or scaled in while it finishes its requests. ([#1452](https://github.com/muruhq/muru/issues/1452))
+- A request handed from ASGI to WSGI that ends just as its soft timeout is
+  reached no longer leaves the timeout to the next request on its thread. ([#1456](https://github.com/muruhq/muru/issues/1456))
+
+### Security
+
+- A compressed log archive keeps the log's mode and owner. It took the daemon's,
+  so the archive of a log that others could not read could be readable by them. ([#1444](https://github.com/muruhq/muru/issues/1444))
+
+
 ## 0.1.0a48 (2026-12-17)
 
 ### Changed
