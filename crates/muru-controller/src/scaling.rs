@@ -354,7 +354,7 @@ impl WorkerSignals {
             loop_lag_p95_ms: p95_ms(&loop_lag),
             handoff_queue_wait_p95_ms: p95_ms(&handoff_wait),
             gc_share: mean(&gc),
-            gc_freed_per_young: (young.0 > 0).then(|| young.1 as f64 / young.0 as f64),
+            gc_freed_per_young: (young.0 > 0).then_some(young.1 as f64 / young.0 as f64),
             throttled_share: None,
             edge_lag_p95_ms: None,
         }
