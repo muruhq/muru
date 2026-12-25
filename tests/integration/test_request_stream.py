@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support import grpc_client
 from support import server as support
 from support.daemon import SHOP, Daemon, daemon, start_daemon
 from test_history import exported
@@ -339,7 +340,6 @@ class InFlight:
     from what each batch says changed."""
 
     def __init__(self, descriptor_set: Path, socket: Path, **fields: object) -> None:
-        import grpc
         from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
         files = descriptor_pb2.FileDescriptorSet.FromString(descriptor_set.read_bytes())
@@ -354,7 +354,7 @@ class InFlight:
             )
 
         request = message("WatchRequestsRequest")
-        self.channel = grpc.insecure_channel(
+        self.channel = grpc_client.start().insecure_channel(
             f"unix:{socket}", options=[("grpc.default_authority", "localhost")]
         )
         self.batches = self.channel.unary_stream(

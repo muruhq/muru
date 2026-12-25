@@ -29,6 +29,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from support import grpc_client
 from support import server as support
 from support.daemon import start_daemon
 
@@ -36,7 +37,7 @@ from support.daemon import start_daemon
 # gRPC mounts are unavailable. Anywhere else under CI it must be there.
 
 try:
-    import grpc
+    grpc = grpc_client.start()
     import grpc_tools  # noqa: F401  (the tests generate their stubs with it)
 except ImportError:
     if os.environ.get("CI") and not support.free_threaded_build():

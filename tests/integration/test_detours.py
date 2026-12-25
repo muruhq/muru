@@ -23,7 +23,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from support import http2
+from support import grpc_client, http2
 from support import instances as instances_support
 from support import server as support
 from support.daemon import Daemon, start_daemon
@@ -114,7 +114,7 @@ def generate(project: Path) -> tuple[ModuleType, ModuleType] | None:
     """The greeter's stubs, and a gRPC mount for them, where grpcio is installed."""
 
     try:
-        import grpc  # noqa: F401
+        grpc_client.start()
         import grpc_tools  # noqa: F401
     except ImportError:
         if os.environ.get("CI") and not support.free_threaded_build():
@@ -380,9 +380,8 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
         assert echoed.split() == [seen["instance"], "over-h2"]
 
         if stubs is not None:
-            import grpc
-
             pb, rpc = stubs
+            grpc = grpc_client.start()
 
             with grpc.insecure_channel(f"127.0.0.1:{daemon.port}") as channel:
                 reply = rpc.GreeterStub(channel).SayHello(
