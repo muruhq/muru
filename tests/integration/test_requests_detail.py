@@ -394,12 +394,63 @@ def test_the_cpu_time_says_whether_a_request_computes_or_waits(detail: Detail) -
     assert computed >= 2700 and waited < 100
 
 
+def figure(detail: Detail, family: str, label: str) -> float:
+    """A metric of the project's one group."""
+
+    start = f'muru_{family}{{app="detail",release="r1",group="default",{label}}} '
+    found: list[float] = []
+
+    def is_there() -> bool:
+        lines = run_metrics(detail.server).splitlines()
+        found.extend(float(line.split()[-1]) for line in lines if line.startswith(start))
+        return bool(found)
+
+    # A worker first reports up to a second after it starts.
+
+    wait_for(is_there)
+    return found[0]
+
+
+def test_the_time_held_and_waited_is_counted_as_it_passes(detail: Detail) -> None:
+    def figures() -> list[float]:
+        return [
+            figure(detail, "worker_threads_held_seconds_total", 'worker="0"'),
+            figure(detail, "queue_waiting_seconds_total", 'side="threads"'),
+            figure(detail, "request_oldest_seconds", 'state="running"'),
+            figure(detail, "request_oldest_seconds", 'state="queued"'),
+        ]
+
+    held, waited, running, queued = figures()
+    assert (running, queued) == (0, 0)
+
+    # Both threads held, and two requests that wait for either.
+
+    for target in ("/a?seconds=3", "/b?seconds=3"):
+        detail.send(target)
+        detail.once(target, lambda row: row.state == "running")
+
+    for target in ("/c?seconds=0", "/d?seconds=0"):
+        detail.send(target)
+
+    def passing() -> bool:
+        now = figures()
+        return now[0] - held > 1 and now[1] - waited > 1 and now[2] > 0.5 and now[3] > 0.5
+
+    wait_for(passing)
+    assert not {"/a?seconds=3", "/b?seconds=3"} & set(detail.finishing.targets())
+    detail.settle()
+
+    # Three seconds on each thread, and nearly as long for each that
+    # waited.
+
+    wait_for(lambda: figures()[0] - held >= 5.9 and figures()[2:] == [0, 0])
+    assert 4 < figures()[1] - waited < 20
+    assert figure(detail, "queue_waiting_seconds_total", 'side="loop"') == 0
+
+
 def test_a_worker_counts_what_its_requests_use_as_they_use_it(detail: Detail) -> None:
     def used() -> float:
-        labels = 'app="detail",release="r1",group="default",worker="0"'
-        family = f"muru_worker_request_cpu_seconds_total{{{labels}}} "
-        lines = run_metrics(detail.server).splitlines()
-        return float(next(line for line in lines if line.startswith(family)).split()[-1])
+        return figure(detail, "worker_request_cpu_seconds_total", 'worker="0"')
 
     before = used()
     detail.send("/compute?seconds=3.1")
@@ -551,6 +602,7 @@ def test_a_run_that_does_not_measure_cpu_time_gives_none(tmp_path: Path) -> None
         told = run.once("/compute?seconds=1", lambda row: row.stage == "handler")
         assert told.HasField("thread") and not told.HasField("cpu_ms"), told
         assert run.record("/compute?seconds=1")["cpu_ms"] is None
+        assert figure(run, "worker_threads_held_seconds_total", 'worker="0"') > 0
         assert "muru_request_cpu_seconds_count" not in run_metrics(run.server)
     finally:
         run.stop()

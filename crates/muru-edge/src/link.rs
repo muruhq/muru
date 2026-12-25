@@ -43,6 +43,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use crate::access::{AccessLog, Record};
 use crate::body::{Cut, Encoded, Undeclared};
 use crate::errors::{self, Negotiation, Problem};
+use crate::metrics::GroupTallies;
 use crate::routing::{RedirectFlags, Sendfile};
 use crate::{BoxError, Limits, ResponseBody, close_after, request_head};
 
@@ -891,6 +892,11 @@ pub const SIDE_THREADS: &str = "threads";
 /// The name of a worker's event loop side, as the metrics label it.
 pub const SIDE_LOOP: &str = "loop";
 
+/// The name of a worker's event loop side or its thread side.
+fn side_name(on_loop: bool) -> &'static str {
+    if on_loop { SIDE_LOOP } else { SIDE_THREADS }
+}
+
 /// Of the slots and busy slots of each side, the busier side's: the one
 /// with the larger share of its slots busy, and the first of two that
 /// are level. A group is as busy as its busier side, which is the one
@@ -974,6 +980,8 @@ pub struct LinkPool {
     /// Where the connections it opens to its workers are counted
     /// (section 11.1), for a pool that is a named group's.
     connects: Option<Arc<crate::metrics::ConnectTally>>,
+    /// Where the waits for a slot of them are, likewise.
+    queue: Option<Arc<crate::metrics::QueueTally>>,
 }
 
 /// One request's place in the queue for a slot, given back when it gets
@@ -1025,17 +1033,18 @@ impl LinkPool {
     /// unreachable rather than failing the pool: one stopped worker must
     /// not keep a snapshot from being applied for everything else.
     pub async fn connect(sockets: &[PathBuf], kept: &Kept) -> anyhow::Result<Self> {
-        Self::connect_counted(sockets, kept, None).await
+        Self::connect_counted(sockets, kept, GroupTallies::default()).await
     }
 
     /// As `connect`, for the pool of a group: the connections it opens,
-    /// these first ones and those its requests open later, are counted
-    /// in `connects` (section 11.1).
+    /// these first ones and those its requests open later, and the waits
+    /// for a slot are counted in `tallies` (section 11.1).
     pub async fn connect_counted(
         sockets: &[PathBuf],
         kept: &Kept,
-        connects: Option<Arc<crate::metrics::ConnectTally>>,
+        tallies: GroupTallies,
     ) -> anyhow::Result<Self> {
+        let GroupTallies { connects, queue } = tallies;
         let mut workers: Vec<Arc<WorkerSlots>> = Vec::with_capacity(sockets.len());
         let mut unreachable = Vec::new();
 
@@ -1061,6 +1070,19 @@ impl LinkPool {
             workers.push(worker);
         }
 
+        // A side the workers have is in the metrics before any request
+        // waits for it.
+
+        if let Some(queue) = &queue {
+            for worker in &workers {
+                for on_loop in [false, true] {
+                    if worker.slots(on_loop) > 0 {
+                        queue.has(side_name(on_loop));
+                    }
+                }
+            }
+        }
+
         // Every worker of a release registers the same methods.
 
         let grpc = workers
@@ -1078,6 +1100,7 @@ impl LinkPool {
             wake: None,
             connected: true,
             connects,
+            queue,
         })
     }
 
@@ -1148,13 +1171,17 @@ impl LinkPool {
             wake: None,
             connected: false,
             connects: None,
+            queue: None,
         }
     }
 
     /// Section 7.4: a pool with no workers for a group scaled to zero: a
     /// request waits for the group to be woken, until its queue timeout.
     pub fn waking(key: crate::wake::Key) -> Self {
+        let (app, release, group) = &key;
+
         Self {
+            queue: Some(crate::metrics::QUEUES.tally(app, release, group)),
             wake: Some(key),
             ..Self::empty()
         }
@@ -1217,7 +1244,12 @@ impl LinkPool {
 
             self.waiting.fetch_add(1, Ordering::Relaxed);
             let waiting = Waiting(&self.waiting);
+            let queued = self
+                .queue
+                .as_ref()
+                .map(|queue| queue.wait(queue.only_side()));
             let pool = crate::wake::wakes().wait(key).await?;
+            drop(queued);
             drop(waiting);
             let mut lease = Box::pin(pool.acquire_avoiding(mount, None, upgrade, opening)).await?;
             lease.woken.get_or_insert(pool);
@@ -1262,20 +1294,27 @@ impl LinkPool {
                 .filter(|index| *index != chosen && !tried.contains(index))
                 .collect();
 
-            let (best, permit, borrowed) = if others.is_empty() {
-                let (permit, borrowed) = self.workers[chosen].take(mount, upgrade).await?;
-                (chosen, permit, borrowed)
-            } else {
-                tokio::select! {
-                    biased;
-                    taken = self.workers[chosen].take(mount, upgrade) => {
-                        let (permit, borrowed) = taken?;
-                        (chosen, permit, borrowed)
-                    }
-                    taken = self.first_slot(mount, upgrade, &others) => taken?,
+            // The last branch is polled once the others have found no slot
+            // free, so the time is counted for a request that waits, and
+            // one that does not costs nothing.
+
+            let mut queued = None;
+            let side = side_name(self.workers[chosen].on_loop(mount));
+
+            let (best, permit, borrowed) = tokio::select! {
+                biased;
+                taken = self.workers[chosen].take(mount, upgrade) => {
+                    let (permit, borrowed) = taken?;
+                    (chosen, permit, borrowed)
                 }
+                taken = self.first_slot(mount, upgrade, &others), if !others.is_empty() => taken?,
+                never = async {
+                    queued = self.queue.as_ref().map(|queue| queue.wait(side));
+                    std::future::pending::<std::convert::Infallible>().await
+                } => match never {},
             };
 
+            drop(queued);
             drop(waiting);
             let worker = &self.workers[best];
 
@@ -5839,6 +5878,15 @@ mod tests {
         assert!(!is_event_stream(&pb::ResponseHead::default()));
     }
 
+    /// How many requests the pool's tally has waiting for a thread, and how
+    /// long all have.
+    fn queued(pool: &LinkPool) -> (u32, std::time::Duration) {
+        pool.queue
+            .as_ref()
+            .expect("a tally")
+            .counted(super::SIDE_THREADS)
+    }
+
     /// A pool of two workers of one thread each, both of them busy, with
     /// the requests holding them, worker 0's first.
     async fn two_busy_workers(dir: &Path) -> (Arc<LinkPool>, Vec<super::Lease>) {
@@ -5854,13 +5902,23 @@ mod tests {
             fake_worker_saying(path, hello.clone());
         }
 
-        let pool = Arc::new(LinkPool::connect(&paths, &Kept::default()).await.unwrap());
+        let tallies = crate::metrics::GroupTallies {
+            connects: None,
+            queue: Some(Arc::default()),
+        };
+        let kept = Kept::default();
+        let pool = LinkPool::connect_counted(&paths, &kept, tallies);
+        let pool = Arc::new(pool.await.unwrap());
         let mut held = vec![
             pool.acquire("").await.unwrap(),
             pool.acquire("").await.unwrap(),
         ];
         held.sort_by_key(|lease| lease.worker);
         assert_eq!((held[0].worker, held[1].worker), (0, 1));
+
+        // Neither had to wait, so none of their time is counted.
+
+        assert_eq!(queued(&pool), (0, std::time::Duration::ZERO));
 
         (pool, held)
     }
@@ -5884,12 +5942,22 @@ mod tests {
                 tokio::task::yield_now().await;
             }
 
+            // Issue 1454: it is counted while it waits, and what it has
+            // waited stays counted once it does not.
+
+            while queued(&pool).0 < 1 {
+                tokio::task::yield_now().await;
+            }
+
             let position = held.iter().position(|lease| lease.worker == freed);
             drop(held.remove(position.unwrap()));
             let lease = tokio::time::timeout(within, waiting).await;
             let lease = lease.unwrap().unwrap();
             assert_eq!(lease.worker, freed);
             assert_eq!(pool.waiting(), 0);
+            let (waiting, waited) = queued(&pool);
+            assert_eq!(waiting, 0);
+            assert!(waited > std::time::Duration::ZERO);
             held.push(lease);
         }
     }
@@ -6169,7 +6237,10 @@ mod tests {
         let pool = LinkPool::connect_counted(
             std::slice::from_ref(&path),
             &Kept::default(),
-            Some(Arc::clone(&connects)),
+            crate::metrics::GroupTallies {
+                connects: Some(Arc::clone(&connects)),
+                queue: None,
+            },
         )
         .await
         .unwrap();

@@ -223,8 +223,17 @@ pub fn signal_samples(
         ));
     }
 
-    // Issue 1453: of that, what requests have used on its application
-    // threads.
+    // Issue 1454: how long requests have held its application threads.
+
+    if let Some(held_us) = worker.threads_held_us {
+        samples.push(Sample::new(
+            "muru_worker_threads_held_seconds_total",
+            &labels,
+            held_us as f64 / 1e6,
+        ));
+    }
+
+    // Issue 1453: of its CPU time, what requests have used on them.
 
     if let Some(cpu_us) = worker.request_cpu_us {
         samples.push(Sample::new(

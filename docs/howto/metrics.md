@@ -66,6 +66,8 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_handoffs_total` | counter | app, release, group, to | requests the worker [handed](handoff.md) from WSGI to ASGI (`to` is `asgi`) or from ASGI to WSGI (`wsgi`); such a request is marked `handoff` in the [access log](logging.md) |
 | `muru_auth_requests_total` | counter | result | [authentication sub-requests](auth-subrequests.md) by result: `allowed`, `cached`, `denied` or `unavailable` |
 | `muru_queue_depth` | gauge | app, release, group | requests waiting for a slot |
+| `muru_queue_waiting_seconds_total` | counter | app, release, group, side | the [time requests have waited](#how-busy-the-workers-are) for a slot, added up over the requests as it passes, by the side their mount runs on: `threads` or the event `loop`; the wait for a group [scaled to zero](scaling.md) that has not run since the edge started has no `side` |
+| `muru_request_oldest_seconds` | gauge | app, release, group, state | the age of the [oldest request](#how-busy-the-workers-are) in flight, for those `queued` for a slot and those `running`; an open WebSocket is not among them; 0 when there is none |
 | `muru_slots_busy` | gauge | app, release, group, side | requests and open WebSockets held on the workers' `threads` or their event `loop`; above `muru_slots_total` while requests [handed across](handoff.md#how-handoffs-are-counted) are over the side's bound |
 | `muru_slots_held_open` | gauge | app, release, group, side | of the busy slots of the event `loop`, those held by connections that stay open: accepted WebSockets and event streams; the [autoscaler](scaling.md#scaling-an-asgi-group) in spare mode leaves them out until the slots are nearly all taken |
 | `muru_slots_total` | gauge | app, release, group, side | slots across the workers: `threads`, or the event `loop`'s concurrency |
@@ -86,6 +88,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_worker_sync_threads_busy` | gauge | app, release, group, worker, pool | threads running synchronous code for an [ASGI](asgi.md) worker's event loop when it last reported, by the [pool they belong to](asgi.md#one-event-loop-per-worker): `loop`, `anyio` or `asgiref`; absent for a worker without an event loop |
 | `muru_worker_sync_threads` | gauge | app, release, group, worker, pool | threads in that pool, so `muru_worker_sync_threads_busy` equal to it means every new call there waits for one |
 | `muru_worker_cpu_seconds_total` | counter | app, release, group, worker | CPU time a worker has used, user and system, as it last reported; a worker reports each second |
+| `muru_worker_threads_held_seconds_total` | counter | app, release, group, worker | the time requests have [held the worker's application threads](#how-busy-the-workers-are), added up over the threads as it passes, as it last reported; 0 for a worker with no application threads |
 | `muru_worker_request_cpu_seconds_total` | counter | app, release, group, worker | the part of that time [used by requests](#the-cpu-time-of-requests) on the worker's application threads, as it last reported; 0 for a worker with no application threads |
 | `muru_worker_memory_bytes` | gauge | app, release, group, worker, measure | a worker's memory as `rss`, `pss` or `uss`, measured every `check_interval` of its [memory policy](memory.md) |
 | `muru_gil_wait_seconds` | histogram | app, release, group, worker | how long a worker's threads waited for the GIL when they had work to run, in buckets from 0.1 ms to 5 s, cumulative since the worker started and reported with its memory; absent until the worker has waited at all, so a free-threaded worker never reports it |
@@ -521,6 +524,65 @@ rate(muru_cgroup_cpu_throttled_periods_total[5m])
 Above a few percent, raise the
 [container's CPU limit](containers.md#a-cpu-quota-that-stops-the-container).
 More workers under the same quota use it up sooner.
+
+## How busy the workers are
+
+`muru_slots_busy` and `muru_queue_depth` are readings of one moment, and
+what happens between two scrapes is not in them. Two counters add up the
+time itself, as it passes, so nothing is missed and a request that has not
+finished is in them:
+
+- The rate of `muru_worker_threads_held_seconds_total` is the average number
+  of application threads that requests held. Divided by the threads there
+  are, it is the share of them in use over the time asked for:
+
+  ```
+  sum by (app, release, group) (rate(muru_worker_threads_held_seconds_total[5m]))
+    / sum by (app, release, group) (muru_slots_total{side="threads"})
+  ```
+
+- The rate of `muru_queue_waiting_seconds_total` is the average number of
+  requests that waited for a slot:
+
+  ```
+  sum by (app, release, group) (rate(muru_queue_waiting_seconds_total[5m]))
+  ```
+
+The [CPU time of the requests](#the-cpu-time-of-requests) over the time they
+held threads says what the threads were doing. Near 1, they computed, and
+more processes help. Near 0, they waited, for a database or another
+service, and more threads help:
+
+```
+sum by (app, release, group) (rate(muru_worker_request_cpu_seconds_total[5m]))
+  / sum by (app, release, group) (rate(muru_worker_threads_held_seconds_total[5m]))
+```
+
+The requests of an event loop share one thread, so the time they are open
+does not say how busy it is and is in neither figure. For a group with an
+event loop, read [`muru_capacity_utilization`](#saturation-for-an-autoscaler)
+and the `loop` phase.
+
+`muru_request_oldest_seconds` shows a request that is stuck, which no
+histogram does until it finishes. A Prometheus alerting rule for one that has
+run for more than five minutes:
+
+```yaml
+groups:
+  - name: muru
+    rules:
+      - alert: MuruRequestRunningTooLong
+        expr: max by (app, release, group) (muru_request_oldest_seconds{state="running"}) > 300
+        labels:
+          severity: warning
+        annotations:
+          summary: "A request of {{ $labels.app }} has run for {{ $value | humanizeDuration }}"
+```
+
+[`muructl requests --list`](debugging.md) then says which request it is. The
+age counts from the request's arrival, its wait for a slot included. An
+event stream is a request that runs for as long as its client stays, so
+give a group that serves them a rule of its own, or leave it out.
 
 ## Saturation for an autoscaler
 

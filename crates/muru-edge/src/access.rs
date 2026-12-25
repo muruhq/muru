@@ -1118,6 +1118,15 @@ pub struct Finished {
     pub answers: Answers,
 }
 
+/// The ages of a group's oldest requests in flight, zero for none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Oldest {
+    /// Of those that wait for a worker.
+    pub queued: Duration,
+    /// Of those a worker or a managed server has.
+    pub running: Duration,
+}
+
 /// How many finished requests a watcher of them may be behind.
 pub(crate) const FINISHED_CAPACITY: usize = 8192;
 
@@ -1867,6 +1876,44 @@ impl AccessLog {
             .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.age));
         requests
+    }
+
+    /// How long the oldest request in flight of each group has been there
+    /// (section 11.1), of those that wait for a worker and of those that
+    /// run. An accepted WebSocket is no request in flight, and one with no
+    /// application, which the edge answers or sends on itself, is left out.
+    pub(crate) fn oldest(&self) -> BTreeMap<(String, String, String), Oldest> {
+        let now = Instant::now();
+        let live = self.live_since(now, Duration::ZERO);
+        let mut groups: BTreeMap<(&str, &str, &str), Oldest> = BTreeMap::new();
+
+        for (_, request) in &live {
+            if request.app().is_empty() {
+                continue;
+            }
+
+            let key = (
+                request.app(),
+                request.release(),
+                request.texts.get(Text::Group),
+            );
+            let oldest = groups.entry(key).or_default();
+
+            let slot = if request.progress().running {
+                &mut oldest.running
+            } else {
+                &mut oldest.queued
+            };
+            *slot = (*slot).max(request.age(now));
+        }
+
+        groups
+            .into_iter()
+            .map(|((app, release, group), oldest)| {
+                let key = (app.to_owned(), release.to_owned(), group.to_owned());
+                (key, oldest)
+            })
+            .collect()
     }
 
     /// The requests that have been in flight for `least` by `now`, each

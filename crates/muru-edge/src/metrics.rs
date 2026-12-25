@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use muru_proto::edge::v1 as pb;
 
-use crate::access::{ClientTimes, Phases, Record, Waits};
+use crate::access::{AccessLog, ClientTimes, Phases, Record, Waits};
 use crate::routing::Routing;
 
 /// One sample: a metric name, its labels in order, and its value.
@@ -316,6 +316,18 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_queue_waiting_seconds_total",
+        kind: Kind::Counter,
+        help: "Time requests have spent waiting for a worker slot, added up over the requests as it passes, by the side they wait for: threads, or the event loop.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_request_oldest_seconds",
+        kind: Kind::Gauge,
+        help: "The age of the oldest request in flight, by state: queued for a worker slot, or running. An open WebSocket is not among them. 0 when there is none.",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_slots_busy",
         kind: Kind::Gauge,
         help: "Worker slots holding a request, by side: threads, or the event loop.",
@@ -433,6 +445,12 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_worker_cpu_seconds_total",
         kind: Kind::Counter,
         help: "CPU time a worker has used, user and system, as it last reported.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_worker_threads_held_seconds_total",
+        kind: Kind::Counter,
+        help: "Time requests have held a worker's application threads, added up over the threads as it passes, as it last reported.",
         modes: Modes::All,
     },
     Family {
@@ -1831,6 +1849,224 @@ impl Connects {
     }
 }
 
+/// The time requests have waited for a slot of one group's workers, by
+/// the side they waited for, added up over the requests as it passes.
+#[derive(Debug, Default)]
+pub struct QueueTally {
+    sides: Mutex<BTreeMap<&'static str, Queue>>,
+}
+
+/// The requests that wait for one side now, and what all have waited
+/// until `since`.
+#[derive(Debug, Default)]
+struct Queue {
+    waited: Duration,
+    waiting: u32,
+    since: Option<Instant>,
+}
+
+impl Queue {
+    /// What the requests have waited by `now`, those that wait still
+    /// included.
+    fn by(&self, now: Instant) -> Duration {
+        let since = self.since.unwrap_or(now);
+        self.waited + now.saturating_duration_since(since) * self.waiting
+    }
+
+    /// As many requests as `waiting` wait from `now` on.
+    fn change(&mut self, now: Instant, waiting: u32) {
+        self.waited = self.by(now);
+        self.since = Some(now);
+        self.waiting = waiting;
+    }
+}
+
+impl QueueTally {
+    fn sides(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, Queue>> {
+        self.sides.lock().expect("queue poisoned")
+    }
+
+    /// The group's workers have this side, so it has a series though no
+    /// request has waited for it.
+    pub fn has(&self, side: &'static str) {
+        self.sides().entry(side).or_default();
+    }
+
+    /// The side a request for a group with no workers waits for, which
+    /// is known when those it had before had one side. Empty otherwise.
+    pub fn only_side(&self) -> &'static str {
+        let sides = self.sides();
+        let mut known = sides.keys().filter(|side| !side.is_empty());
+
+        match (known.next(), known.next()) {
+            (Some(side), None) => side,
+            _ => "",
+        }
+    }
+
+    /// A request waits for the side from now until what is returned is
+    /// dropped.
+    pub fn wait(self: &Arc<Self>, side: &'static str) -> Queued {
+        let now = Instant::now();
+        let mut sides = self.sides();
+        let queue = sides.entry(side).or_default();
+        queue.change(now, queue.waiting + 1);
+
+        Queued {
+            tally: Arc::clone(self),
+            side,
+        }
+    }
+
+    /// How many requests wait for the side now, and how long all that
+    /// have waited for it did.
+    #[cfg(test)]
+    pub fn counted(&self, side: &'static str) -> (u32, Duration) {
+        self.sides()
+            .get(side)
+            .map(|queue| (queue.waiting, queue.by(Instant::now())))
+            .unwrap_or_default()
+    }
+
+    /// `muru_queue_waiting_seconds_total` for each side.
+    fn samples(&self, labels: &[(String, String)], into: &mut Vec<Sample>) {
+        let now = Instant::now();
+
+        for (side, queue) in self.sides().iter() {
+            let mut with_side = labels.to_vec();
+            with_side.push(("side".to_owned(), (*side).to_owned()));
+            into.push(Sample {
+                name: "muru_queue_waiting_seconds_total".to_owned(),
+                labels: with_side,
+                value: queue.by(now).as_secs_f64(),
+            });
+        }
+    }
+}
+
+/// A request's wait for a slot, counted in its group's tally until this
+/// is dropped.
+#[derive(Debug)]
+pub struct Queued {
+    tally: Arc<QueueTally>,
+    side: &'static str,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let mut sides = self.tally.sides();
+
+        if let Some(queue) = sides.get_mut(self.side) {
+            queue.change(now, queue.waiting.saturating_sub(1));
+        }
+    }
+}
+
+/// Section 11.1: the waits for a slot, by group, kept here for the
+/// reason `CONNECTS` is.
+pub static QUEUES: Queues = Queues {
+    groups: Mutex::new(BTreeMap::new()),
+};
+
+/// Each group's tally of the waits for a slot of its workers.
+pub struct Queues {
+    groups: Mutex<BTreeMap<GroupKey, Arc<QueueTally>>>,
+}
+
+impl Queues {
+    /// The tally of a group, made the first time it is asked for.
+    pub fn tally(&self, app: &str, release: &str, group: &str) -> Arc<QueueTally> {
+        let key = (app.to_owned(), release.to_owned(), group.to_owned());
+        Arc::clone(
+            self.groups
+                .lock()
+                .expect("queues poisoned")
+                .entry(key)
+                .or_default(),
+        )
+    }
+
+    /// `muru_queue_waiting_seconds_total` for every group there has
+    /// been.
+    fn samples(&self) -> Vec<Sample> {
+        let groups = self.groups.lock().expect("queues poisoned");
+        let mut samples = Vec::new();
+
+        for ((app, release, group), tally) in groups.iter() {
+            let labels = [
+                ("app".to_owned(), app.clone()),
+                ("release".to_owned(), release.clone()),
+                ("group".to_owned(), group.clone()),
+            ];
+            tally.samples(&labels, &mut samples);
+        }
+
+        samples
+    }
+}
+
+/// Where the pool of a group counts what it does (section 11.1); nowhere
+/// for a pool that is no named group's.
+#[derive(Debug, Clone, Default)]
+pub struct GroupTallies {
+    /// The connections it opens to its workers.
+    pub connects: Option<Arc<ConnectTally>>,
+    /// The waits for a slot of them.
+    pub queue: Option<Arc<QueueTally>>,
+}
+
+impl GroupTallies {
+    /// Those of a group, which live as long as the edge.
+    pub fn of(app: &str, release: &str, group: &str) -> Self {
+        Self {
+            connects: Some(CONNECTS.tally(app, release, group)),
+            queue: Some(QUEUES.tally(app, release, group)),
+        }
+    }
+}
+
+/// `muru_request_oldest_seconds` for each group of the routing, and for
+/// each other that has a request in flight, as a release does that no
+/// longer takes new ones.
+fn oldest_samples(log: &AccessLog, routing: &Routing) -> Vec<Sample> {
+    let mut oldest = log.oldest();
+
+    for pools in routing.app_pools() {
+        let (app, release) = pools.labels();
+
+        let groups = if pools.server().is_some() {
+            vec![crate::upstream::GROUP.to_owned()]
+        } else {
+            pools.pools().into_iter().map(|(group, _)| group).collect()
+        };
+
+        for group in groups {
+            oldest
+                .entry((app.to_owned(), release.to_owned(), group))
+                .or_default();
+        }
+    }
+
+    oldest
+        .iter()
+        .flat_map(|((app, release, group), oldest)| {
+            [("queued", oldest.queued), ("running", oldest.running)].map(|(state, age)| {
+                Sample::new(
+                    "muru_request_oldest_seconds",
+                    &[
+                        ("app", app.as_str()),
+                        ("release", release.as_str()),
+                        ("group", group.as_str()),
+                        ("state", state),
+                    ],
+                    age.as_secs_f64(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// How many seconds of samples `muru_capacity_utilization` averages.
 const UTILIZATION_WINDOW: usize = 30;
 
@@ -1938,6 +2174,7 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     let mut samples = UTILIZATION.samples();
     samples.extend(crate::health::HEALTH.samples());
     samples.extend(CONNECTS.samples());
+    samples.extend(QUEUES.samples());
 
     for pools in routing.app_pools() {
         let (app, release) = pools.labels();
@@ -2050,12 +2287,13 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
 /// run's metrics, its one-second loop and its dashboard's history all
 /// take the set from here, so none of them leaves a part out.
 pub fn edge_samples(
-    metrics: &Metrics,
+    log: &AccessLog,
     routing: &Routing,
     connections: &crate::ConnectionCounts,
 ) -> Vec<Sample> {
-    let mut samples = metrics.samples();
+    let mut samples = log.metrics().samples();
     samples.extend(pool_samples(routing));
+    samples.extend(oldest_samples(log, routing));
     samples.extend(connections.samples());
     samples
 }
@@ -2076,8 +2314,8 @@ pub fn exported(mode: Mode, samples: impl IntoIterator<Item = Sample>) -> Vec<Sa
 }
 
 /// Fold samples from several sources into one set: counters and gauges
-/// with the same name and labels are summed, and the snapshot version
-/// is the highest reported.
+/// with the same name and labels are summed, and of the snapshot version
+/// and the age of the oldest request it is the highest reported.
 pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
     let mut folded: Vec<Sample> = Vec::new();
 
@@ -2086,7 +2324,12 @@ pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
             .iter_mut()
             .find(|seen| seen.name == sample.name && seen.labels == sample.labels)
         {
-            Some(seen) if sample.name == "muru_snapshot_version" => {
+            Some(seen)
+                if matches!(
+                    sample.name.as_str(),
+                    "muru_snapshot_version" | "muru_request_oldest_seconds"
+                ) =>
+            {
                 seen.value = seen.value.max(sample.value);
             }
             Some(seen) => seen.value += sample.value,
@@ -2640,6 +2883,65 @@ mod tests {
         // No request of the group waited for an event loop.
 
         assert!(!text.contains("muru_request_loop_held_seconds_"), "{text}");
+    }
+
+    /// Issue 1454: the total grows while requests wait, by as many
+    /// seconds a second as there are of them.
+    #[test]
+    fn the_time_waited_adds_up_over_the_requests_as_it_passes() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut queue = Queue::default();
+        assert_eq!(queue.by(at(5)), Duration::ZERO);
+
+        // One waits from 10 s to 14 s, and another from 12 s to 20 s.
+
+        queue.change(at(10), 1);
+        assert_eq!(queue.by(at(11)), Duration::from_secs(1));
+        queue.change(at(12), 2);
+        assert_eq!(queue.by(at(13)), Duration::from_secs(4));
+        queue.change(at(14), 1);
+        queue.change(at(20), 0);
+        assert_eq!(queue.by(at(100)), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn a_wait_is_counted_for_its_side_until_it_is_dropped() {
+        let tally = Arc::new(QueueTally::default());
+        assert_eq!(tally.only_side(), "");
+        tally.has("threads");
+        assert_eq!(tally.only_side(), "threads");
+
+        let first = tally.wait("loop");
+        let second = tally.wait("loop");
+        assert_eq!(tally.sides()["loop"].waiting, 2);
+        drop(first);
+        assert_eq!(tally.sides()["loop"].waiting, 1);
+        drop(second);
+        assert_eq!(tally.sides()["loop"].waiting, 0);
+        assert_eq!(tally.sides()["threads"].waiting, 0);
+
+        // With two sides there is no saying which a group with no workers
+        // is to run a request on.
+
+        assert_eq!(tally.only_side(), "");
+        let mut samples = Vec::new();
+        tally.samples(&[], &mut samples);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[1].value, 0.0);
+    }
+
+    #[test]
+    fn the_oldest_request_is_the_highest_reported_and_not_the_sum() {
+        let oldest = |seconds| {
+            Sample::new(
+                "muru_request_oldest_seconds",
+                &[("state", "running")],
+                seconds,
+            )
+        };
+        let folded = aggregate([oldest(3.0), oldest(8.0), oldest(1.0)]);
+        assert_eq!(folded, [oldest(8.0)]);
     }
 
     /// Issue 1453: only a request that was on an application thread has a

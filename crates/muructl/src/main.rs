@@ -7178,8 +7178,7 @@ async fn run_with(
             loop {
                 ticks.tick().await;
                 let routing = pools.current();
-                let samples =
-                    muru_edge::metrics::edge_samples(access_log.metrics(), &routing, &connections);
+                let samples = muru_edge::metrics::edge_samples(&access_log, &routing, &connections);
                 processes.observe(&samples);
 
                 // Section 10.7: a point of history a second, from the

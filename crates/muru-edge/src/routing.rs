@@ -1049,9 +1049,9 @@ impl AppPools {
         kept: &crate::link::Kept,
     ) -> anyhow::Result<Self> {
         // Section 11.1: the connections each group's pool opens are
-        // counted under the group.
+        // counted under the group, and so are the waits for its slots.
 
-        let counted = |group: &str| Some(crate::metrics::CONNECTS.tally(app, release, group));
+        let counted = |group: &str| crate::metrics::GroupTallies::of(app, release, group);
         let default =
             Arc::new(LinkPool::connect_counted(default, kept, counted(DEFAULT_GROUP)).await?);
         let mut connected = Vec::new();
