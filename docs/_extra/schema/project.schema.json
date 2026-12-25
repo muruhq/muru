@@ -1697,6 +1697,11 @@
           },
           "type": "array"
         },
+        "request_cpu": {
+          "default": true,
+          "description": "Whether the CPU time of each request on an application thread is measured; `false` is `--no-request-cpu`. Not used by a detour, whose requests the daemon's edge asks for.",
+          "type": "boolean"
+        },
         "services": {
           "default": true,
           "description": "Start the project's services that start automatically beside the application.",
@@ -2140,6 +2145,11 @@
           "$ref": "#/$defs/Count",
           "default": "auto",
           "description": "Worker processes, or `auto` for the container's CPU limit, else the CPU count."
+        },
+        "request_cpu": {
+          "default": true,
+          "description": "Whether the CPU time of each request on an application thread is measured.",
+          "type": "boolean"
         },
         "services": {
           "description": "Which of the project's services run in the container: `all`, `none`, or their names.",

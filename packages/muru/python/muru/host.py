@@ -3281,7 +3281,6 @@ class Host:
                     "state": self.worker_state(state),
                 }
                 for state in sorted(self.states.values(), key=lambda state: state.index)
-                if not state.replaced
             ],
         }
 
@@ -4486,6 +4485,8 @@ class Host:
                         "loop_lag_us",
                         "handoff_wait",
                         "handoff_wait_us",
+                        "threads_held_us",
+                        "request_cpu_us",
                         "loop_waiting",
                         "loop_waiting_max",
                         "gc",
@@ -5961,6 +5962,14 @@ class Host:
             self.adopt_orphans(index, pid)
             if self.stopping:
                 continue
+
+            # Issue 1452: one that was replaced or scaled in is listed
+            # until here, though the edge routes to it no longer, so the
+            # supervisor hears that it has gone. The version stays, since
+            # the routing does.
+
+            if gone is not None and gone.replaced:
+                self.send_workers()
 
             # Issue 511: the fields of whichever event says it has gone.
 

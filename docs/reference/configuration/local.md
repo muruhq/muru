@@ -141,6 +141,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `reload_dirs` | array of strings |  | Directories watched, relative to the project; the project when empty. |
 | `reload_exclude` | array of strings |  | Patterns that never trigger a reload. |
 | `reload_include` | array of strings |  | Patterns watched besides `**/*.py`. |
+| `request_cpu` | boolean | `true` | Whether the CPU time of each request on an application thread is measured; `false` is `--no-request-cpu`. Not used by a detour, whose requests the daemon's edge asks for. |
 | `services` | boolean | `true` | Start the project's services that start automatically beside the application. |
 | `timestamps` | boolean | `false` | Whether every line on the terminal carries the full UTC time. |
 | `tls_cert` | string |  | A certificate chain to serve, relative to the project, with `tls_key`; or `"certs:NAME"`, an entry of the certificate store in the user state directory, alone. Not used by a detour. |

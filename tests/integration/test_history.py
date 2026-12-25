@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support import grpc_client
 from support import server as support
 from test_serve import start as start_serve
 
@@ -33,7 +34,6 @@ class Admin:
     messages made from the descriptor set `muructl proto export` writes."""
 
     def __init__(self, descriptor_set: Path, socket: Path) -> None:
-        import grpc
         from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
         files = descriptor_pb2.FileDescriptorSet.FromString(descriptor_set.read_bytes())
@@ -47,7 +47,7 @@ class Admin:
                 pool.FindMessageTypeByName(f"muru.admin.v1.{name}")
             )
 
-        self.channel = grpc.insecure_channel(
+        self.channel = grpc_client.start().insecure_channel(
             f"unix:{socket}", options=[("grpc.default_authority", "localhost")]
         )
         self.get_request = message("GetHistoryRequest")

@@ -703,7 +703,7 @@ which the edge measures for every request.
 The 95th percentiles here and in `QUEUE-P95` come from histograms, so
 each is the upper bound of the bucket the percentile fell in: `under
 250 ms` means between the bucket below and 250 ms, and `over 5 s` (for
-the queue, `over 10 s`) means past the largest bucket. `IDLE` is in
+the queue, `over 300 s`) means past the largest bucket. `IDLE` is in
 worker equivalents, to two decimal places.
 
 The `diagnosis` line names what holds the group back and what to change

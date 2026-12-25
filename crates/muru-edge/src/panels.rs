@@ -735,6 +735,10 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
         spans.push(request);
     }
 
+    if let Some(ms) = record.cpu_ms {
+        values.push(value("CPU time of its thread", fine(ms)));
+    }
+
     match record.worker_part.as_str() {
         crate::recorder::WORKER_EXPECTED => {
             values.push(value("worker's part", "still to come"));
@@ -1355,6 +1359,11 @@ fn place(record: &admin::RequestRecord) -> admin::Panel {
             .worker
             .map_or_else(|| "-".to_owned(), |worker| worker.to_string()),
     ));
+
+    if let Some(pid) = record.worker_pid {
+        values.push(value("worker pid", pid.to_string()));
+    }
+
     if let Some(worker) = record
         .from_worker
         .as_ref()
@@ -1614,9 +1623,20 @@ mod tests {
             gil_wait_ms: Some(4.3),
             gil_waits: Some(3),
             gc_pause_ms: Some(0.0),
+            cpu_ms: Some(12.4),
             ..Default::default()
         };
         let panel = timing(&record);
+
+        assert!(
+            panel
+                .values
+                .iter()
+                .any(|value| value.name == "CPU time of its thread" && value.value == "12.4 ms"),
+            "{:?}",
+            panel.values
+        );
+
         let rows = |caption: &str| -> Vec<Vec<String>> {
             panel
                 .tables

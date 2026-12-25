@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from support import grpc_client
 from support import server as support
 from support.daemon import SHOP, Daemon, daemon, start_daemon
 from test_history import exported
@@ -136,7 +137,8 @@ def test_a_run_streams_each_request_as_it_finishes() -> None:
 
         wait_for(lambda: any(" /item/5 " in line for line in dropped.lines))
         line = next(line for line in dropped.lines if " /item/5 " in line)
-        assert " 404 GET /item/5 " in line and line.endswith(" plain-wsgi@r1 worker=" + line[-1])
+        served = f" plain-wsgi@r1 worker={record['worker']} pid={record['worker_pid']}"
+        assert " 404 GET /item/5 " in line and line.endswith(served), line
         assert not any("token" in line for line in dropped.lines)
         assert another.lines == []
 
@@ -338,7 +340,6 @@ class InFlight:
     from what each batch says changed."""
 
     def __init__(self, descriptor_set: Path, socket: Path, **fields: object) -> None:
-        import grpc
         from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
         files = descriptor_pb2.FileDescriptorSet.FromString(descriptor_set.read_bytes())
@@ -353,7 +354,7 @@ class InFlight:
             )
 
         request = message("WatchRequestsRequest")
-        self.channel = grpc.insecure_channel(
+        self.channel = grpc_client.start().insecure_channel(
             f"unix:{socket}", options=[("grpc.default_authority", "localhost")]
         )
         self.batches = self.channel.unary_stream(
@@ -500,5 +501,100 @@ def test_a_reader_keeps_the_requests_in_flight_from_what_changes(tmp_path: Path)
 
         for thread in threads:
             thread.join(timeout=20)
+
+        daemon.stop()
+
+
+def test_a_worker_and_its_replacement_are_told_apart_by_their_pids(tmp_path: Path) -> None:
+    # Issue 1452: the replacement has the index of the worker it takes the
+    # place of, which finishes its requests beside it.
+
+    pytest.importorskip("grpc")
+    daemon = start_daemon(tmp_path)
+    socket = daemon.run_dir / "admin.sock"
+    reader: InFlight | None = None
+    finished: Following | None = None
+    printed: Following | None = None
+    threads: list[threading.Thread] = []
+
+    def beside(call: Callable[[], object]) -> None:
+        thread = threading.Thread(target=call)
+        thread.start()
+        threads.append(thread)
+
+    def taken(target: str) -> Any:
+        """The request as the reader has it, once a worker has it."""
+
+        def rows() -> list[Any]:
+            assert reader is not None
+            return [row for row in list(reader.table.values()) if row.target == target]
+
+        wait_for(lambda: any(row.state == "running" for row in rows()))
+        return rows()[0]
+
+    def shown() -> dict[int, tuple[int, str]]:
+        """Each worker's index and state, by its pid."""
+
+        release = json.loads(daemon.muructl("release", "show", "shop@r1", "--json").stdout)
+        return {row["pid"]: (row["index"], row["state"]) for row in release["workers"]}
+
+    try:
+        shop = tmp_path / "shop"
+        shop.mkdir()
+        (shop / "sleeper.py").write_text(SLEEPER)
+        (shop / "pyproject.toml").write_text(
+            "[project]\nname = 'shop'\nversion = '1.0.0'\n\n[tool.muru]\n"
+            "entrypoint = 'sleeper:application'\nprocesses = 1\nthreads = 2\n"
+        )
+        daemon.deploy("shop", shop)
+        ((old, _),) = shown().items()
+        reader = InFlight(exported(tmp_path), socket, in_flight_limit=9, in_flight_min_age_ms=1)
+        finished = Following(socket, "--json")
+        printed = Following(socket)
+
+        def started() -> bool:
+            assert finished is not None and printed is not None
+            assert daemon.request("/begin").status == 200
+            return bool(finished.lines and printed.lines)
+
+        wait_for(started)
+        beside(lambda: daemon.request("/old?seconds=5"))
+        first = taken("/old?seconds=5")
+
+        # The command waits for the worker it replaces to stop.
+
+        beside(lambda: daemon.muructl("restart", "shop", "--worker", "0"))
+        wait_for(lambda: any(state == "ready" for pid, (_, state) in shown().items() if pid != old))
+        beside(lambda: daemon.request("/new?seconds=2"))
+        second = taken("/new?seconds=2")
+        assert (first.worker, second.worker) == (0, 0)
+        assert first.worker_pid == old != second.worker_pid
+        rows = shown()
+        assert {first.worker_pid, second.worker_pid} == set(rows)
+        assert [index for index, _ in rows.values()] == [0, 0]
+        listed = json.loads(daemon.muructl("requests", "--list", "--json").stdout)["requests"]
+        assert {row["target"]: row["worker_pid"] for row in listed} == {
+            row.target: row.worker_pid for row in (first, second)
+        }
+
+        # And once they have finished, each still says which it was.
+
+        targets = {row.target: row.worker_pid for row in (first, second)}
+        wait_for(lambda: set(targets) <= set(finished.targets()))
+        ended = {row["target"]: row["worker_pid"] for row in finished.records()}
+        assert {target: ended[target] for target in targets} == targets
+        wait_for(lambda: any("/old?" in line for line in printed.lines))
+        line = next(line for line in printed.lines if "/old?" in line)
+        assert line.endswith(f" worker=0 pid={old}"), line
+    finally:
+        if reader is not None:
+            reader.close()
+
+        for following in (finished, printed):
+            if following is not None:
+                following.stop()
+
+        for thread in threads:
+            thread.join(timeout=30)
 
         daemon.stop()

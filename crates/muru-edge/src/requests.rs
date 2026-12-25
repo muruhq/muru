@@ -129,6 +129,14 @@ fn message(request: LiveRequest) -> pb::InFlightRequest {
         app_ms: request.application.map(fractional),
         bytes: request.bytes,
         sent_by_edge: request.sent_by_edge,
+        stage: request.stage.to_owned(),
+        pickup_ms: request.steps.pickup.map(fractional),
+        gil_ms: request.steps.gil.map(fractional),
+        prepare_ms: request.steps.prepare.map(fractional),
+        loop_ms: request.steps.event_loop.map(fractional),
+        cpu_ms: request.cpu.map(fractional),
+        progress_at_ms: request.said_at.map(fractional),
+        worker_pid: request.worker_pid,
     }
 }
 
@@ -168,6 +176,14 @@ fn admin_request(request: pb::InFlightRequest, marked: Vec<String>) -> admin::In
         bytes: request.bytes,
         sent_by_edge: request.sent_by_edge,
         in_worker: None,
+        stage: request.stage,
+        pickup_ms: request.pickup_ms,
+        gil_ms: request.gil_ms,
+        prepare_ms: request.prepare_ms,
+        loop_ms: request.loop_ms,
+        cpu_ms: request.cpu_ms,
+        progress_at_ms: request.progress_at_ms,
+        worker_pid: request.worker_pid,
     }
 }
 

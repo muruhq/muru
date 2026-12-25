@@ -9082,7 +9082,7 @@ pub struct HostTimeouts {
 }
 
 /// The `[metrics]` table (section 11.1): where the daemon serves the
-/// Prometheus exposition.
+/// Prometheus exposition, and what it measures for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Metrics {
@@ -9090,6 +9090,12 @@ pub struct Metrics {
     /// 127.0.0.1:9464; not served when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
+    /// Whether the CPU time of each request on an application thread is
+    /// measured, for the metrics, the access log and the records of
+    /// requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub request_cpu: Option<bool>,
 }
 
 /// A declarative configuration file as `muructl apply` reads it and
@@ -9805,6 +9811,12 @@ pub struct RunSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub compression: Option<bool>,
+    /// Whether the CPU time of each request on an application thread is
+    /// measured; `false` is `--no-request-cpu`. Not used by a detour,
+    /// whose requests the daemon's edge asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub request_cpu: Option<bool>,
     /// Whether the edge inserts the development toolbar into the run's
     /// HTML pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10346,6 +10358,7 @@ impl RunSettings {
                 .or_else(|| self.access_log_query.clone()),
             dashboard: over.dashboard.clone().or_else(|| self.dashboard.clone()),
             compression: over.compression.or(self.compression),
+            request_cpu: over.request_cpu.or(self.request_cpu),
             toolbar: over.toolbar.or(self.toolbar),
             timestamps: over.timestamps.or(self.timestamps),
             tracing: over.tracing.clone().or_else(|| self.tracing.clone()),
@@ -10630,6 +10643,11 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub compression: Option<bool>,
+    /// Whether the CPU time of each request on an application thread is
+    /// measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub request_cpu: Option<bool>,
     /// Which requests the access log writes: those that match one of
     /// these request filters, such as `errors`, `slow` or `path:/api`, or
     /// `all` (the default) or `none`.

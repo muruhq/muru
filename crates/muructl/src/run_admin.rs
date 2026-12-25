@@ -557,7 +557,7 @@ impl RunProcesses {
         routing: &muru_edge::routing::Routing,
         connections: &muru_edge::ConnectionCounts,
     ) -> Vec<muru_edge::metrics::Sample> {
-        let mut samples = edge_samples(access_log.metrics(), routing, connections);
+        let mut samples = edge_samples(access_log, routing, connections);
         self.count_cores(&mut samples);
         samples
     }
@@ -2964,6 +2964,8 @@ mod tests {
             gil_wait: observed.clone(),
             loop_lag: observed.clone(),
             handoff_wait: observed.clone(),
+            threads_held_us: Some(90_000),
+            request_cpu_us: Some(60_000),
             loop_waiting: Some(0),
             loop_waiting_max: Some(2),
             gc: vec![muru_controller::host::GcGeneration {

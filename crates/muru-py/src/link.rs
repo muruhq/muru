@@ -236,10 +236,10 @@ pub fn serve(socket_path: &str, shared: Arc<Shared>, lifecycle: Lifecycle) -> Re
                 .spawn(move || gil_watch(timeout, &stop, report))?;
         }
 
-        // Section 5.5: a request that has been on its thread for a while
-        // has the edge told of it, without the interpreter.
+        // Section 5.5: the edge is told how far a request that has had no
+        // response head for a while has got, without the interpreter.
 
-        tokio::spawn(Arc::clone(&accepting).tell_threads());
+        tokio::spawn(Arc::clone(&accepting).tell_progress());
 
         // Issue 1356: a failed accept is not the end of the worker. One
         // of the listening socket itself still is.
@@ -1115,6 +1115,7 @@ fn report_thread(fd: i32, shared: &Shared, memory_interval: Duration, stop: &Ato
         // at the memory interval, which is for the costly measurement.
 
         line.push_str(&crate::signals::report_fields());
+        line.push_str(&crate::pool::thread_report_fields());
 
         line.push_str("}\n");
 
@@ -1200,7 +1201,11 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
     let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
     let mut writer = write_half;
 
-    match frame::read(&mut reader).await {
+    // Whether the edge takes PROGRESS frames is kept for the connection:
+    // while one edge takes the place of another both have requests here,
+    // and the earlier may not know the frame (issue 1451).
+
+    let progress = match frame::read(&mut reader).await {
         Ok(Some(hello)) if hello.kind == kind::HELLO => {
             let Ok(hello) = pb::Hello::decode(hello.payload) else {
                 return;
@@ -1215,10 +1220,10 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
 
             EDGE_HOLDS.store(hello.holds, Ordering::Relaxed);
             EDGE_TOTALS.store(hello.totals, Ordering::Relaxed);
-            EDGE_THREADS.store(hello.threads, Ordering::Relaxed);
+            hello.progress
         }
         _ => return,
-    }
+    };
 
     // Section 5.1: the edge acts on what HELLO declares. A worker declares
     // the threads of its shared pool when anything it serves runs on
@@ -1234,7 +1239,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
     let hello = pb::Hello {
         holds: false,
         totals: false,
-        threads: false,
+        progress: false,
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         worker_type: if default_is_asgi { "asgi" } else { "wsgi" }.to_owned(),
         slots: if shared.uses_threads() {
@@ -1254,6 +1259,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         mount_pools: shared.mount_pools(),
         websocket_mounts: shared.websocket_mounts(),
         worker: shared.worker,
+        pid: std::process::id(),
         records: true,
     };
 
@@ -1339,6 +1345,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
             head,
             uploads,
             request_end,
+            progress,
             &shared,
         )
         .await
@@ -1431,6 +1438,7 @@ async fn handle_request(
     head: pb::RequestHead,
     uploads: Vec<OwnedFd>,
     request_end: bool,
+    progress: bool,
     shared: &Arc<Shared>,
 ) -> io::Result<Option<frame::Frame>> {
     // Section 6.7: the head names the mount; an ASGI mount's request
@@ -1470,6 +1478,7 @@ async fn handle_request(
             head,
             uploads,
             request_end,
+            progress,
             shared,
             runner,
             &mount,
@@ -1490,7 +1499,7 @@ async fn handle_request(
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(8);
     let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
     let done = tokio::sync::Notify::new();
-    let (request_id, interrupt, timing) = shared.request_started(&head);
+    let (request_id, interrupt, timing) = shared.request_started(&head, progress);
     let body_interrupt = Arc::clone(&interrupt);
     shared.request_outgoing(request_id, out_tx.clone());
     let websocket = head.scope == pb::Scope::Websocket as i32;
@@ -1517,7 +1526,8 @@ async fn handle_request(
         state: None,
     };
     let worker_shared = Arc::clone(shared);
-    let job = crate::pool::Job::serving(Arc::clone(shared), request_id, move |py| {
+    let reads_cpu = timing.reads_cpu();
+    let job = crate::pool::Job::serving(Arc::clone(shared), request_id, reads_cpu, move |py| {
         if let Some(trace) = &job_trace {
             record::start_logs(py, &job_edge_id, trace);
         }
@@ -1577,9 +1587,10 @@ async fn handle_request(
                 // edge is told, and the wait for either goes on.
                 Some(Outgoing::Hold { held }) => write_hold(writer, held).await?,
 
-                // The same goes for a thread the request has been on
-                // for a while.
-                Some(Outgoing::Thread { index }) => write_thread(writer, index).await?,
+                // The same goes for how far the request has got.
+                Some(Outgoing::Progress(progress)) => {
+                    write_progress(writer, Some(&timing), &progress).await?;
+                }
                 other => {
                     first = other;
                     break;
@@ -1764,9 +1775,13 @@ impl Output {
     }
 
     /// Write a gRPC call's response, unless it has ended.
-    async fn write_grpc_response(self, writer: &mut Writer) -> io::Result<()> {
+    async fn write_grpc_response(
+        self,
+        writer: &mut Writer,
+        timing: &crate::timing::Timing,
+    ) -> io::Result<()> {
         match self {
-            Self::Open(first, rx) => write_grpc_response(first, rx, writer).await,
+            Self::Open(first, rx) => write_grpc_response(first, rx, writer, timing).await,
             Self::Ended(written) => written,
         }
     }
@@ -1783,6 +1798,7 @@ async fn handle_asgi_request(
     head: pb::RequestHead,
     uploads: Vec<OwnedFd>,
     request_end: bool,
+    progress: bool,
     shared: &Arc<Shared>,
     runner: Arc<Py<PyAny>>,
     mount: &crate::pool::Mount,
@@ -1796,7 +1812,7 @@ async fn handle_asgi_request(
     // handed to WSGI is after its WSGI response.
 
     let head = Arc::new(head);
-    let (request_id, interrupt, timing) = shared.request_started(&head);
+    let (request_id, interrupt, timing) = shared.request_started(&head, progress);
     shared.request_outgoing(request_id, out_tx.clone());
 
     // Section 11.7: when the edge asked for a record, the request's log
@@ -1830,6 +1846,7 @@ async fn handle_asgi_request(
         let head = Arc::clone(&head);
         let fds = fds.clone();
         let trace = trace.clone();
+        let timing = Arc::clone(&timing);
 
         move || {
             let Some(asgi) = &shared.asgi else {
@@ -1846,14 +1863,28 @@ async fn handle_asgi_request(
                 request_id,
                 offer,
                 trace.as_deref(),
+                &timing,
             )
         }
     });
 
-    let begun = tokio::select! {
-        biased;
-        started = &mut start => Begun::Started(started),
-        item = out_rx.recv() => Begun::Sent(item),
+    // How far the request has got is told meanwhile, since the wait for
+    // the GIL is one of the things there is to tell of (issue 1451). An
+    // edge that cannot be told has gone, which the read side finds.
+
+    let begun = loop {
+        let begun = tokio::select! {
+            biased;
+            started = &mut start => Begun::Started(started),
+            item = out_rx.recv() => Begun::Sent(item),
+        };
+
+        match begun {
+            Begun::Sent(Some(Outgoing::Progress(progress))) => {
+                let _ = write_progress(writer, Some(&timing), &progress).await;
+            }
+            begun => break begun,
+        }
     };
 
     // An abort first is the request's end whichever side sent it, as the
@@ -1897,7 +1928,7 @@ async fn handle_asgi_request(
 
     if head.scope == pb::Scope::Grpc as i32 {
         return handle_grpc(
-            reader, writer, output, shared, channel, &done, request_id, &head,
+            reader, writer, output, shared, channel, &done, request_id, &head, &timing,
         )
         .await;
     }
@@ -2126,6 +2157,7 @@ async fn handle_grpc(
     done: &tokio::sync::Notify,
     request_id: u64,
     head: &pb::RequestHead,
+    timing: &crate::timing::Timing,
 ) -> io::Result<Option<frame::Frame>> {
     let path = String::from_utf8_lossy(&head.raw_path);
     let streaming = shared
@@ -2188,7 +2220,7 @@ async fn handle_grpc(
         }
     };
     let write_side = async {
-        let result = output.write_grpc_response(writer).await;
+        let result = output.write_grpc_response(writer, timing).await;
         channel.complete();
         done.notify_one();
         result
@@ -2213,6 +2245,7 @@ async fn write_hinted(
     mut head: pb::ResponseHead,
     hint: &crate::pool::HintContext,
     path: String,
+    timing: Option<&crate::timing::Timing>,
 ) -> io::Result<()> {
     let hints = Arc::clone(&hint.hints);
     let encodings = hint.encodings.clone();
@@ -2232,14 +2265,15 @@ async fn write_hinted(
     });
 
     let Ok(opened) = opened else {
-        return frame::write(
-            writer,
-            kind::RESPONSE,
-            flag::END,
-            head.encode_to_vec().into(),
-        )
-        .await;
+        return write_ending(writer, kind::RESPONSE, head.encode_to_vec().into(), timing).await;
     };
+
+    // The last frame has a descriptor with it, so the totals go before
+    // the head.
+
+    if let Some(totals) = totals_frame(timing) {
+        writer.write_all(&totals).await?;
+    }
 
     frame::write(writer, kind::RESPONSE, 0, head.encode_to_vec().into()).await?;
 
@@ -2270,6 +2304,7 @@ async fn write_grpc_response(
     mut first: Option<Outgoing>,
     mut rx: mpsc::Receiver<Outgoing>,
     writer: &mut Writer,
+    timing: &crate::timing::Timing,
 ) -> io::Result<()> {
     loop {
         let item = match first.take() {
@@ -2331,6 +2366,9 @@ async fn write_grpc_response(
                     ..Default::default()
                 };
                 return frame::write(writer, kind::END, 0, end.encode_to_vec().into()).await;
+            }
+            Some(Outgoing::Progress(progress)) => {
+                write_progress(writer, Some(timing), &progress).await?;
             }
             Some(_) => {}
         }
@@ -2518,7 +2556,7 @@ async fn write_response_after(
                 // with the hint, which is read and dropped.
 
                 if let Some((hint, path)) = hinted {
-                    write_hinted(writer, head, hint, path).await?;
+                    write_hinted(writer, head, hint, path, timing).await?;
                     head_written = true;
                     ended = true;
                     continue;
@@ -2683,12 +2721,13 @@ async fn write_response_after(
                     write_hold(writer, held).await?;
                 }
             }
-            Some(Some(Outgoing::Thread { index })) => {
-                // Section 5.5: once there is a head the edge has the
-                // thread from it.
+            Some(Some(Outgoing::Progress(progress))) => {
+                // Section 5.5: a request on a thread is told of after its
+                // head too. Once the response has ended the connection may
+                // be another request's.
 
-                if !head_written && pending_head.is_none() && !ended {
-                    write_thread(writer, index).await?;
+                if !ended && !upgraded {
+                    write_progress(writer, timing, &progress).await?;
                 }
             }
             Some(Some(Outgoing::Continue)) => {
@@ -2774,18 +2813,21 @@ async fn write_hold(writer: &mut Writer, held: bool) -> io::Result<()> {
     frame::write(writer, kind::HOLD, 0, hold.into()).await
 }
 
-/// Whether the edge takes THREAD frames, as its HELLO said (section 5.5).
-static EDGE_THREADS: AtomicBool = AtomicBool::new(false);
+/// Tell the edge how far the request has got (section 5.5, issue 1451).
+/// The next PROGRESS frame may follow once this one is written.
+async fn write_progress(
+    writer: &mut Writer,
+    timing: Option<&crate::timing::Timing>,
+    progress: &pb::Progress,
+) -> io::Result<()> {
+    let payload = progress.encode_to_vec();
+    let written = frame::write(writer, kind::PROGRESS, 0, payload.into()).await;
 
-/// Tell the edge which application thread the request has been on for a
-/// while (section 5.5, issue 510), when the edge said it takes the frame.
-async fn write_thread(writer: &mut Writer, index: u32) -> io::Result<()> {
-    if !EDGE_THREADS.load(Ordering::Relaxed) {
-        return Ok(());
+    if let Some(timing) = timing {
+        timing.told();
     }
 
-    let thread = pb::OnThread { thread: index }.encode_to_vec();
-    frame::write(writer, kind::THREAD, 0, thread.into()).await
+    written
 }
 
 /// Tell the edge a request moved to the event loop, or to the thread

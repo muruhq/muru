@@ -621,6 +621,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         ProjectLists::default(),
         args.access_log_file.as_deref(),
         muru_edge::access::Query::Keep,
+        true,
     )?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .context("installing the SIGINT handler")?;
@@ -893,6 +894,12 @@ struct RunArgs {
     /// clients that accept br, zstd or gzip otherwise.
     #[arg(long)]
     no_compression: bool,
+
+    /// Do not measure the CPU time of each request on an application
+    /// thread, for the metrics, the access log and the records of
+    /// requests.
+    #[arg(long)]
+    no_request_cpu: bool,
 
     /// Insert the debug toolbar into the application's HTML pages: a
     /// badge for the request that produced each page, opening to its
@@ -2855,6 +2862,7 @@ fn access_log_config(
     project: ProjectLists,
     file: Option<&Path>,
     query: muru_edge::access::Query,
+    request_cpu: bool,
 ) -> anyhow::Result<muru_edge::access::Config> {
     use muru_edge::access::{Config, Destination, Node};
 
@@ -2886,6 +2894,7 @@ fn access_log_config(
             include: listed_include,
             exclude: listed_exclude,
             query,
+            no_request_cpu: !request_cpu,
             ..Node::default()
         },
     })
@@ -2927,6 +2936,8 @@ struct Serving {
     /// The dashboard's address, off, or none for the default.
     dashboard: Option<String>,
     compression: bool,
+    /// Whether the CPU time of requests is measured.
+    request_cpu: bool,
     /// Whether the edge inserts the toolbar into HTML pages, in
     /// development mode only.
     toolbar: bool,
@@ -3085,6 +3096,7 @@ impl Serving {
                 .clone()
                 .or_else(|| settings.dashboard.clone()),
             compression: !args.no_compression && settings.compression != Some(false),
+            request_cpu: !args.no_request_cpu && settings.request_cpu != Some(false),
             toolbar: !args.public
                 && !args.no_toolbar
                 && (args.toolbar || settings.toolbar == Some(true)),
@@ -5960,6 +5972,7 @@ async fn run_with(
         resolved.serving.project_lists,
         access_log_file.as_deref(),
         resolved.serving.access_log_query,
+        resolved.serving.request_cpu,
     )?;
     let timeouts = worker_timeouts(&args.timeouts, resolved.timeouts.as_ref())?;
     let requests_budget = timeouts.shutdown + timeouts.websocket_drain_grace;
@@ -7165,8 +7178,7 @@ async fn run_with(
             loop {
                 ticks.tick().await;
                 let routing = pools.current();
-                let samples =
-                    muru_edge::metrics::edge_samples(access_log.metrics(), &routing, &connections);
+                let samples = muru_edge::metrics::edge_samples(&access_log, &routing, &connections);
                 processes.observe(&samples);
 
                 // Section 10.7: a point of history a second, from the
@@ -8717,6 +8729,7 @@ mod tests {
                 running: worker.is_some(),
                 kind: "wsgi".to_owned(),
                 worker,
+                worker_pid: worker.map(|_| 4321),
                 side: muru_edge::access::Side::Threads,
                 mount: "default".to_owned(),
                 route: "/".to_owned(),
@@ -8728,6 +8741,10 @@ mod tests {
                 application: None,
                 bytes: 0,
                 sent_by_edge: false,
+                stage: "",
+                steps: muru_edge::access::Steps::default(),
+                cpu: None,
+                said_at: None,
             };
         let requests = [
             live("A", "default", Some(1)),

@@ -1541,7 +1541,6 @@ dependencies = [
  "http-body-util",
  "hyper-rustls",
  "hyper-util",
- "muru-config",
  "ring",
  "serde",
  "serde_json",

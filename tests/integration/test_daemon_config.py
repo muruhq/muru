@@ -38,6 +38,16 @@ def test_the_daemons_file_is_changed_checked_and_reloaded(tmp_path: Path) -> Non
         assert written.startswith("# how it listens\n[[listener]]"), written
         assert 'max_body_size = "50MB"' in written, written
 
+        # One key of a table the edge has, the other of which is read at
+        # start (issue 1453).
+
+        unmeasured = config("set", "metrics.request_cpu", "false")
+        assert unmeasured.returncode == 0, unmeasured.stderr
+        assert "changed [metrics] request_cpu (the edge has it)" in unmeasured.stdout, (
+            unmeasured.stdout
+        )
+        assert "changed and is read at start" not in unmeasured.stdout, unmeasured.stdout
+
         # A setting read only at start is written, and the reload says
         # the daemon keeps what it started with.
 

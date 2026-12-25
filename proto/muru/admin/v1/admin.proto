@@ -725,7 +725,7 @@ message RequestBatch {
   uint64 finished = 8;              // the requests of the interval counted before any_of, all_of and none_of, which matched counts after
   repeated MarkCount marked = 9;    // how many of the matched requests each entry of mark matches, in the order given
   repeated UnresolvedFilter unresolved = 10; // the entries that name a filter which is not defined now
-  repeated InFlightRequest in_flight = 11; // with in_flight_limit set, the requests in flight that are new to the reader and those that changed since it was told of them, each whole, in the order they arrived. A worker taking it, the thread it is on becoming known or changing, and its response head arriving are changes; an age and the bytes sent are not. A reader keeps them by request_id, and takes in_flight_left out before it puts these in
+  repeated InFlightRequest in_flight = 11; // with in_flight_limit set, the requests in flight that are new to the reader and those that changed since it was told of them, each whole, in the order they arrived. A worker taking it, the thread it is on becoming known or changing, a change of its stage, a new reading of its CPU time, and its response head arriving are changes; an age and the bytes sent are not. A reader keeps them by request_id, and takes in_flight_left out before it puts these in
   repeated InFlightLeft in_flight_left = 12; // those the reader was told of that are to be taken out
   uint32 in_flight_waiting = 13;    // how many more there are to tell of, which later batches have
   uint32 in_flight_min_age_ms = 14; // the age in force; 0 without in_flight_limit
@@ -810,6 +810,8 @@ message FinishedRequest {
   optional double send_blocked_ms = 47;  // and the client keeping the response from being sent
   repeated string marked = 48;      // the entries of the call's mark that the request matches, as they were written
   bool kept = 49;                   // it matches an entry of the call's keep, so it was not sampled with the others
+  optional uint32 worker_pid = 50;  // the process ID of that worker, which tells it from the one that had its index before, or has it still while it finishes its requests. The system can use a process ID again, so for an earlier request it is read with the time, the release, the group and the index. Absent when no worker served it, and for a worker that does not say
+  optional double cpu_ms = 51;      // the CPU time, user and system, its application thread used for it, from taking it until the end of the response. For a request whose worker was killed, or that ended before its response, the last its worker said, if anything. Threads and processes the application starts are not counted. Absent for a request that was on no application thread, where the CPU time of requests is not measured, and for a worker that does not say
 }
 
 // How a WebSocket ended.
@@ -877,6 +879,8 @@ message RequestRecord {
   optional double gc_pause_ms = 48; // the garbage collections that ran while it was in flight
   optional double loop_held_ms = 49;  // ASGI: its waits for the event loop, at its start and at each wake
   optional double edge_lag_ms = 50;   // the latest the edge's own heartbeat woke while the request was served; absent when it did not wake in that time
+  optional uint32 worker_pid = 51;  // the process ID of that worker; absent when no worker served it, and for a worker that does not say
+  optional double cpu_ms = 52;      // the CPU time, user and system, its application thread used for it, from taking it until the end of the response; absent for a request that was on no application thread, where the CPU time of requests is not measured, and for a worker that does not say
 }
 
 // Evidence of a timeout or a killed worker (issue 706), as the event
@@ -1100,6 +1104,14 @@ message InFlightRequest {
   uint64 bytes = 26;                // bytes of the response's body sent so far. Like an age it is not a change WatchRequests tells of
   bool sent_by_edge = 27;           // the edge sends the body from a file the application handed it
   InWorker in_worker = 28;          // from ListRequests with detail: what its worker says of it; absent when the worker did not answer or no longer has it
+  string stage = 29;                    // where in its worker it has got to, by the names of the request phases: pickup, gil, prepare, loop or handler, which says that the application has started. Its worker says once the request has had no response head for 200 ms, and with the head; empty until then
+  optional double pickup_ms = 30;       // its wait for a thread of the worker to start it, as in the access record, as are the next three. Each is absent, which is not 0, until the step is over, and for a request that does not go through it
+  optional double gil_ms = 31;          // that thread's wait for the GIL
+  optional double prepare_ms = 32;      // building the environ or scope
+  optional double loop_ms = 33;         // its wait for the event loop to first run its task
+  optional double cpu_ms = 34;          // the CPU time, user and system, its application thread had used for it at progress_at_ms: a new reading comes while it is on the thread, at 500 ms, at 1 s and every second from then. Threads and processes the application starts are not counted. Absent for a request that has been on no thread, where the CPU time of requests is not measured, and until its worker has said
+  optional double progress_at_ms = 35;  // when its worker last said how far it had got, from when the worker received it; absent until it has
+  optional uint32 worker_pid = 36;         // the process ID of that worker, which tells it from the one that had its index before, or has it still while it finishes its requests. The system can use a process ID again, so for an earlier request it is read with the time, the release, the group and the index. Absent, which is not 0, while the request is queued, when no worker has it, and for a worker that does not say
 }
 
 // What a worker says of a request it has, which it answers without the

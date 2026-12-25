@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use muru_common::filters::{
     Answers, Defined, Entry, Levels, List, Listed, Own, PathOf, Reach, Set, Tried,
 };
+use muru_proto::worker::v1 as worker;
 
 use crate::metrics::{Metrics, SocketKey};
 
@@ -137,7 +138,8 @@ impl Query {
     }
 }
 
-/// The node's choice of which records are written and how.
+/// The node's choice of which records are written and how, and of what
+/// is measured for them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Node {
     /// The records written are those that match an entry of this list;
@@ -149,6 +151,10 @@ pub struct Node {
     pub format: Format,
     /// What records keep of the query string.
     pub query: Query,
+    /// Workers are asked not to read the CPU time of requests (section
+    /// 11.1, issue 1453), which takes a thread three readings of its
+    /// clock for each.
+    pub no_request_cpu: bool,
 }
 
 /// The entries of a list that was checked where it was written, with
@@ -171,6 +177,7 @@ impl Node {
             exclude: listed(&message.exclude, Reach::Operator, PathOf::Client),
             format: Format::parse(&message.format).unwrap_or_default(),
             query: Query::parse(&message.query).unwrap_or_default(),
+            no_request_cpu: message.no_request_cpu,
         }
     }
 
@@ -181,6 +188,7 @@ impl Node {
             exclude: Listed::texts(&self.exclude),
             format: self.format.as_str().to_owned(),
             query: self.query.as_str().to_owned(),
+            no_request_cpu: self.no_request_cpu,
         }
     }
 }
@@ -540,13 +548,7 @@ impl Phases {
     /// head's crossing from the worker's reading of the monotonic clock
     /// as it produced the head and the edge's, `received_mono_ns`, as it
     /// decoded it.
-    pub fn take_worker(
-        &mut self,
-        head: &muru_proto::worker::v1::ResponseHead,
-        received_mono_ns: u64,
-    ) {
-        let micros = |stretch: Option<u64>| stretch.map(Duration::from_micros);
-
+    pub fn take_worker(&mut self, head: &worker::ResponseHead, received_mono_ns: u64) {
         self.transit = micros(head.transit_us);
         self.pickup = micros(head.pickup_us);
         self.gil = micros(head.gil_us);
@@ -618,9 +620,7 @@ pub struct Waits {
 
 impl Waits {
     /// Take the totals a worker sent, on an END frame or a TOTALS frame.
-    pub fn take(&mut self, end: &muru_proto::worker::v1::End) {
-        let micros = |total: Option<u64>| total.map(Duration::from_micros);
-
+    pub fn take(&mut self, end: &worker::End) {
         self.gil_wait = micros(end.gil_wait_us).or(self.gil_wait);
         self.gil_waits = end.gil_waits.or(self.gil_waits);
         self.gc_pause = micros(end.gc_pause_us).or(self.gc_pause);
@@ -705,6 +705,10 @@ pub struct Record {
     pub received: u64,
     /// The index of the worker that served the request, if one did.
     pub worker: Option<usize>,
+    /// That worker's process ID (issue 1452), which tells it from the
+    /// one it replaced, whose index it has; none for a worker of an
+    /// earlier version, which does not say.
+    pub worker_pid: Option<u32>,
     /// The application thread of that worker that ran the request, by
     /// its index among the worker's (issue 1408); none for a request no
     /// worker served or one that ran on an event loop alone.
@@ -722,6 +726,11 @@ pub struct Record {
     pub phases: Phases,
     /// What the request waited for where its worker measures a wait.
     pub waits: Waits,
+    /// The CPU time its application thread used for it (section 5.3):
+    /// what its worker said with the end of the response, or the last it
+    /// said before that for a request that did not get so far. None for a
+    /// request that was on no application thread.
+    pub cpu: Option<Duration>,
     /// The stretches that were its client's.
     pub client_times: ClientTimes,
     /// The targets the request was redirected to internally (section
@@ -989,6 +998,13 @@ impl Record {
         path_of(&self.target)
     }
 
+    /// Take what a worker sent of the whole request, on an END frame or a
+    /// TOTALS frame (section 5.3).
+    pub fn take_totals(&mut self, end: &worker::End) {
+        self.waits.take(end);
+        self.cpu = micros(end.cpu_us).or(self.cpu);
+    }
+
     /// What a request filter reads of the record.
     pub fn facts(&self) -> muru_common::filters::Facts<'_> {
         let client_path = self.path();
@@ -1065,6 +1081,9 @@ pub struct AccessLog {
     /// Whether a filter in force asks for the host of a request, kept
     /// likewise.
     hosts: AtomicBool,
+    /// Whether workers are asked not to read the CPU time of requests,
+    /// kept likewise.
+    no_cpu: AtomicBool,
     ring: Mutex<VecDeque<Record>>,
     minute: Mutex<[Bucket; MINUTE]>,
     metrics: Metrics,
@@ -1099,6 +1118,15 @@ pub struct Finished {
     pub answers: Answers,
 }
 
+/// The ages of a group's oldest requests in flight, zero for none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Oldest {
+    /// Of those that wait for a worker.
+    pub queued: Duration,
+    /// Of those a worker or a managed server has.
+    pub running: Duration,
+}
+
 /// How many finished requests a watcher of them may be behind.
 pub(crate) const FINISHED_CAPACITY: usize = 8192;
 
@@ -1118,12 +1146,19 @@ pub struct InFlight {
 impl InFlight {
     /// A worker took the request: it runs there now, on the worker's
     /// threads or on its event loop, after waiting `queue` for it.
-    pub fn dispatched(&self, worker: usize, on_loop: bool, queue: Duration) {
+    pub fn dispatched(&self, worker: usize, pid: Option<u32>, on_loop: bool, queue: Duration) {
         let kind = if on_loop { Kind::Asgi } else { Kind::Wsgi };
-        self.dispatched_as(kind, worker, on_loop, queue);
+        self.dispatched_as(kind, worker, pid, on_loop, queue);
     }
 
-    fn dispatched_as(&self, kind: Kind, worker: usize, on_loop: bool, queue: Duration) {
+    fn dispatched_as(
+        &self,
+        kind: Kind,
+        worker: usize,
+        pid: Option<u32>,
+        on_loop: bool,
+        queue: Duration,
+    ) {
         // What a worker that did not start the request had said of it is
         // forgotten.
 
@@ -1134,6 +1169,7 @@ impl InFlight {
                 queue,
             }),
             worker: Some(worker),
+            worker_pid: pid,
             side: if on_loop { Side::Loop } else { Side::Threads },
             kind,
             ..Progress::default()
@@ -1147,8 +1183,8 @@ impl InFlight {
     }
 
     /// A gRPC call a worker took.
-    pub fn grpc(&self, worker: usize, on_loop: bool, queue: Duration) {
-        self.dispatched_as(Kind::Grpc, worker, on_loop, queue);
+    pub fn grpc(&self, worker: usize, pid: Option<u32>, on_loop: bool, queue: Duration) {
+        self.dispatched_as(Kind::Grpc, worker, pid, on_loop, queue);
     }
 
     /// The request went to a managed server (section 9.9).
@@ -1162,26 +1198,57 @@ impl InFlight {
         });
     }
 
-    /// The worker says which of its application threads the request is on
-    /// (section 5.5, issue 510), by its index among them.
-    pub fn on_thread(&self, thread: u32) {
-        self.live
-            .progress
-            .lock()
-            .expect("live request poisoned")
-            .thread = Some(thread);
+    /// The worker says how far the request has got (section 5.5, issue
+    /// 1451), which replaces what it said before: one said to be on no
+    /// thread is on none.
+    pub fn progressed(&self, said: &worker::Progress) {
+        let mut progress = self.live.progress.lock().expect("live request poisoned");
+        progress.thread = said.thread;
+        progress.said = Said {
+            stage: said.stage().into(),
+            steps: Steps {
+                pickup: micros(said.pickup_us),
+                gil: micros(said.gil_us),
+                prepare: micros(said.prepare_us),
+                event_loop: micros(said.loop_us),
+            },
+            cpu: micros(said.cpu_us),
+            at: Some(Duration::from_micros(said.at_us)),
+        };
     }
 
     /// The response head arrived with `status`, `application` after the
     /// request was dispatched, and what follows is the body. A worker's
     /// head names the thread that ran the request, which is the one it is
-    /// on unless it has been handed to the event loop since.
-    pub fn responding(&self, status: u16, application: Duration, thread: Option<u32>) {
+    /// on unless it has been handed to the event loop since, and has the
+    /// steps it went through, all of them over.
+    pub fn responding(
+        &self,
+        status: u16,
+        application: Duration,
+        head: Option<&worker::ResponseHead>,
+    ) {
         let mut progress = self.live.progress.lock().expect("live request poisoned");
         progress.head = Some((status, application));
 
+        let Some(head) = head else {
+            return;
+        };
+
         if progress.side == Side::Threads {
-            progress.thread = thread.or(progress.thread);
+            progress.thread = head.thread.or(progress.thread);
+        }
+
+        // A worker of an earlier version may give no times.
+
+        if head.handler_us.is_some() {
+            progress.said.stage = Stage::Handler;
+            progress.said.steps = Steps {
+                pickup: micros(head.pickup_us),
+                gil: micros(head.gil_us),
+                prepare: micros(head.prepare_us),
+                event_loop: micros(head.loop_us),
+            };
         }
     }
 
@@ -1328,6 +1395,7 @@ pub(crate) struct Progress {
     /// When what has it took it; none while it is queued.
     dispatched: Option<Dispatched>,
     worker: Option<usize>,
+    worker_pid: Option<u32>,
     /// The application thread of the worker it is on, once the worker
     /// has said.
     thread: Option<u32>,
@@ -1338,6 +1406,84 @@ pub(crate) struct Progress {
     /// arrived; none until it has.
     head: Option<(u16, Duration)>,
     sent_by_edge: bool,
+    said: Said,
+}
+
+/// What its worker has said of how far a request has got (section 5.5):
+/// with its last PROGRESS frame, and with its response head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Said {
+    stage: Stage,
+    steps: Steps,
+    /// The CPU time its application thread had used for it.
+    cpu: Option<Duration>,
+    /// When the last frame was read, from when the worker received the
+    /// request; none until one has come. It makes each frame a change,
+    /// one with the same CPU time too: the request has used none since.
+    at: Option<Duration>,
+}
+
+/// Where in its worker a request has got to, by the names of its phases
+/// (section 11.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    /// Its worker has not said.
+    #[default]
+    Unknown,
+    Pickup,
+    Gil,
+    Prepare,
+    Loop,
+    Handler,
+}
+
+impl From<worker::progress::Stage> for Stage {
+    fn from(stage: worker::progress::Stage) -> Self {
+        use worker::progress::Stage as Said;
+
+        match stage {
+            Said::Unspecified => Self::Unknown,
+            Said::Pickup => Self::Pickup,
+            Said::Gil => Self::Gil,
+            Said::Prepare => Self::Prepare,
+            Said::Loop => Self::Loop,
+            Said::Handler => Self::Handler,
+        }
+    }
+}
+
+impl Stage {
+    /// Its name; empty when the worker has not said.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Pickup => "pickup",
+            Self::Gil => "gil",
+            Self::Prepare => "prepare",
+            Self::Loop => "loop",
+            Self::Handler => "handler",
+        }
+    }
+}
+
+/// How long a request in flight was at each step before its application
+/// started, each as in its record; none until the step is over, and for
+/// one it did not go through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Steps {
+    /// Waiting for a thread of the worker to start it.
+    pub pickup: Option<Duration>,
+    /// That thread waiting for the GIL.
+    pub gil: Option<Duration>,
+    /// Building the environ or scope.
+    pub prepare: Option<Duration>,
+    /// Waiting for the event loop to first run its task.
+    pub event_loop: Option<Duration>,
+}
+
+/// A time a worker gives in microseconds.
+fn micros(time: Option<u64>) -> Option<Duration> {
+    time.map(Duration::from_micros)
 }
 
 /// When a request in flight went to a worker or a managed server.
@@ -1409,6 +1555,8 @@ pub struct LiveRequest {
     pub kind: String,
     /// The worker that has it.
     pub worker: Option<usize>,
+    /// That worker's process ID, when it said.
+    pub worker_pid: Option<u32>,
     /// The count it is charged to.
     pub side: Side,
     /// The mount, `default` or a named mount's name; empty for a request
@@ -1434,6 +1582,16 @@ pub struct LiveRequest {
     pub bytes: u64,
     /// The edge sends the body from a file the worker handed it.
     pub sent_by_edge: bool,
+    /// Where in its worker it has got to: `pickup`, `gil`, `prepare`,
+    /// `loop` or `handler`; empty until its worker has said.
+    pub stage: &'static str,
+    /// How long it was at each step before `handler`.
+    pub steps: Steps,
+    /// The CPU time its application thread had used for it when its
+    /// worker last said how far it had got.
+    pub cpu: Option<Duration>,
+    /// When that was, from when the worker received it.
+    pub said_at: Option<Duration>,
 }
 
 impl Live {
@@ -1532,6 +1690,7 @@ impl Live {
             running: progress.running,
             kind: kind.to_owned(),
             worker: progress.worker,
+            worker_pid: progress.worker_pid,
             side: progress.side,
             mount: match progress.kind {
                 Kind::Upstream => String::new(),
@@ -1552,6 +1711,10 @@ impl Live {
             application: progress.head.map(|(_, application)| application),
             bytes: self.bytes.load(Ordering::Relaxed),
             sent_by_edge: progress.sent_by_edge,
+            stage: progress.said.stage.as_str(),
+            steps: progress.said.steps,
+            cpu: progress.said.cpu,
+            said_at: progress.said.at,
         }
     }
 }
@@ -1597,6 +1760,7 @@ impl AccessLog {
             destination: config.destination,
             agent: AtomicBool::new(config.node.format == Format::Combined),
             hosts: AtomicBool::new(false),
+            no_cpu: AtomicBool::new(config.node.no_request_cpu),
             in_force: RwLock::new(Arc::new(InForce::new(Choices::node(config.node)))),
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             minute: Mutex::new([Bucket::default(); MINUTE]),
@@ -1633,6 +1797,8 @@ impl AccessLog {
         }
 
         self.agent.store(choices.wants_agent(), Ordering::Relaxed);
+        self.no_cpu
+            .store(choices.node.no_request_cpu, Ordering::Relaxed);
         let in_force = Arc::new(InForce::new(choices));
         self.hosts
             .store(in_force.defined.asks_hosts(), Ordering::Relaxed);
@@ -1655,6 +1821,12 @@ impl AccessLog {
     /// record: only while some record is written in the combined format.
     pub fn wants_agent(&self) -> bool {
         self.agent.load(Ordering::Relaxed) && matches!(self.destination, Destination::File(_))
+    }
+
+    /// Whether workers are asked not to read the CPU time of requests
+    /// (issue 1453).
+    pub fn no_request_cpu(&self) -> bool {
+        self.no_cpu.load(Ordering::Relaxed)
     }
 
     /// The request metrics the records feed (section 11.1).
@@ -1704,6 +1876,44 @@ impl AccessLog {
             .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.age));
         requests
+    }
+
+    /// How long the oldest request in flight of each group has been there
+    /// (section 11.1), of those that wait for a worker and of those that
+    /// run. An accepted WebSocket is no request in flight, and one with no
+    /// application, which the edge answers or sends on itself, is left out.
+    pub(crate) fn oldest(&self) -> BTreeMap<(String, String, String), Oldest> {
+        let now = Instant::now();
+        let live = self.live_since(now, Duration::ZERO);
+        let mut groups: BTreeMap<(&str, &str, &str), Oldest> = BTreeMap::new();
+
+        for (_, request) in &live {
+            if request.app().is_empty() {
+                continue;
+            }
+
+            let key = (
+                request.app(),
+                request.release(),
+                request.texts.get(Text::Group),
+            );
+            let oldest = groups.entry(key).or_default();
+
+            let slot = if request.progress().running {
+                &mut oldest.running
+            } else {
+                &mut oldest.queued
+            };
+            *slot = (*slot).max(request.age(now));
+        }
+
+        groups
+            .into_iter()
+            .map(|((app, release, group), oldest)| {
+                let key = (app.to_owned(), release.to_owned(), group.to_owned());
+                (key, oldest)
+            })
+            .collect()
     }
 
     /// The requests that have been in flight for `least` by `now`, each
@@ -2314,7 +2524,7 @@ pub fn json_line(record: &Record) -> String {
     let mut line = String::with_capacity(320);
     let _ = write!(
         line,
-        "{{\"time\":\"{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z\",\"request_id\":{},\"client\":{},\"app\":{},\"release\":{},\"host\":{},\"virtual_host\":{},\"group\":{},\"mount\":{},\"method\":{},\"target\":{},\"version\":{},\"listener\":{},\"status\":{},\"reason\":{},\"bytes\":{},\"worker\":{},\"retried\":{},\"queue_ms\":{:.3},\"app_ms\":{:.3},\"total_ms\":{:.3},\"snapshot\":{},\"redirects\":[{}],\"client_class\":{},\"websocket\":{},\"handoff\":{},\"connection\":{},\"connection_requests\":{}}}",
+        "{{\"time\":\"{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z\",\"request_id\":{},\"client\":{},\"app\":{},\"release\":{},\"host\":{},\"virtual_host\":{},\"group\":{},\"mount\":{},\"method\":{},\"target\":{},\"version\":{},\"listener\":{},\"status\":{},\"reason\":{},\"bytes\":{},\"worker\":{},\"worker_pid\":{},\"retried\":{},\"queue_ms\":{:.3},\"app_ms\":{:.3},\"total_ms\":{:.3},\"snapshot\":{},\"redirects\":[{}],\"client_class\":{},\"websocket\":{},\"handoff\":{},\"connection\":{},\"connection_requests\":{}}}",
         json_string(&record.request_id),
         json_string(&record.client.to_string()),
         json_string(&record.app),
@@ -2333,6 +2543,9 @@ pub fn json_line(record: &Record) -> String {
         record
             .worker
             .map_or_else(|| "null".to_owned(), |worker| worker.to_string()),
+        record
+            .worker_pid
+            .map_or_else(|| "null".to_owned(), |pid| pid.to_string()),
         record.retried,
         millis_f64(record.queue),
         millis_f64(record.application),
@@ -2401,7 +2614,7 @@ pub fn json_line(record: &Record) -> String {
 
         let _ = write!(
             line,
-            ",\"gil_wait_ms\":{},\"gil_waits\":{},\"gc_pause_ms\":{},\"loop_held_ms\":{}}}",
+            ",\"gil_wait_ms\":{},\"gil_waits\":{},\"gc_pause_ms\":{},\"loop_held_ms\":{},\"cpu_ms\":{}}}",
             millis(record.waits.gil_wait),
             record
                 .waits
@@ -2409,6 +2622,7 @@ pub fn json_line(record: &Record) -> String {
                 .map_or_else(|| "null".to_owned(), |waits| waits.to_string()),
             millis(record.waits.gc_pause),
             millis(record.waits.loop_held),
+            millis(record.cpu),
         );
     }
 
@@ -2615,7 +2829,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_workers_stretches_cross_the_link_on_its_response_head() {
-        use muru_proto::worker::v1 as worker;
         use prost::Message as _;
 
         // What the worker writes, and what the edge reads of it.
@@ -2698,7 +2911,7 @@ pub(crate) mod tests {
                 ",\"edge_ms\":null,\"transit_ms\":null,\"pickup_ms\":null,\"gil_ms\":null,\
                  \"prepare_ms\":null,\"loop_ms\":null,\"handler_ms\":null,\"return_ms\":null,\
                  \"body_ms\":null,\"gil_wait_ms\":null,\"gil_waits\":null,\"gc_pause_ms\":null,\
-                 \"loop_held_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null,\"thread\":null}\n"
+                 \"loop_held_ms\":null,\"cpu_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null,\"thread\":null}\n"
             ),
             "{line}"
         );
@@ -2723,6 +2936,7 @@ pub(crate) mod tests {
             gc_pause: Some(Duration::ZERO),
             loop_held: None,
         };
+        served.cpu = Some(Duration::from_micros(18_200));
 
         // Issue 1293: the head took 210 ms to arrive, and the response
         // went out in one piece.
@@ -2741,7 +2955,8 @@ pub(crate) mod tests {
                 ",\"edge_ms\":0.009,\"transit_ms\":0.021,\"pickup_ms\":0.035,\"gil_ms\":4.100,\
                  \"prepare_ms\":0.012,\"loop_ms\":null,\"handler_ms\":20.000,\"return_ms\":0.030,\
                  \"body_ms\":0.250,\"gil_wait_ms\":4.300,\"gil_waits\":3,\"gc_pause_ms\":0.000,\
-                 \"loop_held_ms\":null,\"read_ms\":210.000,\"send_blocked_ms\":null,\"thread\":3}\n"
+                 \"loop_held_ms\":null,\"cpu_ms\":18.200,\"read_ms\":210.000,\
+                 \"send_blocked_ms\":null,\"thread\":3}\n"
             ),
             "{line}"
         );
@@ -2793,7 +3008,6 @@ pub(crate) mod tests {
 
     #[test]
     fn what_a_request_waited_for_crosses_the_link_with_its_end() {
-        use muru_proto::worker::v1 as worker;
         use prost::Message as _;
 
         let written = worker::End {
@@ -2801,24 +3015,28 @@ pub(crate) mod tests {
             gil_waits: Some(4),
             gc_pause_us: Some(0),
             loop_held_us: None,
+            cpu_us: Some(2_250),
             ..Default::default()
         };
         let end = worker::End::decode(written.encode_to_vec().as_slice()).expect("the end decodes");
         assert_eq!(end, written);
 
-        let mut waits = Waits::default();
-        waits.take(&end);
+        let mut served = record("shop", 200, "/", Duration::from_millis(25));
+        served.take_totals(&end);
+        let waits = served.waits;
 
         assert_eq!(waits.gil_wait, Some(Duration::from_micros(3_500)));
         assert_eq!(waits.gil_waits, Some(4));
         assert_eq!(waits.gc_pause, Some(Duration::ZERO));
         assert_eq!(waits.loop_held, None);
+        assert_eq!(served.cpu, Some(Duration::from_micros(2_250)));
 
         // An END frame from a worker that says nothing of them, after a
         // TOTALS frame that did, leaves them as they were.
 
-        waits.take(&worker::End::default());
-        assert_eq!(waits.gil_waits, Some(4));
+        served.take_totals(&worker::End::default());
+        assert_eq!(served.waits.gil_waits, Some(4));
+        assert_eq!(served.cpu, Some(Duration::from_micros(2_250)));
 
         let mut none = Waits::default();
         none.take(&worker::End::default());
@@ -2827,8 +3045,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_head_from_a_clock_that_reads_later_than_the_edges_has_no_return() {
-        use muru_proto::worker::v1 as worker;
-
         // The worker's reading is after the edge's: not the same clock,
         // as for a worker in a time namespace of its own.
 
@@ -2921,6 +3137,7 @@ pub(crate) mod tests {
             bytes: 0,
             received: 0,
             worker: Some(0),
+            worker_pid: None,
             thread: None,
             retried: false,
             queue: Duration::ZERO,
@@ -2928,6 +3145,7 @@ pub(crate) mod tests {
             total,
             phases: Phases::default(),
             waits: Default::default(),
+            cpu: None,
             client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),

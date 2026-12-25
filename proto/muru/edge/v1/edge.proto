@@ -151,6 +151,7 @@ message AccessLog {
   string query = 5;                     // keep, mask or drop the target's query string; keep when empty
   repeated string include = 6;          // a record is written when it matches one of these request filters; every one when empty
   repeated string exclude = 7;          // and none of these
+  bool no_request_cpu = 8;              // section 11.1: workers do not read the CPU time of requests, which records and metrics are then without
 }
 
 // Section 11.2: a virtual host's or an application's own choice of
@@ -819,4 +820,12 @@ message InFlightRequest {
   optional double app_ms = 24;          // from its dispatch until the response head arrived, as in the access record; absent until it has
   uint64 bytes = 25;                    // bytes of the response's body sent so far. Like an age it is not a change WatchRequests tells of
   bool sent_by_edge = 26;               // the edge sends the body from a file the application handed it
+  string stage = 27;                    // where in its worker it has got to, by the names of the request phases: pickup, gil, prepare, loop or handler, which says that the application has started. Its worker says once the request has had no response head for 200 ms, and with the head; empty until then
+  optional double pickup_ms = 28;       // its wait for a thread of the worker to start it, as in the access record, as are the next three. Each is absent, which is not 0, until the step is over, and for a request that does not go through it
+  optional double gil_ms = 29;          // that thread's wait for the GIL
+  optional double prepare_ms = 30;      // building the environ or scope
+  optional double loop_ms = 31;         // its wait for the event loop to first run its task
+  optional double cpu_ms = 32;          // the CPU time, user and system, its application thread had used for it at progress_at_ms: a new reading comes while it is on the thread, at 500 ms, at 1 s and every second from then. Threads and processes the application starts are not counted. Absent for a request that has been on no thread, and until its worker has said
+  optional double progress_at_ms = 33;  // when its worker last said how far it had got, from when the worker received it; absent until it has
+  optional uint32 worker_pid = 34;      // the process ID of that worker. Absent, which is not 0, while the request is queued, when no worker has it, and for a worker that does not say
 }

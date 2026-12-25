@@ -328,6 +328,7 @@ def test_open_websockets_are_counted_apart_from_requests() -> None:
             metrics = read("/metrics")
             assert metric(metrics, "muru_websocket_connections", 'mount="default"') == 2
             assert metric(metrics, "muru_requests_in_flight") == 0
+            assert metric(metrics, "muru_request_oldest_seconds", 'state="running"') == 0
             assert metric(metrics, "muru_requests_total", 'status="1xx"') == 2
 
             view = json.loads(read("/v1/websockets"))

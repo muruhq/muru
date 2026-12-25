@@ -223,6 +223,26 @@ pub fn signal_samples(
         ));
     }
 
+    // Issue 1454: how long requests have held its application threads.
+
+    if let Some(held_us) = worker.threads_held_us {
+        samples.push(Sample::new(
+            "muru_worker_threads_held_seconds_total",
+            &labels,
+            held_us as f64 / 1e6,
+        ));
+    }
+
+    // Issue 1453: of its CPU time, what requests have used on them.
+
+    if let Some(cpu_us) = worker.request_cpu_us {
+        samples.push(Sample::new(
+            "muru_worker_request_cpu_seconds_total",
+            &labels,
+            cpu_us as f64 / 1e6,
+        ));
+    }
+
     for (name, counts, sum_us) in [
         (
             "muru_gil_wait_seconds",
@@ -346,6 +366,13 @@ pub struct WorkerStatus {
     pub handoff_wait: Vec<u64>,
     /// The sum of those waits, in microseconds.
     pub handoff_wait_us: u64,
+    /// The time requests have held its application threads, added up
+    /// over the threads, in microseconds; none from a runtime library that
+    /// does not say.
+    pub threads_held_us: Option<u64>,
+    /// The CPU time requests have used on its application threads,
+    /// likewise (section 5.3).
+    pub request_cpu_us: Option<u64>,
     /// The requests it has scheduled on its event loop whose tasks have
     /// not started (section 7.3), for a worker with a loop.
     pub loop_waiting: Option<u64>,
@@ -654,6 +681,8 @@ impl HostMessage {
                                 loop_lag_us: worker["loop_lag_us"].as_u64().unwrap_or(0),
                                 handoff_wait: counts(&worker["handoff_wait"]),
                                 handoff_wait_us: worker["handoff_wait_us"].as_u64().unwrap_or(0),
+                                threads_held_us: worker["threads_held_us"].as_u64(),
+                                request_cpu_us: worker["request_cpu_us"].as_u64(),
                                 loop_waiting: worker["loop_waiting"].as_u64(),
                                 loop_waiting_max: worker["loop_waiting_max"].as_u64(),
                                 gc: generations(&worker["gc"]),

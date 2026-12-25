@@ -354,7 +354,7 @@ impl WorkerSignals {
             loop_lag_p95_ms: p95_ms(&loop_lag),
             handoff_queue_wait_p95_ms: p95_ms(&handoff_wait),
             gc_share: mean(&gc),
-            gc_freed_per_young: (young.0 > 0).then(|| young.1 as f64 / young.0 as f64),
+            gc_freed_per_young: (young.0 > 0).then_some(young.1 as f64 / young.0 as f64),
             throttled_share: None,
             edge_lag_p95_ms: None,
         }
@@ -3505,6 +3505,8 @@ mod tests {
             loop_lag_us: 0,
             handoff_wait: Vec::new(),
             handoff_wait_us: 0,
+            threads_held_us: None,
+            request_cpu_us: None,
             loop_waiting: None,
             loop_waiting_max: None,
             gc: Vec::new(),
@@ -3857,7 +3859,7 @@ mod tests {
         assert_eq!(describe_p95(2500.0, QUEUE_LARGEST_MS), "under 2.5 s");
         assert_eq!(describe_p95(0.5, SIGNAL_LARGEST_MS), "under 0.5 ms");
         assert_eq!(describe_p95(f64::INFINITY, SIGNAL_LARGEST_MS), "over 5 s");
-        assert_eq!(describe_p95(f64::INFINITY, QUEUE_LARGEST_MS), "over 10 s");
+        assert_eq!(describe_p95(f64::INFINITY, QUEUE_LARGEST_MS), "over 300 s");
 
         // Past the last of the signal bounds is infinity, which the
         // diagnosis still counts as over every threshold.

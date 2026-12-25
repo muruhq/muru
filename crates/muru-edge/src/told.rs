@@ -196,6 +196,9 @@ fn passing<'a>(
 mod tests {
     use std::time::Duration;
 
+    use muru_proto::worker::v1 as worker;
+    use worker::progress::Stage;
+
     use super::*;
     use crate::access::tests::record;
     use crate::access::{Choices, Config, InFlight, Node, Query, Record};
@@ -204,6 +207,28 @@ mod tests {
         Record {
             request_id: id.to_owned(),
             ..record("shop", 0, target, Duration::ZERO)
+        }
+    }
+
+    /// What a worker says of a request whose application is on a thread.
+    fn on(thread: u32) -> worker::Progress {
+        worker::Progress {
+            stage: Stage::Handler as i32,
+            thread: Some(thread),
+            pickup_us: Some(1500),
+            gil_us: Some(0),
+            prepare_us: Some(250),
+            cpu_us: Some(40),
+            at_us: 200_000,
+            ..Default::default()
+        }
+    }
+
+    /// The response head of a request that ran on a thread.
+    fn head(thread: u32) -> worker::ResponseHead {
+        worker::ResponseHead {
+            thread: Some(thread),
+            ..Default::default()
         }
     }
 
@@ -268,6 +293,7 @@ mod tests {
                     entry.thread,
                     entry.status,
                     entry.dispatched_unix_ms,
+                    entry.stage.clone(),
                 )
             };
 
@@ -322,7 +348,7 @@ mod tests {
         assert!(!changes.reset && changes.entries.is_empty() && changes.left.is_empty());
 
         let second = log.begin(&arriving("b", "/"));
-        first.dispatched(3, false, Duration::ZERO);
+        first.dispatched(3, Some(77), false, Duration::ZERO);
         let changes = watcher.next();
         assert_eq!(ids(&changes), ["a", "b"]);
         assert_eq!(changes.entries[0].state, "running");
@@ -365,20 +391,20 @@ mod tests {
             ("/", "default")
         );
 
-        live.dispatched(1, false, Duration::from_millis(1500));
+        live.dispatched(1, Some(77), false, Duration::from_millis(1500));
         let entry = watcher.next().entries.remove(0);
         assert_eq!(entry.phase, "waiting for head");
         assert_eq!((entry.queue_ms, entry.thread), (Some(1500.0), None));
         assert!(entry.dispatched_unix_ms >= Some(entry.started_unix_ms));
 
-        // Thread 0 is a thread, and told again it is not a change.
+        // Thread 0 is a thread. The same frame is not a change.
 
-        live.on_thread(0);
+        live.progressed(&on(0));
         assert_eq!(watcher.next().entries[0].thread, Some(0));
-        live.on_thread(0);
+        live.progressed(&on(0));
         assert!(watcher.next().entries.is_empty());
 
-        live.responding(206, Duration::from_millis(40), Some(0));
+        live.responding(206, Duration::from_millis(40), Some(&head(0)));
         let entry = watcher.next().entries.remove(0);
         assert_eq!(entry.phase, "sending body");
         assert_eq!((entry.status, entry.app_ms), (Some(206), Some(40.0)));
@@ -395,6 +421,84 @@ mod tests {
     }
 
     #[test]
+    fn a_watcher_is_told_of_each_stage_and_each_reading() {
+        let log = log();
+        let mut watcher = Watcher::new(&log, asking(10));
+        let live = log.begin(&arriving("a", "/"));
+        live.dispatched(0, Some(77), false, Duration::ZERO);
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!((entry.stage.as_str(), entry.progress_at_ms), ("", None));
+        assert_eq!((entry.pickup_ms, entry.cpu_ms), (None, None));
+
+        // Held at the GIL, it has the time of the step before it only.
+
+        live.progressed(&worker::Progress {
+            stage: Stage::Gil as i32,
+            gil_us: None,
+            prepare_us: None,
+            ..on(0)
+        });
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!(entry.stage, "gil");
+        assert_eq!((entry.pickup_ms, entry.gil_ms), (Some(1.5), None));
+        assert_eq!(
+            (entry.cpu_ms, entry.progress_at_ms),
+            (Some(0.04), Some(200.0))
+        );
+
+        live.progressed(&on(0));
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!((entry.stage.as_str(), entry.gil_ms), ("handler", Some(0.0)));
+        assert_eq!((entry.prepare_ms, entry.loop_ms), (Some(0.25), None));
+
+        // A later reading is told of though it is the same: the request
+        // has used no CPU time since.
+
+        let later = worker::Progress {
+            at_us: 500_000,
+            ..on(0)
+        };
+        live.progressed(&later);
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!(
+            (entry.cpu_ms, entry.progress_at_ms),
+            (Some(0.04), Some(500.0))
+        );
+
+        // One whose stage has a name of a later version has none here.
+
+        live.progressed(&worker::Progress { stage: 99, ..later });
+        assert_eq!(watcher.next().entries[0].stage, "");
+
+        // The head has the steps too, and leaves the CPU time as it was
+        // last read. A worker that gives no times leaves all of it.
+
+        live.responding(200, Duration::ZERO, Some(&head(0)));
+        assert_eq!(watcher.next().entries[0].stage, "");
+        let timed = worker::ResponseHead {
+            pickup_us: Some(3000),
+            handler_us: Some(7000),
+            ..head(0)
+        };
+        live.responding(200, Duration::ZERO, Some(&timed));
+        let entry = watcher.next().entries.remove(0);
+        assert_eq!(
+            (entry.stage.as_str(), entry.pickup_ms),
+            ("handler", Some(3.0))
+        );
+        assert_eq!((entry.gil_ms, entry.cpu_ms), (None, Some(0.04)));
+
+        // And one said to be on no thread is on none.
+
+        live.progressed(&worker::Progress {
+            thread: None,
+            ..later
+        });
+        assert_eq!(watcher.next().entries[0].thread, None);
+        assert!(watcher.agrees());
+    }
+
+    #[test]
     fn a_request_has_a_thread_only_while_it_is_on_one() {
         let log = log();
         let mut watcher = Watcher::new(&log, asking(10));
@@ -403,12 +507,12 @@ mod tests {
         // head, which names the thread it began on, does not bring it back.
 
         let live = log.begin(&arriving("a", "/"));
-        live.dispatched(0, false, Duration::ZERO);
-        live.on_thread(3);
+        live.dispatched(0, Some(77), false, Duration::ZERO);
+        live.progressed(&on(3));
         assert_eq!(watcher.next().entries[0].thread, Some(3));
         live.handed(true);
         assert_eq!(watcher.next().entries[0].thread, None);
-        live.responding(200, Duration::ZERO, Some(3));
+        live.responding(200, Duration::ZERO, Some(&head(3)));
         assert_eq!(watcher.next().entries[0].thread, None);
         drop(live);
 
@@ -416,8 +520,8 @@ mod tests {
         // before or after the handoff.
 
         let live = log.begin(&arriving("b", "/"));
-        live.dispatched(0, true, Duration::ZERO);
-        live.on_thread(2);
+        live.dispatched(0, Some(77), true, Duration::ZERO);
+        live.progressed(&on(2));
         live.handed(false);
         assert_eq!(watcher.next().entries[0].thread, Some(2));
 
@@ -428,12 +532,12 @@ mod tests {
         let entry = watcher.next().entries.remove(0);
         assert_eq!((entry.state.as_str(), entry.worker), ("queued", -1));
         assert_eq!((entry.thread, entry.queue_ms), (None, None));
-        live.dispatched(1, false, Duration::ZERO);
+        live.dispatched(1, Some(77), false, Duration::ZERO);
         assert_eq!(watcher.next().entries[0].thread, None);
 
         // A response head is the first word of a quick request's thread.
 
-        live.responding(200, Duration::ZERO, Some(0));
+        live.responding(200, Duration::ZERO, Some(&head(0)));
         assert_eq!(watcher.next().entries[0].thread, Some(0));
     }
 
@@ -451,7 +555,7 @@ mod tests {
 
         // The first of them changes, one that waits is gone unheard of.
 
-        live[0].dispatched(0, true, Duration::ZERO);
+        live[0].dispatched(0, Some(77), true, Duration::ZERO);
         live.remove(2);
         let changes = watcher.next();
         assert_eq!((ids(&changes), changes.waiting), (vec!["a", "d"], 1));
@@ -612,15 +716,15 @@ mod tests {
                     }
                     1 | 2 if !live.is_empty() => {
                         let place = next(live.len());
-                        live[place].dispatched(next(4), next(2) == 0, Duration::ZERO);
+                        live[place].dispatched(next(4), Some(77), next(2) == 0, Duration::ZERO);
                     }
                     3 if !live.is_empty() => {
                         let place = next(live.len());
 
                         match next(3) {
-                            0 => live[place].on_thread(0),
+                            0 => live[place].progressed(&on(0)),
                             1 => live[place].handed(next(2) == 0),
-                            _ => live[place].responding(200, Duration::ZERO, Some(1)),
+                            _ => live[place].responding(200, Duration::ZERO, Some(&head(1))),
                         }
                     }
                     _ => live.push(log.begin(&arriving(&format!("{round}-{step}"), "/"))),

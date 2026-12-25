@@ -1,8 +1,9 @@
 """What is told of a request in flight (design specification section 11.7,
-issue 510): the application thread it is on, which a worker tells the edge
-of once the request has been there for a while, its wait for a worker and
-how far its response is, in `WatchRequests` and `muructl requests --list`,
-and with `--detail` what only its worker knows.
+issues 510 and 1451): how far it has got in its worker, on which thread and
+with how much CPU time, which a worker tells the edge of once the request
+has gone without a response head for a while, its wait for a worker and how
+far its response is, in `WatchRequests` and `muructl requests --list`, and
+with `--detail` what only its worker knows.
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import os
+import signal
 import socket
 import struct
 import threading
@@ -21,6 +24,7 @@ from typing import Any
 import pytest
 from support import server as support
 from test_history import exported
+from test_metrics import run_metrics
 from test_request_stream import Following, InFlight, wait_for
 from test_run_admin import muructl
 
@@ -52,6 +56,11 @@ def application(environ, start_response):
         return environ["muru.wsgi_to_asgi"].handoff(looping)
     elif path == "/read":
         environ["wsgi.input"].read()
+    elif path == "/compute":
+        compute(wait)
+    elif path == "/closing":
+        start_response("200 OK", [*HEADERS, ("Content-Length", "6")])
+        return Closing(wait)
     elif path == "/stream":
         start_response("200 OK", HEADERS)
         return streamed(wait)
@@ -63,6 +72,26 @@ def application(environ, start_response):
 
     start_response("200 OK", HEADERS)
     return [str(getattr(sys, "_is_gil_enabled", lambda: True)()).encode()]
+
+
+class Closing:
+    # A response of a declared length whose close() computes.
+
+    def __init__(self, wait):
+        self.wait = wait
+
+    def __iter__(self):
+        return iter([b"closed"])
+
+    def close(self):
+        compute(self.wait)
+
+
+def compute(wait):
+    until = time.thread_time() + wait
+
+    while time.thread_time() < until:
+        pass
 
 
 def streamed(wait):
@@ -79,6 +108,8 @@ async def looping(scope, receive, send):
 
     if scope["path"].endswith("/sync"):
         await asyncio.to_thread(time.sleep, seconds(query))
+    elif scope["path"].endswith("/block"):
+        time.sleep(seconds(query))
     else:
         await asyncio.sleep(seconds(query))
 
@@ -108,7 +139,7 @@ class Detail:
     """A development run of the project, one worker of two threads, with a
     reader of the requests in flight and one of those that finish."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *options: str) -> None:
         project = tmp_path / "detail"
         project.mkdir()
         (project / "app.py").write_text(APP)
@@ -119,7 +150,7 @@ class Detail:
             workers=None,
             threads=None,
             chdir=project,
-            args=["--access-log", "none"],
+            args=["--access-log", "none", *options],
             env={"MURU_RUN_DIR": str(self.runtime)},
         )
         assert self.server.wait_for_log("admin socket"), self.server.log()
@@ -276,9 +307,163 @@ def test_a_request_on_the_event_loop_is_on_no_thread(detail: Detail) -> None:
     targets = ("/loop/wait?seconds=2", "/loop/sync?seconds=2")
     assert not any(detail.told(target).HasField("thread") for target in targets)
 
+    # Its application has started, and a loop's thread is not its own to
+    # count CPU time of.
+
+    for target in targets:
+        row = detail.told(target)
+        assert row.stage == "handler" and row.HasField("loop_ms"), row
+        assert not row.HasField("cpu_ms")
+
     for target in targets:
         assert detail.record(target)["thread"] is None
 
+    detail.settle()
+
+
+def test_the_stage_says_what_holds_a_request_up_before_its_application(detail: Detail) -> None:
+    # Behind a request that blocks the event loop, one waits for its first
+    # run there, and its time is known when that has come.
+
+    detail.send("/loop/block?seconds=1.5")
+    detail.once("/loop/block?seconds=1.5", lambda row: row.stage == "handler")
+    detail.send("/loop/behind?seconds=0.8")
+    held = detail.once("/loop/behind?seconds=0.8", lambda row: row.stage != "")
+    assert held.stage == "loop" and held.HasField("prepare_ms")
+    assert not held.HasField("loop_ms") and held.progress_at_ms >= 200
+    freed = detail.once(held.target, lambda row: row.stage == "handler")
+    assert freed.loop_ms > 200 and freed.phase == "waiting for head"
+    assert detail.record(held.target)["loop_ms"] == pytest.approx(freed.loop_ms, abs=0.01)
+    detail.settle()
+
+    # Behind one that holds the GIL, the same goes for the GIL.
+
+    if detail.server.get("/gil").body != b"True":
+        return
+
+    detail.send("/hold?seconds=1.6")
+    detail.once("/hold?seconds=1.6", lambda row: row.stage == "handler")
+    detail.send("/late?seconds=0.8")
+    held = detail.once("/late?seconds=0.8", lambda row: row.stage != "")
+    assert held.stage == "gil" and held.HasField("thread") and held.HasField("pickup_ms")
+    assert not held.HasField("gil_ms")
+    freed = detail.once(held.target, lambda row: row.stage == "handler")
+    assert freed.gil_ms > 200
+    assert detail.record(held.target)["gil_ms"] == pytest.approx(freed.gil_ms, abs=0.01)
+    detail.settle()
+
+
+def test_the_cpu_time_says_whether_a_request_computes_or_waits(detail: Detail) -> None:
+    targets = ("/compute?seconds=2.7", "/sleep?seconds=2.7")
+    readings: dict[str, list[Any]] = {target: [] for target in targets}
+
+    for target in targets:
+        detail.send(target)
+
+    def seen() -> bool:
+        for target, rows in readings.items():
+            row = detail.told(target)
+
+            if (
+                row is not None
+                and row.HasField("cpu_ms")
+                and (not rows or rows[-1].progress_at_ms != row.progress_at_ms)
+            ):
+                rows.append(row)
+
+        return all(rows and rows[-1].progress_at_ms > 1900 for rows in readings.values())
+
+    wait_for(seen)
+    detail.settle()
+
+    # Read at 200 ms, 500 ms, 1 s and 2 s, of which a batch may have
+    # passed one over.
+
+    for rows in readings.values():
+        assert len(rows) >= 3
+        assert {row.stage for row in rows} == {"handler"}
+
+    computing, waiting = ([row.cpu_ms for row in readings[target]] for target in targets)
+    assert computing == sorted(computing) and computing[-1] - computing[0] > 500
+    assert waiting[-1] < 100
+
+    # And of the whole request once it has finished, to the end of its
+    # response.
+
+    computed, waited = (detail.record(target)["cpu_ms"] for target in targets)
+    assert computed >= 2700 and waited < 100
+
+
+def figure(detail: Detail, family: str, label: str) -> float:
+    """A metric of the project's one group."""
+
+    start = f'muru_{family}{{app="detail",release="r1",group="default",{label}}} '
+    found: list[float] = []
+
+    def is_there() -> bool:
+        lines = run_metrics(detail.server).splitlines()
+        found.extend(float(line.split()[-1]) for line in lines if line.startswith(start))
+        return bool(found)
+
+    # A worker first reports up to a second after it starts.
+
+    wait_for(is_there)
+    return found[0]
+
+
+def test_the_time_held_and_waited_is_counted_as_it_passes(detail: Detail) -> None:
+    def figures() -> list[float]:
+        return [
+            figure(detail, "worker_threads_held_seconds_total", 'worker="0"'),
+            figure(detail, "queue_waiting_seconds_total", 'side="threads"'),
+            figure(detail, "request_oldest_seconds", 'state="running"'),
+            figure(detail, "request_oldest_seconds", 'state="queued"'),
+        ]
+
+    held, waited, running, queued = figures()
+    assert (running, queued) == (0, 0)
+
+    # Both threads held, and two requests that wait for either.
+
+    for target in ("/a?seconds=3", "/b?seconds=3"):
+        detail.send(target)
+        detail.once(target, lambda row: row.state == "running")
+
+    for target in ("/c?seconds=0", "/d?seconds=0"):
+        detail.send(target)
+
+    def passing() -> bool:
+        now = figures()
+        return now[0] - held > 1 and now[1] - waited > 1 and now[2] > 0.5 and now[3] > 0.5
+
+    wait_for(passing)
+    assert not {"/a?seconds=3", "/b?seconds=3"} & set(detail.finishing.targets())
+    detail.settle()
+
+    # Three seconds on each thread, and nearly as long for each that
+    # waited.
+
+    wait_for(lambda: figures()[0] - held >= 5.9 and figures()[2:] == [0, 0])
+    assert 4 < figures()[1] - waited < 20
+    assert figure(detail, "queue_waiting_seconds_total", 'side="loop"') == 0
+
+
+def test_a_worker_counts_what_its_requests_use_as_they_use_it(detail: Detail) -> None:
+    def used() -> float:
+        return figure(detail, "worker_request_cpu_seconds_total", 'worker="0"')
+
+    before = used()
+    detail.send("/compute?seconds=3.1")
+    wait_for(lambda: used() >= before + 0.5)
+    assert "/compute?seconds=3.1" not in detail.finishing.targets()
+    detail.settle()
+
+    # The response has ended by the time its close() is called, so the
+    # worker alone counts that.
+
+    detail.send("/closing?seconds=0.6")
+    assert detail.record("/closing?seconds=0.6")["cpu_ms"] < 500
+    wait_for(lambda: used() >= before + 3.7)
     detail.settle()
 
 
@@ -288,13 +473,24 @@ def test_a_handoff_takes_a_request_off_its_thread_or_puts_it_on_one(detail: Deta
     assert begun.kind == "wsgi"
     detail.once(begun.target, lambda row: row.kind == "handoff" and not row.HasField("thread"))
     time.sleep(0.4)
-    assert not detail.told(begun.target).HasField("thread")
+    looped = detail.told(begun.target)
+    assert not looped.HasField("thread") and looped.stage == "handler"
+    assert looped.HasField("loop_ms") and looped.HasField("cpu_ms")
     assert detail.record(begun.target)["thread"] == begun.thread
 
     detail.send("/loop/to-thread?seconds=1")
     taken = detail.once("/loop/to-thread?seconds=1", lambda row: row.HasField("thread"))
     assert taken.kind == "handoff" and taken.phase == "waiting for head"
     assert detail.record(taken.target)["thread"] == taken.thread
+    detail.settle()
+
+    # Each has a CPU time for its part on a thread, and a request that
+    # was on none has none.
+
+    detail.send("/loop/none")
+    assert detail.record(begun.target)["cpu_ms"] is not None
+    assert detail.record(taken.target)["cpu_ms"] is not None
+    assert detail.record("/loop/none")["cpu_ms"] is None
     detail.settle()
 
 
@@ -311,9 +507,9 @@ def test_the_listing_says_how_far_a_response_is_and_what_a_thread_waits_for(
 
     header, *rows = detail.words("requests", "--list", "--detail").splitlines()
     assert header.split() == [
-        "AGE", "PHASE", "KIND", "WORKER", "THREAD", "QUEUED", "STATUS", "HEAD", "BYTES",
-        "NATIVE", "APPLICATION", "BLOCKED", "SYNC-THREADS", "TIMEOUT", "ROUTE", "REQUEST",
-        "CLIENT", "REQUEST-ID",
+        "AGE", "PHASE", "STAGE", "KIND", "WORKER", "PID", "THREAD", "QUEUED", "CPU", "STATUS",
+        "HEAD", "BYTES", "PICKUP", "GIL", "PREPARE", "LOOP", "NATIVE", "APPLICATION", "BLOCKED",
+        "SYNC-THREADS", "TIMEOUT", "ROUTE", "REQUEST", "CLIENT", "REQUEST-ID",
     ]  # fmt: skip
     assert " sending " in rows[0] and " iteration " in rows[0]
     detail.settle()
@@ -335,7 +531,7 @@ def test_the_listing_says_how_far_a_response_is_and_what_a_thread_waits_for(
 # The frames of the worker link, and the messages of the few this speaks,
 # written by hand: a peer from before a frame is one that never says it.
 
-HELLO, REQUEST, RESPONSE, THREAD = 1, 2, 4, 17
+HELLO, REQUEST, RESPONSE, PROGRESS = 1, 2, 4, 17
 END = 1
 
 
@@ -382,22 +578,43 @@ def test_a_worker_and_an_edge_that_do_not_both_know_the_frame_work_together(
     (worker,) = detail.runtime.rglob("worker-0.sock")
     new = text(1, "1.0") + flag(15)
     old = text(1, "1.0") + flag(13) + flag(14)
-    assert frames_of(worker, new)[0] == THREAD
+    assert frames_of(worker, new)[0] == PROGRESS
 
-    # An edge that does not ask for the frame is sent none, and from here
-    # the worker says no thread to anyone, as one from before the frame
-    # does: the edge has the thread from the response head alone.
+    # An edge that does not ask for the frame is sent none, though the
+    # worker has another edge that did, as while one takes the place of
+    # the other, and that one is told all the same.
 
-    assert THREAD not in frames_of(worker, old)
+    detail.send("/beside?seconds=2")
+    assert PROGRESS not in frames_of(worker, old)
+    detail.once("/beside?seconds=2", lambda row: row.stage == "handler")
+    assert detail.record("/beside?seconds=2")["status"] == 200
+    detail.settle()
 
-    # The reader hears of the request with a batch, half a second in, and
-    # the thread would come with a later one, so the request runs for
-    # well past the sleep.
 
-    detail.send("/quiet?seconds=3")
-    running = detail.once("/quiet?seconds=3", lambda row: row.state == "running")
-    time.sleep(0.6)
-    assert not detail.told(running.target).HasField("thread")
-    assert detail.record(running.target)["status"] == 200
-    assert detail.record(running.target)["thread"] is not None
+def test_a_run_that_does_not_measure_cpu_time_gives_none(tmp_path: Path) -> None:
+    """Issue 1453: not at the end of a request, nor while it runs."""
+
+    pytest.importorskip("grpc")
+    run = Detail(tmp_path, "--no-request-cpu")
+
+    try:
+        run.send("/compute?seconds=1")
+        told = run.once("/compute?seconds=1", lambda row: row.stage == "handler")
+        assert told.HasField("thread") and not told.HasField("cpu_ms"), told
+        assert run.record("/compute?seconds=1")["cpu_ms"] is None
+        assert figure(run, "worker_threads_held_seconds_total", 'worker="0"') > 0
+        assert "muru_request_cpu_seconds_count" not in run_metrics(run.server)
+    finally:
+        run.stop()
+
+
+def test_a_request_whose_worker_is_killed_keeps_its_last_reading(detail: Detail) -> None:
+    """The last of the module, since it takes the worker."""
+
+    detail.send("/compute?seconds=30")
+    told = detail.once("/compute?seconds=30", lambda row: row.cpu_ms > 0)
+    os.kill(told.worker_pid, signal.SIGKILL)
+    record = detail.record(told.target)
+    assert record["reason"] == "worker_crashed"
+    assert record["cpu_ms"] >= told.cpu_ms - 0.001
     detail.settle()

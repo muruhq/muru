@@ -331,11 +331,12 @@ The `[logs]` table of the daemon's file: how the daemon rotates the log files it
 (config-daemon-metrics)=
 ## `[metrics]`
 
-The `[metrics]` table: where the daemon serves the Prometheus exposition.
+The `[metrics]` table: where the daemon serves the Prometheus exposition, and what it measures for it.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `listen` | string |  | The address `/metrics` is served on, an internal one such as 127.0.0.1:9464; not served when omitted. |
+| `request_cpu` | boolean | `true` | Whether the CPU time of each request on an application thread is measured, for the metrics, the access log and the records of requests. |
 
 (config-daemon-overlay-webhook)=
 ## `[overlay_webhook]`

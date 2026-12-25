@@ -4417,11 +4417,16 @@ fn request_rows(requests: &[pb::InFlightRequest], detail: bool) -> Vec<Vec<Strin
     };
 
     let mut header = vec![
-        "AGE", "PHASE", "KIND", "WORKER", "THREAD", "QUEUED", "STATUS", "HEAD", "BYTES",
+        "AGE", "PHASE", "STAGE", "KIND", "WORKER", "PID", "THREAD", "QUEUED", "CPU", "STATUS",
+        "HEAD", "BYTES",
     ];
 
     if detail {
         header.extend([
+            "PICKUP",
+            "GIL",
+            "PREPARE",
+            "LOOP",
             "NATIVE",
             "APPLICATION",
             "BLOCKED",
@@ -4456,10 +4461,13 @@ fn request_rows(requests: &[pb::InFlightRequest], detail: bool) -> Vec<Vec<Strin
                 other => other,
             }
             .to_owned(),
+            text(&request.stage),
             request.kind.clone(),
             worker_or_dash(request.worker),
+            value_or_dash(request.worker_pid),
             value_or_dash(request.thread.or_else(|| said.and_then(|said| said.thread))),
             millis(request.queue_ms),
+            millis(request.cpu_ms),
             value_or_dash(request.status),
             millis(request.app_ms),
             value_or_dash(responding.then(|| muru_edge::access::format_bytes(request.bytes))),
@@ -4467,6 +4475,10 @@ fn request_rows(requests: &[pb::InFlightRequest], detail: bool) -> Vec<Vec<Strin
 
         if detail {
             row.extend([
+                millis(request.pickup_ms),
+                millis(request.gil_ms),
+                millis(request.prepare_ms),
+                millis(request.loop_ms),
                 value_or_dash(said.and_then(|said| said.native_thread)),
                 text(said.map_or("", |said| &said.app_phase)),
                 text(said.map_or("", |said| &said.blocked_on)),
@@ -4842,6 +4854,10 @@ fn finished_line(request: &pb::FinishedRequest) -> String {
 
     if let Some(worker) = request.worker {
         line += &format!(" worker={worker}");
+    }
+
+    if let Some(pid) = request.worker_pid {
+        line += &format!(" pid={pid}");
     }
 
     if let Some(end) = &request.websocket {

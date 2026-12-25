@@ -371,6 +371,7 @@ fn message(record: &Record, query: Query, marked: Vec<String>, kept: bool) -> pb
         bytes: record.bytes,
         received: record.received,
         worker: record.worker.map(|worker| worker as u32),
+        worker_pid: record.worker_pid,
         thread: record.thread,
         retried: record.retried,
         queue_ms: record.queue.as_secs_f64() * 1000.0,
@@ -409,6 +410,7 @@ fn message(record: &Record, query: Query, marked: Vec<String>, kept: bool) -> pb
         gil_waits: record.waits.gil_waits,
         gc_pause_ms: millis(record.waits.gc_pause),
         loop_held_ms: millis(record.waits.loop_held),
+        cpu_ms: millis(record.cpu),
         read_ms: millis(record.client_times.read),
         send_blocked_ms: millis(record.client_times.send_blocked),
         marked,
@@ -874,6 +876,7 @@ mod tests {
         record.waits.gil_waits = Some(2);
         record.waits.gc_pause = time;
         record.waits.loop_held = time;
+        record.cpu = time;
         record.client_times.read = time;
         record.client_times.send_blocked = time;
 

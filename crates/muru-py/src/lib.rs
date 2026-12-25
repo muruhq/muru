@@ -7,11 +7,13 @@
 //! threads is guarded by a lock or is immutable.
 
 mod asgi;
+mod cpu;
 mod gc;
 mod handoff;
 mod link;
 mod memory;
 mod pool;
+mod progress;
 mod record;
 mod sendfile;
 mod signals;

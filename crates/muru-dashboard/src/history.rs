@@ -702,4 +702,20 @@ mod tests {
         assert_eq!(quantile(&[], 0.5), 0.0);
         assert_eq!(quantile(&[(1.0, 0.0), (f64::INFINITY, 0.0)], 0.5), 0.0);
     }
+
+    /// Issue 1455: a percentile between two of the buckets above 10
+    /// seconds, and one past the largest of an edge that has none there.
+    #[test]
+    fn a_percentile_above_ten_seconds_is_a_figure() {
+        let later = f64::INFINITY;
+        let slow = [
+            (10.0, 0.0),
+            (30.0, 0.0),
+            (60.0, 20.0),
+            (300.0, 20.0),
+            (later, 20.0),
+        ];
+        assert_eq!(quantile(&slow, 0.5), 45.0);
+        assert_eq!(quantile(&[(10.0, 0.0), (later, 20.0)], 0.5), 10.0);
+    }
 }

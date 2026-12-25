@@ -1743,9 +1743,9 @@ fn add_handoff(
 
 /// Start a request on the event loop: build its scope and channel and
 /// schedule the runner. `request` is the request's id in the shared
-/// state, and `trace` the request's record, when the edge asked for
-/// one, whose log records are kept from now. Fails when the loop is
-/// gone, which means the worker is stopping.
+/// state, `trace` its record, when the edge asked for one, whose log
+/// records are kept from now, and `timing` where its time goes. Fails
+/// when the loop is gone, which means the worker is stopping.
 #[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct part of the request
 pub fn start(
     shared: &Arc<Shared>,
@@ -1757,9 +1757,11 @@ pub fn start(
     request: u64,
     offer: Offer,
     trace: Option<&crate::record::Trace>,
+    timing: &crate::timing::Timing,
 ) -> Result<Py<Channel>, String> {
     let ready = std::time::Instant::now();
     let ready_mono_ns = muru_proto::clock::monotonic_ns();
+    timing.taken(ready_mono_ns);
 
     Python::attach(|py| {
         let waited = ready.elapsed();
@@ -1782,15 +1784,11 @@ pub fn start(
         // Section 5.3: this thread started the request, then waited for
         // the GIL.
 
-        let timing = channel.timing.clone();
-
         if let Some(trace) = &channel.trace {
             trace.gil(waited);
         }
 
-        if let Some(timing) = &timing {
-            timing.picked_up(ready_mono_ns, waited);
-        }
+        timing.picked_up(ready_mono_ns, waited);
 
         let channel = Bound::new(py, channel).map_err(|error| error.to_string())?;
         shared.request_channel(request, channel.clone().unbind());
@@ -1807,10 +1805,7 @@ pub fn start(
         // The scope is built; from here the request waits for the event
         // loop to run its task.
 
-        if let Some(timing) = &timing {
-            timing.called();
-        }
-
+        timing.scheduled();
         channel.get().on_the_loop();
 
         asgi.event_loop

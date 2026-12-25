@@ -5595,7 +5595,18 @@ impl Daemon {
                 "[[listener]] tls",
                 settings.listener_certificates != self.listener_certificates,
             ),
-            ("[logs] access_log", settings.access_log != self.access_log),
+            (
+                "[logs] access_log",
+                settings.access_log
+                    != muru_edge::access::Node {
+                        no_request_cpu: settings.access_log.no_request_cpu,
+                        ..self.access_log.clone()
+                    },
+            ),
+            (
+                "[metrics] request_cpu",
+                settings.access_log.no_request_cpu != self.access_log.no_request_cpu,
+            ),
             (
                 "[[request_filter]]",
                 settings.request_filters != self.request_filters,
