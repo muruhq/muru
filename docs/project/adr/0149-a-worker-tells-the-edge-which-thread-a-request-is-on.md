@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR 0153
 date: 2026-12-23
 ---
 

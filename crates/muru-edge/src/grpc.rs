@@ -438,9 +438,20 @@ pub(crate) async fn handle(
         // before it.
 
         let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
+        let until = deadline.unwrap_or(far);
 
-        let first =
-            tokio::time::timeout_at(deadline.unwrap_or(far).into(), frame::read(&mut reader)).await;
+        let first = loop {
+            match tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await {
+                Ok(Ok(Some(next))) if next.kind == kind::PROGRESS => {
+                    // Section 5.5: how far the call has got, which its
+                    // listing says.
+
+                    let said = pb::Progress::decode(next.payload).unwrap_or_default();
+                    recording.in_flight.progressed(&said);
+                }
+                first => break first,
+            }
+        };
 
         // The application ran until its head, its END or the deadline,
         // whichever came.
@@ -456,14 +467,11 @@ pub(crate) async fn handle(
             }
             Ok(Ok(Some(next))) if next.kind == kind::RESPONSE => {
                 replay.release();
+                let head = pb::ResponseHead::decode(next.payload).unwrap_or_default();
                 recording
                     .in_flight
-                    .responding(200, recording.record.application, None);
-                break (
-                    back,
-                    reader,
-                    pb::ResponseHead::decode(next.payload).unwrap_or_default(),
-                );
+                    .responding(200, recording.record.application, Some(&head));
+                break (back, reader, head);
             }
             Ok(Ok(Some(next))) if next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -674,7 +682,20 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
         idle_out = true;
     }
 
-    let next = tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await;
+    // How far the call has got is no sign that its response goes on, so
+    // the wait goes on over it (issue 1451).
+
+    let next = loop {
+        match tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await {
+            Ok(Ok(Some(next))) if next.kind == kind::PROGRESS => {
+                if let Some(recording) = &state.recording {
+                    let said = pb::Progress::decode(next.payload).unwrap_or_default();
+                    recording.in_flight.progressed(&said);
+                }
+            }
+            next => break next,
+        }
+    };
 
     let frame = match next {
         Ok(Ok(Some(next))) if next.kind == kind::MESSAGE => {

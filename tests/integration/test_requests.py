@@ -6,6 +6,7 @@ and listed, as `muructl websockets` does for open sockets.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -79,14 +80,14 @@ def test_requests_counts_queued_and_running_by_group_and_lists_them() -> None:
                 runtime, "requests", "--list", cwd=support.FIXTURES
             ).stdout.splitlines()
             assert listed[0].split() == [
-                "AGE", "PHASE", "KIND", "WORKER", "THREAD", "QUEUED", "STATUS", "HEAD", "BYTES",
-                "ROUTE", "REQUEST", "CLIENT", "REQUEST-ID",
+                "AGE", "PHASE", "STAGE", "KIND", "WORKER", "THREAD", "QUEUED", "CPU",
+                "STATUS", "HEAD", "BYTES", "ROUTE", "REQUEST", "CLIENT", "REQUEST-ID",
             ]  # fmt: skip
             rows = [line.split() for line in listed[1:]]
             assert [row[1] for row in rows] == ["waiting", "queued", "queued"], listed
-            assert rows[0][2:5] == ["wsgi", "0", "0"]
-            assert rows[0][5] != "-" and rows[1][2:9] == ["-"] * 7
-            assert all(row[10:12] == ["GET", "/sleep?seconds=4"] for row in rows)
+            assert rows[0][2:5] == ["handler", "wsgi", "0"] and rows[0][5] == "0"
+            assert "-" not in rows[0][5:8] and rows[1][2:11] == ["-"] * 9
+            assert all(row[12:14] == ["GET", "/sleep?seconds=4"] for row in rows)
 
             # The listing is the oldest first, by each request's arrival.
 
@@ -136,8 +137,8 @@ def test_requests_on_an_event_loop_count_against_the_loop() -> None:
         try:
             wait_for(lambda: "asgi streaming" in words("requests", "--list"))
             listed = words("requests", "--list")
-            assert "sending asgi streaming 0 - " in listed
-            assert "waiting asgi 0 - " in listed
+            assert re.search(r" sending handler asgi streaming 0 - ", listed), listed
+            assert re.search(r" waiting (-|handler) asgi 0 - ", listed), listed
             counted = words("requests")
             assert "plain-asgi@r1 default 0 - 2 " in counted, counted
         finally:

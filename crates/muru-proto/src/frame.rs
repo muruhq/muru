@@ -73,11 +73,11 @@ pub mod kind {
     /// frame carries them there (section 5.3). Sent only to an edge
     /// whose HELLO says it takes them.
     pub const TOTALS: u8 = 16;
-    /// The application thread a request that has been on it for a while
-    /// runs on (protobuf `OnThread`), worker to edge, before the response
-    /// head, which carries the thread itself (section 5.5). Sent only to
-    /// an edge whose HELLO says it takes them.
-    pub const THREAD: u8 = 17;
+    /// How far a request has got in its worker (protobuf `Progress`),
+    /// worker to edge, once it has had no response head for a while, and
+    /// again as that changes (section 5.5). Sent only to an edge whose
+    /// HELLO says it takes them.
+    pub const PROGRESS: u8 = 17;
     // Kind 10 is reserved for INFORMATIONAL (design specification
     // section 5.2).
 }

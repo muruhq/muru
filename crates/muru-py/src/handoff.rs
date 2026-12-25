@@ -481,6 +481,11 @@ impl AsgiToWsgi {
                 py, &shared, request, &app, head, &uploads, body, tx, &offer, interrupt,
             );
 
+            // The link's task finishes the request, once its response has
+            // gone, and the thread may have another by then.
+
+            shared.request_off_thread(request);
+
             // SAFETY: as above; this is the exit paired with the enter.
 
             if entered && unsafe { pyo3::ffi::PyContext_Exit(context.as_ptr()) } != 0 {

@@ -120,14 +120,9 @@ pub enum Outgoing {
         /// Held now, rather than let go.
         held: bool,
     },
-    /// The application thread the request has been on for a while, by its
-    /// index among the worker's (section 5.5, issue 510): the edge is told
-    /// with a THREAD frame, unless the response head has gone, which says
-    /// it too.
-    Thread {
-        /// The thread's index, as the access record has it.
-        index: u32,
-    },
+    /// How far the request has got (section 5.5, issue 1451): the edge is
+    /// told with a PROGRESS frame, unless its response has ended.
+    Progress(Box<pb::Progress>),
     /// The request is over: the application returned and its iterable was
     /// closed. Sent explicitly, because the `start_response` object that
     /// also holds a sender can outlive the request when a framework keeps
@@ -1214,6 +1209,13 @@ pub fn run(
     // the response.
 
     if handed_off {
+        // What the thread did for it after the handoff is the request's
+        // too.
+
+        if let Some(timing) = &start_response.get().timing {
+            timing.cpu_read(crate::cpu::this_thread());
+        }
+
         if let Err(error) = &result {
             report(
                 py,

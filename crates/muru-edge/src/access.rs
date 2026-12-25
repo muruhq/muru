@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use muru_common::filters::{
     Answers, Defined, Entry, Levels, List, Listed, Own, PathOf, Reach, Set, Tried,
 };
+use muru_proto::worker::v1 as worker;
 
 use crate::metrics::{Metrics, SocketKey};
 
@@ -540,13 +541,7 @@ impl Phases {
     /// head's crossing from the worker's reading of the monotonic clock
     /// as it produced the head and the edge's, `received_mono_ns`, as it
     /// decoded it.
-    pub fn take_worker(
-        &mut self,
-        head: &muru_proto::worker::v1::ResponseHead,
-        received_mono_ns: u64,
-    ) {
-        let micros = |stretch: Option<u64>| stretch.map(Duration::from_micros);
-
+    pub fn take_worker(&mut self, head: &worker::ResponseHead, received_mono_ns: u64) {
         self.transit = micros(head.transit_us);
         self.pickup = micros(head.pickup_us);
         self.gil = micros(head.gil_us);
@@ -618,9 +613,7 @@ pub struct Waits {
 
 impl Waits {
     /// Take the totals a worker sent, on an END frame or a TOTALS frame.
-    pub fn take(&mut self, end: &muru_proto::worker::v1::End) {
-        let micros = |total: Option<u64>| total.map(Duration::from_micros);
-
+    pub fn take(&mut self, end: &worker::End) {
         self.gil_wait = micros(end.gil_wait_us).or(self.gil_wait);
         self.gil_waits = end.gil_waits.or(self.gil_waits);
         self.gc_pause = micros(end.gc_pause_us).or(self.gc_pause);
@@ -1162,26 +1155,57 @@ impl InFlight {
         });
     }
 
-    /// The worker says which of its application threads the request is on
-    /// (section 5.5, issue 510), by its index among them.
-    pub fn on_thread(&self, thread: u32) {
-        self.live
-            .progress
-            .lock()
-            .expect("live request poisoned")
-            .thread = Some(thread);
+    /// The worker says how far the request has got (section 5.5, issue
+    /// 1451), which replaces what it said before: one said to be on no
+    /// thread is on none.
+    pub fn progressed(&self, said: &worker::Progress) {
+        let mut progress = self.live.progress.lock().expect("live request poisoned");
+        progress.thread = said.thread;
+        progress.said = Said {
+            stage: said.stage().into(),
+            steps: Steps {
+                pickup: micros(said.pickup_us),
+                gil: micros(said.gil_us),
+                prepare: micros(said.prepare_us),
+                event_loop: micros(said.loop_us),
+            },
+            cpu: micros(said.cpu_us),
+            at: Some(Duration::from_micros(said.at_us)),
+        };
     }
 
     /// The response head arrived with `status`, `application` after the
     /// request was dispatched, and what follows is the body. A worker's
     /// head names the thread that ran the request, which is the one it is
-    /// on unless it has been handed to the event loop since.
-    pub fn responding(&self, status: u16, application: Duration, thread: Option<u32>) {
+    /// on unless it has been handed to the event loop since, and has the
+    /// steps it went through, all of them over.
+    pub fn responding(
+        &self,
+        status: u16,
+        application: Duration,
+        head: Option<&worker::ResponseHead>,
+    ) {
         let mut progress = self.live.progress.lock().expect("live request poisoned");
         progress.head = Some((status, application));
 
+        let Some(head) = head else {
+            return;
+        };
+
         if progress.side == Side::Threads {
-            progress.thread = thread.or(progress.thread);
+            progress.thread = head.thread.or(progress.thread);
+        }
+
+        // A worker of an earlier version may give no times.
+
+        if head.handler_us.is_some() {
+            progress.said.stage = Stage::Handler;
+            progress.said.steps = Steps {
+                pickup: micros(head.pickup_us),
+                gil: micros(head.gil_us),
+                prepare: micros(head.prepare_us),
+                event_loop: micros(head.loop_us),
+            };
         }
     }
 
@@ -1338,6 +1362,84 @@ pub(crate) struct Progress {
     /// arrived; none until it has.
     head: Option<(u16, Duration)>,
     sent_by_edge: bool,
+    said: Said,
+}
+
+/// What its worker has said of how far a request has got (section 5.5):
+/// with its last PROGRESS frame, and with its response head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Said {
+    stage: Stage,
+    steps: Steps,
+    /// The CPU time its application thread had used for it.
+    cpu: Option<Duration>,
+    /// When the last frame was read, from when the worker received the
+    /// request; none until one has come. It makes each frame a change,
+    /// one with the same CPU time too: the request has used none since.
+    at: Option<Duration>,
+}
+
+/// Where in its worker a request has got to, by the names of its phases
+/// (section 11.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    /// Its worker has not said.
+    #[default]
+    Unknown,
+    Pickup,
+    Gil,
+    Prepare,
+    Loop,
+    Handler,
+}
+
+impl From<worker::progress::Stage> for Stage {
+    fn from(stage: worker::progress::Stage) -> Self {
+        use worker::progress::Stage as Said;
+
+        match stage {
+            Said::Unspecified => Self::Unknown,
+            Said::Pickup => Self::Pickup,
+            Said::Gil => Self::Gil,
+            Said::Prepare => Self::Prepare,
+            Said::Loop => Self::Loop,
+            Said::Handler => Self::Handler,
+        }
+    }
+}
+
+impl Stage {
+    /// Its name; empty when the worker has not said.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Pickup => "pickup",
+            Self::Gil => "gil",
+            Self::Prepare => "prepare",
+            Self::Loop => "loop",
+            Self::Handler => "handler",
+        }
+    }
+}
+
+/// How long a request in flight was at each step before its application
+/// started, each as in its record; none until the step is over, and for
+/// one it did not go through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Steps {
+    /// Waiting for a thread of the worker to start it.
+    pub pickup: Option<Duration>,
+    /// That thread waiting for the GIL.
+    pub gil: Option<Duration>,
+    /// Building the environ or scope.
+    pub prepare: Option<Duration>,
+    /// Waiting for the event loop to first run its task.
+    pub event_loop: Option<Duration>,
+}
+
+/// A time a worker gives in microseconds.
+fn micros(time: Option<u64>) -> Option<Duration> {
+    time.map(Duration::from_micros)
 }
 
 /// When a request in flight went to a worker or a managed server.
@@ -1434,6 +1536,16 @@ pub struct LiveRequest {
     pub bytes: u64,
     /// The edge sends the body from a file the worker handed it.
     pub sent_by_edge: bool,
+    /// Where in its worker it has got to: `pickup`, `gil`, `prepare`,
+    /// `loop` or `handler`; empty until its worker has said.
+    pub stage: &'static str,
+    /// How long it was at each step before `handler`.
+    pub steps: Steps,
+    /// The CPU time its application thread had used for it when its
+    /// worker last said how far it had got.
+    pub cpu: Option<Duration>,
+    /// When that was, from when the worker received it.
+    pub said_at: Option<Duration>,
 }
 
 impl Live {
@@ -1552,6 +1664,10 @@ impl Live {
             application: progress.head.map(|(_, application)| application),
             bytes: self.bytes.load(Ordering::Relaxed),
             sent_by_edge: progress.sent_by_edge,
+            stage: progress.said.stage.as_str(),
+            steps: progress.said.steps,
+            cpu: progress.said.cpu,
+            said_at: progress.said.at,
         }
     }
 }
@@ -2615,7 +2731,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_workers_stretches_cross_the_link_on_its_response_head() {
-        use muru_proto::worker::v1 as worker;
         use prost::Message as _;
 
         // What the worker writes, and what the edge reads of it.
@@ -2793,7 +2908,6 @@ pub(crate) mod tests {
 
     #[test]
     fn what_a_request_waited_for_crosses_the_link_with_its_end() {
-        use muru_proto::worker::v1 as worker;
         use prost::Message as _;
 
         let written = worker::End {
@@ -2827,8 +2941,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_head_from_a_clock_that_reads_later_than_the_edges_has_no_return() {
-        use muru_proto::worker::v1 as worker;
-
         // The worker's reading is after the edge's: not the same clock,
         // as for a worker in a time namespace of its own.
 

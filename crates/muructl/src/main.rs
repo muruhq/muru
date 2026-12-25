@@ -8728,6 +8728,10 @@ mod tests {
                 application: None,
                 bytes: 0,
                 sent_by_edge: false,
+                stage: "",
+                steps: muru_edge::access::Steps::default(),
+                cpu: None,
+                said_at: None,
             };
         let requests = [
             live("A", "default", Some(1)),

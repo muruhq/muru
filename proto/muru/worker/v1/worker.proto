@@ -17,7 +17,7 @@ service Worker {
 
 // Payload of a HELLO frame, exchanged once per connection in both directions
 // (section 5.2). The worker fills in every field but holds, totals
-// and threads; the edge sends only those and the version.
+// and progress; the edge sends only those and the version.
 message Hello {
   string protocol_version = 1;
   string worker_type = 2;           // wsgi or asgi: the side the default mount runs on
@@ -33,7 +33,7 @@ message Hello {
   bool records = 12;                // sends a RECORD frame after a response whose head asked for one (section 11.7)
   bool holds = 13;                  // from the edge: it takes HOLD frames, so a worker sends none to an edge that does not say so (section 5.5)
   bool totals = 14;                 // from the edge: it takes TOTALS frames, so a worker sends none to an edge that does not say so (section 5.3)
-  bool threads = 15;                // from the edge: it takes THREAD frames, so a worker sends none to an edge that does not say so (section 5.5)
+  bool progress = 15;               // from the edge: it takes PROGRESS frames, so a worker sends none to an edge that does not say so (section 5.5)
 }
 
 // A named mount (section 6.7): the side it runs on, whose count its
@@ -412,13 +412,35 @@ message Hold {
   bool held = 1;                    // held now; false once the debugger has let it go
 }
 
-// Payload of a THREAD frame, worker to edge, before the response head: the
-// application thread the request is on, told once it has been there for a
-// fifth of a second and not before, so a quick request sends none (section
-// 5.5, issue 510). A request handed to the event loop after it is on no
-// thread, which its DETACH frame says.
-message OnThread {
-  uint32 thread = 1;                // the thread's index among the worker's, as in ResponseHead.thread
+// Payload of a PROGRESS frame, worker to edge: how far a request has got
+// in its worker, told once it has had no response head for a fifth of a
+// second and not before, so a quick request sends none, and again as its
+// stage or its thread changes and, for one on an application thread, as it
+// goes on (section 5.5, issues 510 and 1451). Each is the whole of what
+// there is to say and replaces the one before it, so an absent thread means
+// the request is on none. The timings are those of the same names on
+// ResponseHead, each present once its step has finished.
+message Progress {
+  // Where the request has got to: the names of its phases (section 5.3).
+  // GIL and LOOP are its first wait for either, before its application
+  // starts; a later wait is within HANDLER, which says that the
+  // application has started and not that it is running at this moment.
+  enum Stage {
+    STAGE_UNSPECIFIED = 0;
+    STAGE_PICKUP = 1;               // waiting for a thread of the worker to start it
+    STAGE_GIL = 2;                  // that thread waits for the GIL
+    STAGE_PREPARE = 3;              // the environ or scope is being built
+    STAGE_LOOP = 4;                 // waiting for the event loop to first run its task
+    STAGE_HANDLER = 5;              // the application has started
+  }
+  Stage stage = 1;                  // always given
+  optional uint32 thread = 2;       // the application thread it is on, by its index among the worker's, as in ResponseHead.thread
+  optional uint64 pickup_us = 3;
+  optional uint64 gil_us = 4;
+  optional uint64 prepare_us = 5;
+  optional uint64 loop_us = 6;
+  optional uint64 cpu_us = 7;       // the CPU time, user and system, its application thread has used for it so far; absent for a request that has been on none
+  uint64 at_us = 8;                 // when this was read, from when the worker decoded the request head
 }
 
 message StatusRequest {}

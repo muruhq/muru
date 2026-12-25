@@ -1494,7 +1494,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
         totals: true,
-        threads: true,
+        progress: true,
         ..Default::default()
     };
     frame::write(&mut writer, kind::HELLO, 0, hello.encode_to_vec().into()).await?;
@@ -3241,11 +3241,11 @@ async fn handle_inner(
                     deadline = held_deadline(deadline, &mut held, hold.held, Instant::now());
                 }
 
-                // Section 5.5 (issue 510): the request has been on this
-                // thread for a while, which its listing says.
-                Ok(Some(next)) if next.kind == kind::THREAD => {
-                    let on = pb::OnThread::decode(next.payload).unwrap_or_default();
-                    failing.note_in_flight(|in_flight| in_flight.on_thread(on.thread));
+                // Section 5.5 (issue 1451): how far the request has got,
+                // which its listing says.
+                Ok(Some(next)) if next.kind == kind::PROGRESS => {
+                    let said = pb::Progress::decode(next.payload).unwrap_or_default();
+                    failing.note_in_flight(|in_flight| in_flight.progressed(&said));
                 }
                 Ok(Some(next)) if next.kind == kind::DETACH => {
                     // Section 6.14: the request was handed across in the
@@ -3422,7 +3422,7 @@ async fn handle_inner(
         recording.in_flight.responding(
             recording.record.status,
             recording.record.application,
-            head.thread,
+            Some(&head),
         );
 
         // Section 11.7: a response flushed as it goes streams, for as long
@@ -3916,8 +3916,22 @@ fn carries_body(next: &frame::Frame, reader: &mut Reader) -> bool {
 /// Read the rest of a response the edge has no use for, so the worker
 /// connection goes back to the pool intact (section 4.10).
 async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Duration) {
+    let mut quiet_since = Instant::now();
+
     loop {
-        match tokio::time::timeout(idle_timeout, read_drained(&mut reader)).await {
+        let left = idle_timeout.saturating_sub(quiet_since.elapsed());
+        let next = tokio::time::timeout(left, read_drained(&mut reader)).await;
+
+        // A worker says how far a request has got while its response is
+        // stuck, so that is no sign that the response is not idle.
+
+        if matches!(&next, Ok(Ok(Some(next))) if next.kind == kind::PROGRESS) {
+            continue;
+        }
+
+        quiet_since = Instant::now();
+
+        match next {
             Ok(Ok(Some(next))) if next.kind == kind::CONTINUE => back.continue_request(),
 
             // A response set aside for another is not waited for longer
@@ -3926,9 +3940,6 @@ async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Du
 
             // Nor is anything made of what its request waited for.
             Ok(Ok(Some(next))) if next.kind == kind::TOTALS => {}
-
-            // Nor of the thread it is on.
-            Ok(Ok(Some(next))) if next.kind == kind::THREAD => {}
             Ok(Ok(Some(next))) if carries_body(&next, &mut reader) && !next.is_end() => {}
             Ok(Ok(Some(next))) if next.kind == kind::BODY || next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -4565,6 +4576,8 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
 }
 
 async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxError>, BodyState)> {
+    let mut quiet_since: Option<Instant> = None;
+
     loop {
         if let Some(range) = state.file.as_mut() {
             // The range's end is noticed with its last chunk, not on the
@@ -4643,7 +4656,10 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
 
         // Section 5.5 (issue 1283): a response whose request a debugger
         // holds at a breakpoint is not idle, so the wait for its next
-        // frame is timed only while nothing holds it.
+        // frame is timed only while nothing holds it. A PROGRESS frame
+        // is no sign that the response goes on, since one comes every
+        // second while the application is stuck in it (issue 1451), so
+        // the wait goes on over it.
 
         let idle_timeout = state.idle_timeout;
         let held = state.held;
@@ -4652,7 +4668,9 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
         let read = if held {
             Ok(next_frame(reader).await)
         } else {
-            tokio::time::timeout(idle_timeout, next_frame(reader)).await
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            let left = idle_timeout.saturating_sub(since.elapsed());
+            tokio::time::timeout(left, next_frame(reader)).await
         };
 
         let next = match read {
@@ -4671,6 +4689,19 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                 ));
             }
         };
+
+        if let Ok(Some(next)) = &next
+            && next.kind == kind::PROGRESS
+        {
+            if let Some(recording) = &state.recording {
+                let said = pb::Progress::decode(next.payload.clone()).unwrap_or_default();
+                recording.in_flight.progressed(&said);
+            }
+
+            continue;
+        }
+
+        quiet_since = None;
 
         return match next {
             Ok(Some(next)) if next.kind == kind::CONTINUE => {
@@ -4693,8 +4724,6 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                 continue;
             }
 
-            // A worker says no thread after the head, which carries it.
-            Ok(Some(next)) if next.kind == kind::THREAD => continue,
             Ok(Some(next)) if next.kind == kind::BODY => {
                 state.count(next.payload.len());
 

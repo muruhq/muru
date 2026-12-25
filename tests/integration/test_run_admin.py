@@ -7,6 +7,7 @@ without a flag, and the commands that manage the daemon's state say so."""
 from __future__ import annotations
 
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -947,16 +948,18 @@ def application(environ, start_response):
     elif environ["PATH_INFO"] == "/slow":
         time.sleep(float(environ["QUERY_STRING"]))
     elif environ["PATH_INFO"] == "/stream":
-        return stream(environ, start_response)
+        return stream(environ, start_response, lambda wait: breakpoint(timeout=wait))
+    elif environ["PATH_INFO"] == "/stuck":
+        return stream(environ, start_response, time.sleep)
 
     start_response("200 OK", [("Content-Type", "text/plain")])
     return [f"value={value}".encode()]
 
 
-def stream(environ, start_response):
+def stream(environ, start_response, pause):
     start_response("200 OK", [("Content-Type", "text/plain"), ("X-Accel-Buffering", "no")])
     yield b"first,"
-    breakpoint(timeout=float(environ["QUERY_STRING"]))
+    pause(float(environ["QUERY_STRING"]))
     yield b"second"
 """
 
@@ -1023,6 +1026,17 @@ def test_a_request_held_at_a_breakpoint_outlasts_its_deadline(
 
         streamed = server.get("/stream?4")
         assert (streamed.status, streamed.body) == (200, b"first,second"), streamed
+
+        # One that is stuck there with nothing holding it is ended by that
+        # timeout, though its worker says every second that the request is
+        # on its thread still (issue 1451).
+
+        began = time.monotonic()
+
+        with pytest.raises((OSError, http.client.HTTPException)):
+            server.get("/stuck?6")
+
+        assert 1.5 < time.monotonic() - began < 4
     finally:
         server.stop()
 
