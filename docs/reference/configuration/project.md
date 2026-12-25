@@ -51,6 +51,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `processes` | integer | `1`; under `muructl serve`, the container's CPU limit, else the CPU count | The default group's worker processes. |
 | `python` | string | found at start | The interpreter: a path, or a request in uv's syntax such as "3.13", "3.14t" or ">=3.12". |
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the registered services. |
+| `request_filter` | array of tables, {ref}`[[tool.muru.request_filter]] <config-project-tool-muru-request-filter>` |  | The project's own request filters: names for some of the application's requests, which `access_log` and `access_log_exclude` in the run and serve tables name, and the lists of `muructl requests APP --follow`. A filter of the same name that whoever runs the application defines takes this one's place. |
 | `requests` | array of tables, {ref}`[[tool.muru.requests]] <config-project-tool-muru-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
 | `rewrite` | array of tables, {ref}`[[tool.muru.rewrite]] <config-project-tool-muru-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `run` | table, {ref}`[tool.muru.run] <config-project-tool-muru-run>` |  | How `muructl run` serves the project, which the daemon ignores. |
@@ -60,6 +61,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `serve` | table, {ref}`[tool.muru.serve] <config-project-tool-muru-serve>` |  | How `muructl serve` runs the project in a container, which the daemon and `muructl run` ignore. |
 | `services` | table of tables, {ref}`[tool.muru.services.NAME] <config-project-tool-muru-services-name>` |  | Services the application declares, by name: commands kept running beside the release while it serves. |
 | `static` | array of tables, {ref}`[[tool.muru.static]] <config-project-tool-muru-static>` |  | The application's own static directories, served by the edge from the release's source, which is the project directory under `muructl run`. |
+| `switch_interval` | string | Python's own, 5ms | How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Application threads per worker. |
 | `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The timeouts the host enforces on its workers, and those of a request the release serves, which the edge enforces. |
@@ -243,6 +245,7 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | `paths` | array of strings |  | Path patterns: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it. Across all groups the path with more segments wins, and between two of a length the one with a literal segment where the other first has `*`. |
 | `processes` | integer | the release's, or `scaling.min_workers` when higher | The group's worker processes. |
 | `scaling` | table, {ref}`[tool.muru.scaling] <config-project-tool-muru-scaling>` |  | How the group is scaled; static when absent. |
+| `switch_interval` | string | the release's | How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL. |
 | `sync_threads` | integer | the release's | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | the release's | Application threads per worker. |
 | `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's. |
@@ -252,7 +255,7 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 
 The requests a worker group takes for its paths: every list given must name the request's class, host or method.
 
-The same keys apply at `[tool.muru.requests.match]`.
+The same keys apply at `[tool.muru.request_filter.match]` and `[tool.muru.requests.match]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -373,6 +376,28 @@ The table form of a place's declaration.
 | `default` | string |  | The default: a place reference such as `media:reports`, or a relative path in the source. With none, the place must be bound. |
 | `mode` | integer | what the umask leaves | The permissions of each directory that is made, as an octal number such as 0o750. |
 
+(config-project-tool-muru-request-filter)=
+## `[[tool.muru.request_filter]]`
+
+A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `all_of` | string or array of strings |  | Request filters that all have to match. |
+| `any_of` | string or array of strings |  | Request filters, at least one of which has to match: names, `http-errors:STATUS`, `slow:DURATION` and `path:PATTERN`. |
+| `app` | string or array of strings |  | The application the request is for, or a list of them. A key of a filter for the whole node alone. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `group` | string or array of strings |  | The worker group that served the request, or a list of them. |
+| `match` | table, {ref}`[tool.muru.groups.NAME.match] <config-project-tool-muru-groups-name-match>` |  | The client classes, hosts and methods of the requests, each list any of its entries. |
+| `name` | string | required | The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names. |
+| `none_of` | string or array of strings |  | Request filters none of which may match. |
+| `paths` | array of strings |  | Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees. |
+| `reason` | string or array of strings |  | Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them. |
+| `slower_than` | string |  | The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open. |
+| `status` | integer or string or array of integers or strings |  | The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these. |
+| `virtual_host` | string or array of strings |  | The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone. |
+| `websocket_close` | string or array of strings |  | How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them. |
+
 (config-project-tool-muru-requests)=
 ## `[[tool.muru.requests]]`
 
@@ -452,8 +477,8 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | `"on"` | Which requests the access log writes: `on` (the default), `errors` or `off`. |
-| `access_log_exclude` | array of strings |  | Paths left out of the access log. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`. |
+| `access_log_exclude` | array of strings |  | The requests left out of the access log, by request filter. |
 | `access_log_file` | string |  | A file the access log's JSON lines go to in place of the terminal, relative to the project. |
 | `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep` (the default), `mask` (secret parameters' values as `***`) or `drop` (the path alone). |
 | `clean_env` | boolean | `false` | Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything `muructl run` was started with. |
@@ -473,8 +498,8 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `reload_dirs` | array of strings |  | Directories watched, relative to the project; the project when empty. |
 | `reload_exclude` | array of strings |  | Patterns that never trigger a reload. |
 | `reload_include` | array of strings |  | Patterns watched besides `**/*.py`. |
+| `request_cpu` | boolean | `true` | Whether the CPU time of each request on an application thread is measured; `false` is `--no-request-cpu`. Not used by a detour, whose requests the daemon's edge asks for. |
 | `services` | boolean | `true` | Start the project's services that start automatically beside the application. |
-| `slow` | string | `"1s"` | How long a request may take before `errors` shows it. |
 | `timestamps` | boolean | `false` | Whether every line on the terminal carries the full UTC time. |
 | `tls_cert` | string |  | A certificate chain to serve, relative to the project, with `tls_key`; or `"certs:NAME"`, an entry of the certificate store in the user state directory, alone. Not used by a detour. |
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
@@ -543,8 +568,8 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string | `"on"` | The access log: `on` (the default), `errors` or `off`. |
-| `access_log_exclude` | array of strings |  | Paths left out of the access log. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`. |
+| `access_log_exclude` | array of strings |  | The requests left out of the access log, by request filter. |
 | `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep`, `mask` or `drop`. |
 | `admin_listen` | string | `"0.0.0.0:9090"` | Where the probes and metrics are served, IP:PORT or `off`. |
 | `admin_status` | boolean | `false` | Whether `/status` is served on the admin port. |
@@ -574,13 +599,14 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `places` | table of strings or tables, {ref}`[tool.muru.run.places.NAME] <config-project-tool-muru-run-places-name>` |  | Where the project's named places are in the container, by name: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`. |
 | `preload` | string | `"auto"` | Whether the application is imported before the workers are forked: `auto`, `true` or `false`. |
 | `processes` | integer or string | `"auto"` | Worker processes, or `auto` for the container's CPU limit, else the CPU count. |
+| `request_cpu` | boolean | `true` | Whether the CPU time of each request on an application thread is measured. |
 | `services` | array of strings | `all`: those that start automatically | Which of the project's services run in the container: `all`, `none`, or their names. |
 | `shutdown_budget` | string | `"8s"` | How long the whole stop may take, the delay included. |
 | `shutdown_delay` | string | `"0s"` | How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response. |
-| `slow` | string | `"1s"` | How slow a request is to count as an error for `access_log = "errors"`. |
 | `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
 | `static` | array of tables, {ref}`[[tool.muru.static]] <config-project-tool-muru-static>` |  | Directories of files the edge serves under `muructl serve`, as entries with the keys of `[[tool.muru.static]]`, each in place of the project's entry with the same path prefix, or added to them. A key of the project's own serve table; in the file `muructl serve --config` names the entries are `[[static]]`. |
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
+| `switch_interval` | string | Python's own, 5ms | How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Threads per WSGI worker. |
 | `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |

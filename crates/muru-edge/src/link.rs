@@ -43,6 +43,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use crate::access::{AccessLog, Record};
 use crate::body::{Cut, Encoded, Undeclared};
 use crate::errors::{self, Negotiation, Problem};
+use crate::metrics::GroupTallies;
 use crate::routing::{RedirectFlags, Sendfile};
 use crate::{BoxError, Limits, ResponseBody, close_after, request_head};
 
@@ -88,6 +89,11 @@ pub(crate) type Writer = OwnedWriteHalf;
 pub(crate) struct Conn {
     pub(crate) reader: Reader,
     pub(crate) writer: Writer,
+    /// The process ID the worker gave in its HELLO here (issue 1452):
+    /// one that starts again may listen where the one before it did, so
+    /// it is the connection that says which process has a request. None
+    /// for a worker of an earlier version.
+    pub(crate) pid: Option<u32>,
 }
 
 /// How long a connection stays idle in a worker's pool before it is
@@ -886,6 +892,11 @@ pub const SIDE_THREADS: &str = "threads";
 /// The name of a worker's event loop side, as the metrics label it.
 pub const SIDE_LOOP: &str = "loop";
 
+/// The name of a worker's event loop side or its thread side.
+fn side_name(on_loop: bool) -> &'static str {
+    if on_loop { SIDE_LOOP } else { SIDE_THREADS }
+}
+
 /// Of the slots and busy slots of each side, the busier side's: the one
 /// with the larger share of its slots busy, and the first of two that
 /// are level. A group is as busy as its busier side, which is the one
@@ -969,6 +980,8 @@ pub struct LinkPool {
     /// Where the connections it opens to its workers are counted
     /// (section 11.1), for a pool that is a named group's.
     connects: Option<Arc<crate::metrics::ConnectTally>>,
+    /// Where the waits for a slot of them are, likewise.
+    queue: Option<Arc<crate::metrics::QueueTally>>,
 }
 
 /// One request's place in the queue for a slot, given back when it gets
@@ -1020,17 +1033,18 @@ impl LinkPool {
     /// unreachable rather than failing the pool: one stopped worker must
     /// not keep a snapshot from being applied for everything else.
     pub async fn connect(sockets: &[PathBuf], kept: &Kept) -> anyhow::Result<Self> {
-        Self::connect_counted(sockets, kept, None).await
+        Self::connect_counted(sockets, kept, GroupTallies::default()).await
     }
 
     /// As `connect`, for the pool of a group: the connections it opens,
-    /// these first ones and those its requests open later, are counted
-    /// in `connects` (section 11.1).
+    /// these first ones and those its requests open later, and the waits
+    /// for a slot are counted in `tallies` (section 11.1).
     pub async fn connect_counted(
         sockets: &[PathBuf],
         kept: &Kept,
-        connects: Option<Arc<crate::metrics::ConnectTally>>,
+        tallies: GroupTallies,
     ) -> anyhow::Result<Self> {
+        let GroupTallies { connects, queue } = tallies;
         let mut workers: Vec<Arc<WorkerSlots>> = Vec::with_capacity(sockets.len());
         let mut unreachable = Vec::new();
 
@@ -1056,6 +1070,19 @@ impl LinkPool {
             workers.push(worker);
         }
 
+        // A side the workers have is in the metrics before any request
+        // waits for it.
+
+        if let Some(queue) = &queue {
+            for worker in &workers {
+                for on_loop in [false, true] {
+                    if worker.slots(on_loop) > 0 {
+                        queue.has(side_name(on_loop));
+                    }
+                }
+            }
+        }
+
         // Every worker of a release registers the same methods.
 
         let grpc = workers
@@ -1073,6 +1100,7 @@ impl LinkPool {
             wake: None,
             connected: true,
             connects,
+            queue,
         })
     }
 
@@ -1143,13 +1171,17 @@ impl LinkPool {
             wake: None,
             connected: false,
             connects: None,
+            queue: None,
         }
     }
 
     /// Section 7.4: a pool with no workers for a group scaled to zero: a
     /// request waits for the group to be woken, until its queue timeout.
     pub fn waking(key: crate::wake::Key) -> Self {
+        let (app, release, group) = &key;
+
         Self {
+            queue: Some(crate::metrics::QUEUES.tally(app, release, group)),
             wake: Some(key),
             ..Self::empty()
         }
@@ -1212,7 +1244,12 @@ impl LinkPool {
 
             self.waiting.fetch_add(1, Ordering::Relaxed);
             let waiting = Waiting(&self.waiting);
+            let queued = self
+                .queue
+                .as_ref()
+                .map(|queue| queue.wait(queue.only_side()));
             let pool = crate::wake::wakes().wait(key).await?;
+            drop(queued);
             drop(waiting);
             let mut lease = Box::pin(pool.acquire_avoiding(mount, None, upgrade, opening)).await?;
             lease.woken.get_or_insert(pool);
@@ -1257,20 +1294,27 @@ impl LinkPool {
                 .filter(|index| *index != chosen && !tried.contains(index))
                 .collect();
 
-            let (best, permit, borrowed) = if others.is_empty() {
-                let (permit, borrowed) = self.workers[chosen].take(mount, upgrade).await?;
-                (chosen, permit, borrowed)
-            } else {
-                tokio::select! {
-                    biased;
-                    taken = self.workers[chosen].take(mount, upgrade) => {
-                        let (permit, borrowed) = taken?;
-                        (chosen, permit, borrowed)
-                    }
-                    taken = self.first_slot(mount, upgrade, &others) => taken?,
+            // The last branch is polled once the others have found no slot
+            // free, so the time is counted for a request that waits, and
+            // one that does not costs nothing.
+
+            let mut queued = None;
+            let side = side_name(self.workers[chosen].on_loop(mount));
+
+            let (best, permit, borrowed) = tokio::select! {
+                biased;
+                taken = self.workers[chosen].take(mount, upgrade) => {
+                    let (permit, borrowed) = taken?;
+                    (chosen, permit, borrowed)
                 }
+                taken = self.first_slot(mount, upgrade, &others), if !others.is_empty() => taken?,
+                never = async {
+                    queued = self.queue.as_ref().map(|queue| queue.wait(side));
+                    std::future::pending::<std::convert::Infallible>().await
+                } => match never {},
             };
 
+            drop(queued);
             drop(waiting);
             let worker = &self.workers[best];
 
@@ -1494,6 +1538,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
         totals: true,
+        progress: true,
         ..Default::default()
     };
     frame::write(&mut writer, kind::HELLO, 0, hello.encode_to_vec().into()).await?;
@@ -1509,7 +1554,16 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         }
     };
 
-    Ok((Conn { reader, writer }, hello))
+    let pid = Some(hello.pid).filter(|pid| *pid != 0);
+
+    Ok((
+        Conn {
+            reader,
+            writer,
+            pid,
+        },
+        hello,
+    ))
 }
 
 /// Whether a response head is an event stream's: a `Content-Type` of
@@ -1562,6 +1616,7 @@ async fn read_record(mut reader: Reader, noted: &crate::development::Request) ->
 pub(crate) struct Return {
     pool: Arc<LinkPool>,
     worker: usize,
+    pid: Option<u32>,
     state: Mutex<ReturnState>,
     /// Signaled when the request direction should stop: the response has
     /// ended, or failed.
@@ -1599,10 +1654,16 @@ struct ReturnState {
 }
 
 impl Return {
-    pub(crate) fn new(pool: Arc<LinkPool>, worker: usize, permit: Slot) -> Arc<Self> {
+    pub(crate) fn new(
+        pool: Arc<LinkPool>,
+        worker: usize,
+        pid: Option<u32>,
+        permit: Slot,
+    ) -> Arc<Self> {
         Arc::new(Self {
             pool,
             worker,
+            pid,
             state: Mutex::new(ReturnState {
                 reader: None,
                 writer: None,
@@ -1783,7 +1844,14 @@ impl Return {
         let (reader, writer) = (state.reader.take(), state.writer.take());
 
         if let (Some(reader), Some(writer), false) = (reader, writer, state.broken) {
-            self.pool.put_back(self.worker, Conn { reader, writer });
+            self.pool.put_back(
+                self.worker,
+                Conn {
+                    reader,
+                    writer,
+                    pid: self.pid,
+                },
+            );
         }
 
         // Release the slot after the connection is back in the pool, so the
@@ -1854,6 +1922,9 @@ pub struct Context<'a> {
     /// The configured name of the virtual host the request is for, when
     /// one takes it.
     pub virtual_host: Option<Arc<str>>,
+    /// The name the request carried and that of the declared host its
+    /// virtual host is like, kept while a request filter asks for hosts.
+    pub names: Option<[Option<String>; 2]>,
     /// The application the request goes to, for the access log; empty
     /// before routing, or when nothing names it.
     pub app: String,
@@ -1877,6 +1948,9 @@ pub struct Context<'a> {
     /// joins SCRIPT_NAME before the mount's path, or for an upstream is
     /// taken off the path and sent in X-Forwarded-Prefix.
     pub stripped: String,
+    /// The path of the route that took the request, for the listing of
+    /// the requests in flight (section 11.7); empty when no route did.
+    pub route: Arc<str>,
     /// The file hints by path the upstream or managed server may give
     /// (section 4.9), which the edge opens; a worker opens its own.
     pub sendfile: Arc<Sendfile>,
@@ -1905,6 +1979,9 @@ pub struct Context<'a> {
     /// The target the client asked for, on a redirect hop, so the one
     /// access log entry for the chain names it.
     pub client_target: Option<String>,
+    /// The path the release sees, for the request filters (section
+    /// 11.2), when it is not the client's.
+    pub app_path: Option<String>,
     /// The targets the request has been redirected to so far.
     pub hops: Vec<String>,
     /// The error pages and override in force (section 4.12).
@@ -1974,6 +2051,7 @@ impl<'a> Context<'a> {
             limits: Arc::clone(&self.limits),
             server_name: self.server_name.clone(),
             virtual_host: self.virtual_host.clone(),
+            names: self.names.clone(),
             app: String::new(),
             release: String::new(),
             group: String::new(),
@@ -1981,6 +2059,7 @@ impl<'a> Context<'a> {
             mount: String::new(),
             mount_path: String::new(),
             stripped: String::new(),
+            route: Arc::default(),
             sendfile: Arc::default(),
             precompressed: Vec::new(),
             grpc_web: Arc::default(),
@@ -1992,6 +2071,7 @@ impl<'a> Context<'a> {
             arrived: self.arrived,
             read: self.read,
             client_target: Some(target),
+            app_path: None,
             hops: self.hops.clone(),
             errors: errors::Chain::default(),
             handler: Some(budget),
@@ -2195,6 +2275,17 @@ pub(crate) fn record(
 }
 
 impl Recording {
+    /// The worker says how far the request has got (section 5.5): what
+    /// its listing shows, and the CPU time its record has should the
+    /// worker say no more of it.
+    pub(crate) fn progressed(&mut self, said: &pb::Progress) {
+        if let Some(cpu_us) = said.cpu_us {
+            self.record.cpu = Some(Duration::from_micros(cpu_us));
+        }
+
+        self.in_flight.progressed(said);
+    }
+
     pub(crate) fn new(context: &Context<'_>, parts: &http::request::Parts) -> Self {
         // Section 11.2: the combined format names the referrer and the
         // user agent, which are kept only while it is written.
@@ -2223,6 +2314,7 @@ impl Recording {
                 .as_deref()
                 .unwrap_or_default()
                 .to_owned(),
+            names: context.names.clone(),
             referer: agent
                 .then(|| header(parts, http::header::REFERER))
                 .flatten(),
@@ -2235,6 +2327,7 @@ impl Recording {
             } else {
                 context.mount.clone()
             },
+            route: Arc::clone(&context.route),
             snapshot: context.snapshot,
             method: parts.method.as_str().to_owned(),
             target: context.client_target.clone().unwrap_or_else(|| {
@@ -2243,6 +2336,7 @@ impl Recording {
                     .path_and_query()
                     .map_or_else(|| parts.uri.path().to_owned(), |target| target.to_string())
             }),
+            app_path: context.app_path.clone(),
             version: format!("{:?}", parts.version),
             listener: context.listener.to_owned(),
             status: 0,
@@ -2250,12 +2344,15 @@ impl Recording {
             bytes: 0,
             received: 0,
             worker: None,
+            worker_pid: None,
+            thread: None,
             retried: false,
             queue: Duration::ZERO,
             application: Duration::ZERO,
             total: Duration::ZERO,
             phases: Default::default(),
             waits: Default::default(),
+            cpu: None,
             client_times: Default::default(),
             redirects: context.hops.clone(),
             rewrites: context
@@ -2945,6 +3042,11 @@ async fn handle_inner(
         let (back, mut reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
             recording.queued(queued);
+
+            if retried {
+                recording.in_flight.queued_again();
+            }
+
             let mut opening = false;
 
             let acquired = tokio::time::timeout(
@@ -3034,10 +3136,17 @@ async fn handle_inner(
                 pool = woken;
             }
 
-            let Conn { reader, mut writer } = conn;
+            let Conn {
+                reader,
+                mut writer,
+                pid,
+            } = conn;
             recording.record.worker = Some(number);
+            recording.record.worker_pid = pid;
             recording.record.retried = retried;
-            recording.in_flight.dispatched(number, on_loop);
+            recording
+                .in_flight
+                .dispatched(number, pid, on_loop, recording.record.queue);
 
             // Section 5.6: a worker that takes websocket scopes gets the
             // upgrade as one, with no body; any other worker sees an ordinary
@@ -3073,6 +3182,7 @@ async fn handle_inner(
             // how long the head took to reach it.
 
             head.dispatched_mono_ns = muru_proto::clock::monotonic_ns();
+            head.no_cpu = context.access_log.no_request_cpu();
 
             // Section 5.7: stored uploads go with the request head, attached
             // to its first bytes.
@@ -3096,7 +3206,7 @@ async fn handle_inner(
 
             match written {
                 Ok(()) => {
-                    let back = Return::new(Arc::clone(&pool), worker, permit);
+                    let back = Return::new(Arc::clone(&pool), worker, pid, permit);
 
                     if let Some(noted) = noted {
                         back.expect_record(Arc::clone(noted));
@@ -3209,12 +3319,27 @@ async fn handle_inner(
                         .as_mut()
                     {
                         let totals = pb::End::decode(next.payload).unwrap_or_default();
-                        recording.record.waits.take(&totals);
+                        recording.record.take_totals(&totals);
                     }
                 }
                 Ok(Some(next)) if next.kind == kind::HOLD => {
                     let hold = pb::Hold::decode(next.payload).unwrap_or_default();
                     deadline = held_deadline(deadline, &mut held, hold.held, Instant::now());
+                }
+
+                // Section 5.5 (issue 1451): how far the request has got,
+                // which its listing says.
+                Ok(Some(next)) if next.kind == kind::PROGRESS => {
+                    let said = pb::Progress::decode(next.payload).unwrap_or_default();
+
+                    if let Some(recording) = failing
+                        .recording
+                        .lock()
+                        .expect("recording poisoned")
+                        .as_mut()
+                    {
+                        recording.progressed(&said);
+                    }
                 }
                 Ok(Some(next)) if next.kind == kind::DETACH => {
                     // Section 6.14: the request was handed across in the
@@ -3273,7 +3398,7 @@ async fn handle_inner(
                         .expect("recording poisoned")
                         .as_mut()
                     {
-                        recording.record.waits.take(&end);
+                        recording.record.take_totals(&end);
                     }
 
                     return failing.worker_failed(end);
@@ -3381,12 +3506,18 @@ async fn handle_inner(
         // request went, and when it was produced.
 
         recording.record.phases.take_worker(&head, received_mono_ns);
+        recording.record.thread = head.thread;
         recording.head_arrived(
             dispatched.elapsed(),
             Duration::from_secs_f64(head.imports_ms.max(0.0) / 1000.0),
             Duration::from_secs_f64(head.import_wait_ms.max(0.0) / 1000.0),
         );
         recording.record.status = u16::try_from(head.status).unwrap_or(500);
+        recording.in_flight.responding(
+            recording.record.status,
+            recording.record.application,
+            Some(&head),
+        );
 
         // Section 11.7: a response flushed as it goes streams, for as long
         // as it needs to, which the listing says.
@@ -3879,8 +4010,22 @@ fn carries_body(next: &frame::Frame, reader: &mut Reader) -> bool {
 /// Read the rest of a response the edge has no use for, so the worker
 /// connection goes back to the pool intact (section 4.10).
 async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Duration) {
+    let mut quiet_since = Instant::now();
+
     loop {
-        match tokio::time::timeout(idle_timeout, read_drained(&mut reader)).await {
+        let left = idle_timeout.saturating_sub(quiet_since.elapsed());
+        let next = tokio::time::timeout(left, read_drained(&mut reader)).await;
+
+        // A worker says how far a request has got while its response is
+        // stuck, so that is no sign that the response is not idle.
+
+        if matches!(&next, Ok(Ok(Some(next))) if next.kind == kind::PROGRESS) {
+            continue;
+        }
+
+        quiet_since = Instant::now();
+
+        match next {
             Ok(Ok(Some(next))) if next.kind == kind::CONTINUE => back.continue_request(),
 
             // A response set aside for another is not waited for longer
@@ -4419,6 +4564,15 @@ struct FileRange {
 }
 
 impl BodyState {
+    /// Another `len` bytes of the body are on their way to the client.
+    fn count(&mut self, len: usize) {
+        self.bytes += len as u64;
+
+        if let Some(recording) = &self.recording {
+            recording.in_flight.sent(self.bytes);
+        }
+    }
+
     fn finish(&mut self, intact: bool) {
         let reader = self.reader.take();
         self.back.give_reader(if intact { reader } else { None });
@@ -4516,6 +4670,8 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
 }
 
 async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxError>, BodyState)> {
+    let mut quiet_since: Option<Instant> = None;
+
     loop {
         if let Some(range) = state.file.as_mut() {
             // The range's end is noticed with its last chunk, not on the
@@ -4524,10 +4680,10 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
 
             match read_range(range).await {
                 Ok(Some(chunk)) => {
-                    state.bytes += chunk.len() as u64;
+                    let ended = (range.remaining == 0).then_some(range.last);
+                    state.count(chunk.len());
 
-                    if range.remaining == 0 {
-                        let last = range.last;
+                    if let Some(last) = ended {
                         state.file = None;
 
                         if last {
@@ -4582,7 +4738,7 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             // last piece.
 
             let remaining = piece.remaining - chunk.len();
-            state.bytes += chunk.len() as u64;
+            state.count(chunk.len());
             state.piece = (remaining > 0).then_some(Piece { remaining, ..piece });
 
             if remaining == 0 && piece.last {
@@ -4594,7 +4750,10 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
 
         // Section 5.5 (issue 1283): a response whose request a debugger
         // holds at a breakpoint is not idle, so the wait for its next
-        // frame is timed only while nothing holds it.
+        // frame is timed only while nothing holds it. A PROGRESS frame
+        // is no sign that the response goes on, since one comes every
+        // second while the application is stuck in it (issue 1451), so
+        // the wait goes on over it.
 
         let idle_timeout = state.idle_timeout;
         let held = state.held;
@@ -4603,7 +4762,9 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
         let read = if held {
             Ok(next_frame(reader).await)
         } else {
-            tokio::time::timeout(idle_timeout, next_frame(reader)).await
+            let since = *quiet_since.get_or_insert_with(Instant::now);
+            let left = idle_timeout.saturating_sub(since.elapsed());
+            tokio::time::timeout(left, next_frame(reader)).await
         };
 
         let next = match read {
@@ -4623,6 +4784,19 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             }
         };
 
+        if let Ok(Some(next)) = &next
+            && next.kind == kind::PROGRESS
+        {
+            if let Some(recording) = &mut state.recording {
+                let said = pb::Progress::decode(next.payload.clone()).unwrap_or_default();
+                recording.progressed(&said);
+            }
+
+            continue;
+        }
+
+        quiet_since = None;
+
         return match next {
             Ok(Some(next)) if next.kind == kind::CONTINUE => {
                 state.back.continue_request();
@@ -4638,13 +4812,14 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             Ok(Some(next)) if next.kind == kind::TOTALS => {
                 if let Some(recording) = state.recording.as_mut() {
                     let totals = pb::End::decode(next.payload).unwrap_or_default();
-                    recording.record.waits.take(&totals);
+                    recording.record.take_totals(&totals);
                 }
 
                 continue;
             }
+
             Ok(Some(next)) if next.kind == kind::BODY => {
-                state.bytes += next.payload.len() as u64;
+                state.count(next.payload.len());
 
                 if next.is_end() {
                     state.end().await;
@@ -4667,6 +4842,11 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                         state,
                     ));
                 };
+
+                if let Some(recording) = &state.recording {
+                    recording.in_flight.sent_by_edge();
+                }
+
                 state.file = Some(FileRange {
                     file: Some(std::fs::File::from(fd)),
                     offset: hint.offset,
@@ -4679,7 +4859,7 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                 let end = pb::End::decode(next.payload).unwrap_or_default();
 
                 if let Some(recording) = state.recording.as_mut() {
-                    recording.record.waits.take(&end);
+                    recording.record.take_totals(&end);
                 }
 
                 state.end().await;
@@ -5698,6 +5878,15 @@ mod tests {
         assert!(!is_event_stream(&pb::ResponseHead::default()));
     }
 
+    /// How many requests the pool's tally has waiting for a thread, and how
+    /// long all have.
+    fn queued(pool: &LinkPool) -> (u32, std::time::Duration) {
+        pool.queue
+            .as_ref()
+            .expect("a tally")
+            .counted(super::SIDE_THREADS)
+    }
+
     /// A pool of two workers of one thread each, both of them busy, with
     /// the requests holding them, worker 0's first.
     async fn two_busy_workers(dir: &Path) -> (Arc<LinkPool>, Vec<super::Lease>) {
@@ -5713,13 +5902,23 @@ mod tests {
             fake_worker_saying(path, hello.clone());
         }
 
-        let pool = Arc::new(LinkPool::connect(&paths, &Kept::default()).await.unwrap());
+        let tallies = crate::metrics::GroupTallies {
+            connects: None,
+            queue: Some(Arc::default()),
+        };
+        let kept = Kept::default();
+        let pool = LinkPool::connect_counted(&paths, &kept, tallies);
+        let pool = Arc::new(pool.await.unwrap());
         let mut held = vec![
             pool.acquire("").await.unwrap(),
             pool.acquire("").await.unwrap(),
         ];
         held.sort_by_key(|lease| lease.worker);
         assert_eq!((held[0].worker, held[1].worker), (0, 1));
+
+        // Neither had to wait, so none of their time is counted.
+
+        assert_eq!(queued(&pool), (0, std::time::Duration::ZERO));
 
         (pool, held)
     }
@@ -5743,12 +5942,22 @@ mod tests {
                 tokio::task::yield_now().await;
             }
 
+            // Issue 1454: it is counted while it waits, and what it has
+            // waited stays counted once it does not.
+
+            while queued(&pool).0 < 1 {
+                tokio::task::yield_now().await;
+            }
+
             let position = held.iter().position(|lease| lease.worker == freed);
             drop(held.remove(position.unwrap()));
             let lease = tokio::time::timeout(within, waiting).await;
             let lease = lease.unwrap().unwrap();
             assert_eq!(lease.worker, freed);
             assert_eq!(pool.waiting(), 0);
+            let (waiting, waited) = queued(&pool);
+            assert_eq!(waiting, 0);
+            assert!(waited > std::time::Duration::ZERO);
             held.push(lease);
         }
     }
@@ -5906,7 +6115,12 @@ mod tests {
         let (edge, worker) = UnixStream::pair().unwrap();
         let (read_half, writer) = edge.into_split();
         let reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
-        (Conn { reader, writer }, worker.into_std().unwrap())
+        let conn = Conn {
+            reader,
+            writer,
+            pid: None,
+        };
+        (conn, worker.into_std().unwrap())
     }
 
     /// Whether the edge has closed the connection the worker's end is
@@ -6023,7 +6237,10 @@ mod tests {
         let pool = LinkPool::connect_counted(
             std::slice::from_ref(&path),
             &Kept::default(),
-            Some(Arc::clone(&connects)),
+            crate::metrics::GroupTallies {
+                connects: Some(Arc::clone(&connects)),
+                queue: None,
+            },
         )
         .await
         .unwrap();

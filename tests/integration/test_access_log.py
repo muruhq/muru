@@ -135,8 +135,8 @@ def test_a_reader_that_stops_holds_up_no_request() -> None:
             process.wait()
 
 
-def test_off_writes_nothing() -> None:
-    server = support.start("wsgi_conformance:application", workers=1, args=["--access-log", "off"])
+def test_none_writes_nothing() -> None:
+    server = support.start("wsgi_conformance:application", workers=1, args=["--access-log", "none"])
 
     try:
         server.mark_log()
@@ -148,11 +148,11 @@ def test_off_writes_nothing() -> None:
         server.stop()
 
 
-def test_errors_mode_shows_failures_and_slow_requests() -> None:
+def test_errors_and_slow_requests_are_shown() -> None:
     server = support.start(
         "wsgi_conformance:application",
         workers=1,
-        args=["--access-log", "errors", "--slow", "100ms"],
+        args=["--access-log", "errors,slow:100ms"],
     )
 
     try:
@@ -169,22 +169,29 @@ def test_errors_mode_shows_failures_and_slow_requests() -> None:
         server.stop()
 
 
-def test_excluded_paths_are_hidden() -> None:
+def test_excluded_requests_are_hidden() -> None:
     server = support.start(
         "wsgi_conformance:application",
         workers=1,
-        args=["--access-log-exclude", "/environ/*", "--access-log-exclude", "/method/?cho"],
+        args=[
+            "--access-log-exclude",
+            "path:/environ,http-errors",
+            "--access-log-exclude",
+            "path:/method",
+        ],
     )
 
     try:
         server.mark_log()
         hidden = server.get("/environ/get?key=PATH_INFO")
         hidden_too = server.get("/method/echo")
+        failed = server.get("/response/raise-first")
         shown = server.get("/response/list")
         assert server.wait_for_log(f"id={shown.header('X-Request-ID')}")
         ids = {line["id"] for line in access_lines(server)}
         assert hidden.header("X-Request-ID") not in ids
         assert hidden_too.header("X-Request-ID") not in ids
+        assert failed.header("X-Request-ID") not in ids
         assert shown.header("X-Request-ID") in ids
     finally:
         server.stop()
@@ -269,6 +276,28 @@ def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
             assert slept["gil_wait_ms"] >= slept["gil_ms"], slept
         else:
             assert slept["gil_wait_ms"] is None and slept["gil_waits"] is None, slept
+
+        # Issue 1408: the worker's application thread that ran the
+        # request, by its index. Two requests at once are on the
+        # worker's two threads.
+
+        assert slept["thread"] in (0, 1), slept
+        together = [
+            threading.Thread(target=lambda: server.get("/sleep?seconds=0.3")) for _ in range(2)
+        ]
+
+        for thread in together:
+            thread.start()
+
+        for thread in together:
+            thread.join()
+
+        while len(log.read_text().splitlines()) < 4:
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        last = [json.loads(line) for line in log.read_text().splitlines()[2:]]
+        assert sorted(record["thread"] for record in last) == [0, 1], last
     finally:
         server.stop()
 
@@ -341,6 +370,11 @@ def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> Non
         record = records[waited.header("x-request-id")]
         assert record["loop_ms"] >= 50, record
         assert record["loop_held_ms"] >= record["loop_ms"], record
+
+        # Issue 1408: it ran on the event loop, and on no application
+        # thread.
+
+        assert record["thread"] is None, record
     finally:
         server.stop()
 
@@ -484,7 +518,7 @@ def test_errors_alone_can_go_to_a_file(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("flags", "refusal"),
     [
-        (["--access-log", "terminal"], '--access-log "terminal" is not on, errors or off'),
+        (["--access-log", "/api"], '--access-log: "/api" is not a request filter\'s name'),
         (["--reload", "--reload-include", "[a"], 'invalid pattern "[a"'),
     ],
     ids=["access-log", "reload-include"],

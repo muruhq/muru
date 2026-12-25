@@ -15,7 +15,6 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
-muru-config = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

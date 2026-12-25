@@ -1049,6 +1049,10 @@ fn specs() -> Vec<Spec> {
             properties: json!({
                 "after": {"type": "integer", "description": "The first events after this sequence number instead of the newest; 0 for the oldest kept"},
                 "last": {"type": "integer", "description": "How many events (default 200): the newest, or the first after after"},
+                "type": {"type": "string", "description": "Only events whose type matches this pattern, such as worker.*"},
+                "app": {"type": "string", "description": "Only events about this app, or app@release"},
+                "level": {"type": "string", "description": "Only events of this level or a more serious one: info, notice, warning or error"},
+                "since": {"type": "string", "description": "Only events no older than this, such as 30m or 2d"},
             }),
             required: &[],
             command: |arguments| {
@@ -1056,6 +1060,10 @@ fn specs() -> Vec<Spec> {
                     words(&["events"]),
                     option(arguments, "after", "--after"),
                     option(arguments, "last", "--lines"),
+                    option(arguments, "type", "--type"),
+                    option(arguments, "app", "--app"),
+                    option(arguments, "level", "--level"),
+                    option(arguments, "since", "--since"),
                 ]
                 .concat())
             },
@@ -1260,11 +1268,12 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "websockets",
-            description: "The WebSockets open now: counts by endpoint, or each one with list.",
+            description: "The WebSockets open now: counts by endpoint, or each one with list, and with detail too the threads of its worker that run synchronous code for it.",
             changes: false,
             properties: json!({
                 "app": {"type": "string"},
                 "list": {"type": "boolean"},
+                "detail": {"type": "boolean"},
             }),
             required: &[],
             command: |arguments| {
@@ -1273,6 +1282,10 @@ fn specs() -> Vec<Spec> {
 
                 if flag(arguments, "list") {
                     command.push("--list".to_owned());
+
+                    if flag(arguments, "detail") {
+                        command.push("--detail".to_owned());
+                    }
                 }
 
                 Ok(command)
@@ -1280,11 +1293,12 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "requests",
-            description: "The requests in flight now: counts by worker group of those queued, holding a thread or on an event loop, with the oldest of each, or each request with list.",
+            description: "The requests in flight now: counts by worker group of those queued, holding a thread or on an event loop, with the oldest of each, or each request with list, and with detail too what its worker says of it: its thread, how far its application is and what it waits for.",
             changes: false,
             properties: json!({
                 "app": {"type": "string"},
                 "list": {"type": "boolean"},
+                "detail": {"type": "boolean"},
             }),
             required: &[],
             command: |arguments| {
@@ -1293,8 +1307,26 @@ fn specs() -> Vec<Spec> {
 
                 if flag(arguments, "list") {
                     command.push("--list".to_owned());
+
+                    if flag(arguments, "detail") {
+                        command.push("--detail".to_owned());
+                    }
                 }
 
+                Ok(command)
+            },
+        },
+        Spec {
+            name: "filters",
+            description: "The request filters that are defined, which the access log's lists and the stream of finished requests choose requests by: what each matches, where it is defined, what names it, and the names that nothing defines.",
+            changes: false,
+            properties: json!({
+                "app": {"type": "string"},
+            }),
+            required: &[],
+            command: |arguments| {
+                let mut command = words(&["filters"]);
+                command.extend(text(arguments, "app"));
                 Ok(command)
             },
         },
@@ -1450,7 +1482,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "set_app_settings",
-            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall, start) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
+            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, switch_interval, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall, start) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
             changes: true,
             properties: json!({
                 "app": {"type": "string"},
@@ -1460,6 +1492,7 @@ fn specs() -> Vec<Spec> {
                 "threads": {"type": "integer"},
                 "sync_threads": {"type": "integer"},
                 "concurrency": {"type": "integer"},
+                "switch_interval": {"type": "string", "description": "A duration such as 2ms"},
                 "max_requests": {"type": "integer"},
                 "max_lifetime": {"type": "string", "description": "A duration such as 1h"},
                 "max_surge": {"type": "integer", "description": "Workers a group may run over its count while workers are swapped"},
@@ -1478,6 +1511,7 @@ fn specs() -> Vec<Spec> {
                     ("threads", "--threads"),
                     ("sync_threads", "--sync-threads"),
                     ("concurrency", "--concurrency"),
+                    ("switch_interval", "--switch-interval"),
                     ("max_requests", "--max-requests"),
                     ("max_lifetime", "--max-lifetime"),
                     ("max_surge", "--max-surge"),
@@ -1507,7 +1541,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "unset_app_settings",
-            description: "Remove release settings from an application by key (processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts.KEY, memory.KEY, env.NAME, or env for every variable), or every one with all. No running release changes.",
+            description: "Remove release settings from an application by key (processes, threads, sync_threads, concurrency, switch_interval, max_requests, max_lifetime, max_surge, max_unavailable, timeouts.KEY, memory.KEY, env.NAME, or env for every variable), or every one with all. No running release changes.",
             changes: true,
             properties: json!({
                 "app": {"type": "string"},
@@ -1840,42 +1874,6 @@ fn specs() -> Vec<Spec> {
 
                 if let Some(levels) = arguments.get("levels").and_then(Value::as_array) {
                     command.extend(levels.iter().filter_map(Value::as_str).map(str::to_owned));
-                }
-
-                command.extend(option(arguments, "for", "--for"));
-
-                if flag(arguments, "reset") {
-                    command.push("--reset".to_owned());
-                }
-
-                Ok(command)
-            },
-        },
-        Spec {
-            name: "access_log",
-            description: "Change which requests the access log writes (on, errors or off) for a duration, for one application and some paths or all, then it reverts on its own; without a mode, list the changes in force; reset puts them back.",
-            changes: true,
-            properties: json!({
-                "mode": {"type": "string", "enum": ["on", "errors", "off"]},
-                "app": {"type": "string", "description": "One application; every one when left out"},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Path patterns such as [\"/api/*\"]; every path when left out"},
-                "for": {"type": "string", "description": "How long, such as 10m; needed with a mode"},
-                "reset": {"type": "boolean"},
-            }),
-            required: &[],
-            command: |arguments| {
-                let mut command = words(&["logging", "access"]);
-
-                if let Some(mode) = arguments.get("mode").and_then(Value::as_str) {
-                    command.push(mode.to_owned());
-                }
-
-                command.extend(option(arguments, "app", "--app"));
-
-                if let Some(paths) = arguments.get("paths").and_then(Value::as_array) {
-                    for path in paths.iter().filter_map(Value::as_str) {
-                        command.extend(["--path".to_owned(), path.to_owned()]);
-                    }
                 }
 
                 command.extend(option(arguments, "for", "--for"));

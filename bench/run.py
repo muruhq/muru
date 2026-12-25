@@ -95,7 +95,7 @@ def muru_command(
     ]
 
     if not access_log and "--access-log" in flags:
-        command += ["--access-log", "off"]
+        command += ["--access-log", "none"]
 
     return command
 

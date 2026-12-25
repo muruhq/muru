@@ -40,6 +40,8 @@ pub mod detour;
 pub mod development;
 pub mod endpoints;
 pub mod errors;
+pub mod filters;
+pub mod finished;
 pub mod grpc;
 pub mod headers;
 pub mod health;
@@ -61,6 +63,7 @@ pub mod routing;
 pub mod rules;
 pub mod static_files;
 pub mod tls;
+mod told;
 pub mod toolbar;
 pub mod tunnel;
 pub mod uploads;
@@ -2612,6 +2615,10 @@ async fn serve<I>(
                     limits: Arc::clone(&in_force),
                     server_name: None,
                     virtual_host: routing.host_name(host.as_deref(), &listener),
+                    names: shared
+                        .access_log
+                        .wants_hosts()
+                        .then(|| routing.names_of(host.as_deref(), &listener)),
                     app,
                     release,
                     group,
@@ -2619,6 +2626,7 @@ async fn serve<I>(
                     mount: String::new(),
                     mount_path: String::new(),
                     stripped: String::new(),
+                    route: Arc::default(),
                     sendfile: Arc::default(),
                     precompressed: precompressed_for(
                         compression,
@@ -2635,6 +2643,12 @@ async fn serve<I>(
                     read,
                     client_target: (!hops.is_empty() || rewrites.is_some())
                         .then(|| client_target.clone()),
+                    app_path: match &decision {
+                        routing::Decision::Serve { selection, .. } => {
+                            app_path(selection, parts.uri.path(), &client_target)
+                        }
+                        _ => None,
+                    },
                     hops: hops.clone(),
                     errors,
                     handler: handling.as_ref().map(|_| link::HANDLER_TIMEOUT),
@@ -2884,6 +2898,7 @@ async fn serve<I>(
                             context.mount = selection.mount;
                             context.mount_path = selection.script_name;
                             context.stripped = selection.stripped;
+                            context.route = selection.route;
                             context.detour = selection.detour;
                             context.sendfile = selection.sendfile;
                             context.grpc_web = selection.grpc_web;
@@ -3136,6 +3151,9 @@ async fn serve<I>(
                                 context.mount = selection.mount.clone();
                                 context.mount_path = selection.script_name.clone();
                                 context.stripped = selection.stripped.clone();
+                                context.route = Arc::clone(&selection.route);
+                                context.app_path =
+                                    app_path(&selection, parts.uri.path(), &client_target);
                                 context.detour = selection.detour.clone();
                                 context.sendfile = Arc::clone(&selection.sendfile);
                                 context.grpc_web = Arc::clone(&selection.grpc_web);
@@ -3800,6 +3818,15 @@ fn rewrite_request(
     rewritten.notes.push(note);
 
     Ok(())
+}
+
+/// Section 11.2: the path a selection's release sees of the request at
+/// `path`, which its record keeps when it is not the client's.
+fn app_path(selection: &routing::Selection, path: &str, client_target: &str) -> Option<String> {
+    let seen = selection.path_seen(path);
+    let client = client_target.split('?').next().unwrap_or_default();
+
+    (seen != client).then(|| seen.to_owned())
 }
 
 /// Section 4.23: note on a request's record the rule whose redirect

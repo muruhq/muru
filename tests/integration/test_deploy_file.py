@@ -79,6 +79,28 @@ def test_a_deploy_takes_the_projects_application_and_reads_its_deploy_file(
         shown = json.loads(daemon.muructl("release", "show", "shop@r2", "--json").stdout)
         assert shown["threads"] == 3, shown
 
+        # A cap the file changes is the one the release is held to, by the
+        # dry run as by the deploy (issue 1428).
+
+        settings = project / "pyproject.toml"
+        settings.write_text(
+            settings.read_text().replace("[tool.muru]\n", "[tool.muru]\nmax_body_size = '20MB'\n")
+        )
+        capped = tmp_path / "capped.toml"
+        capped.write_text(
+            'deployment = "local"\n\n[app.shop.limits]\nmax_body_size = "5MB"\n\n'
+            f"[app.shop.places]\ndatasets = '{project / 'datasets'}'\n"
+        )
+        lowered = (
+            "the release asks for max_body_size 20MB; lowered to the cap of 5MB (application "
+            "shop's limits)"
+        )
+        command = ["deploy", str(project), *python, "-f", str(capped)]
+        planned = daemon.muructl(*command, "--dry-run", "--json").stdout
+        assert json.loads(planned)["lowered"] == [lowered], planned
+        assert '"text": "5MB"' in planned, planned
+        assert f"muru: warning: {lowered}" in daemon.muructl(*command).stderr
+
         # What a deploy does not read is refused, each with what to use.
 
         for text, expected in [
@@ -96,7 +118,7 @@ def test_a_deploy_takes_the_projects_application_and_reads_its_deploy_file(
             assert expected in refused.stderr, refused.stderr
             assert "muructl apply -f" in refused.stderr, refused.stderr
 
-        assert len(daemon.releases("shop")) == 2, "a refused file makes no release"
+        assert len(daemon.releases("shop")) == 3, "a refused file makes no release"
 
         # --no-file reads none, so the application keeps what the last
         # file gave it.

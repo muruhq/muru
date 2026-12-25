@@ -196,7 +196,21 @@ pub struct Sampler {
 impl Sampler {
     /// The point for a reading taken at `unix_s`, from its difference
     /// with the previous reading; the first reading yields nothing.
+    ///
+    /// Each point has a second of its own (issue 1389). Readings a second
+    /// apart can fall in one second of the clock, when the first of them
+    /// was late, so the second takes the next one, and the clock is even
+    /// with it again after the gap that follows. A third yields nothing,
+    /// and what it counted is in the next point, so points are never more
+    /// than a second ahead. A clock set back by more than that is
+    /// followed.
     pub fn observe(&mut self, unix_s: u64, reading: Reading) -> Option<Point> {
+        let unix_s = match &self.previous {
+            Some((then, _)) if *then == unix_s => unix_s + 1,
+            Some((then, _)) if *then == unix_s + 1 => return None,
+            _ => unix_s,
+        };
+
         let (then, previous) = self.previous.replace((unix_s, reading.clone()))?;
         let elapsed = unix_s.saturating_sub(then).max(1) as f64;
         let requests = (reading.requests_total - previous.requests_total).max(0.0);
@@ -631,6 +645,40 @@ mod tests {
     }
 
     #[test]
+    fn each_point_has_a_second_of_its_own_and_no_request_is_lost() {
+        // The clock's second at each reading, a request between each two
+        // (issue 1389): two readings in one second and the gap after, a
+        // burst of readings after a stall, and a clock set back.
+
+        let clock = [
+            100, 100, 102, 103, 110, 110, 110, 110, 111, 112, 113, 90, 91,
+        ];
+        let mut sampler = Sampler::default();
+        let mut seconds = Vec::new();
+        let mut counted = 0.0;
+        let mut last = 100;
+
+        for (index, unix_s) in clock.into_iter().enumerate() {
+            let taken = reading(index as f64, 0.0, &[index as f64; 7]);
+
+            let Some(point) = sampler.observe(unix_s, taken) else {
+                continue;
+            };
+
+            counted += point.requests * point.unix_s.saturating_sub(last).max(1) as f64;
+            last = point.unix_s;
+            seconds.push(point.unix_s);
+        }
+
+        assert_eq!(
+            seconds,
+            [101, 102, 103, 110, 111, 112, 113, 114, 90, 91],
+            "in order and one to a second, until the clock goes back"
+        );
+        assert_eq!(counted, 12.0, "a request between each two readings");
+    }
+
+    #[test]
     fn minutes_fold_once_the_minute_is_over() {
         let history = History::new();
 
@@ -653,5 +701,21 @@ mod tests {
     fn an_empty_histogram_has_no_quantile() {
         assert_eq!(quantile(&[], 0.5), 0.0);
         assert_eq!(quantile(&[(1.0, 0.0), (f64::INFINITY, 0.0)], 0.5), 0.0);
+    }
+
+    /// Issue 1455: a percentile between two of the buckets above 10
+    /// seconds, and one past the largest of an edge that has none there.
+    #[test]
+    fn a_percentile_above_ten_seconds_is_a_figure() {
+        let later = f64::INFINITY;
+        let slow = [
+            (10.0, 0.0),
+            (30.0, 0.0),
+            (60.0, 20.0),
+            (300.0, 20.0),
+            (later, 20.0),
+        ];
+        assert_eq!(quantile(&slow, 0.5), 45.0);
+        assert_eq!(quantile(&[(10.0, 0.0), (later, 20.0)], 0.5), 10.0);
     }
 }

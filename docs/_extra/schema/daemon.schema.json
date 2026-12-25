@@ -401,6 +401,31 @@
       },
       "type": "object"
     },
+    "EventLevel": {
+      "description": "How serious an event is, the least serious first.",
+      "oneOf": [
+        {
+          "const": "info",
+          "description": "Something happened as it should.",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "description": "Something an operator may want to know of.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Something may need attention.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Something failed.",
+          "type": "string"
+        }
+      ]
+    },
     "EventSink": {
       "additionalProperties": false,
       "description": "An `[[events.sink]]` entry: a webhook that receives events as signed CloudEvents requests.",
@@ -410,12 +435,9 @@
           "default": "webhook",
           "description": "The kind of sink; only webhook for now."
         },
-        "levels": {
-          "description": "Levels delivered (info, notice, warning, error); every level when empty.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
+        "level": {
+          "$ref": "#/$defs/EventLevel",
+          "description": "The least serious level delivered: events of it and of the more serious levels are, and every event without it."
         },
         "name": {
           "description": "The sink's name.",
@@ -473,6 +495,54 @@
       },
       "type": "object"
     },
+    "FilterNames": {
+      "anyOf": [
+        {
+          "description": "One entry.",
+          "type": "string"
+        },
+        {
+          "description": "Entries, any of which a request may match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A list of request filters, of which one alone may be written as a string."
+    },
+    "FilterStatus": {
+      "anyOf": [
+        {
+          "description": "One status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "A range or a class of them, or one written as text.",
+          "type": "string"
+        }
+      ],
+      "description": "A status a request filter matches: a number, a range such as `500-503` or a class such as `4xx`."
+    },
+    "FilterStatuses": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FilterStatus",
+          "description": "One status, range or class."
+        },
+        {
+          "description": "Several, any of which a response may have.",
+          "items": {
+            "$ref": "#/$defs/FilterStatus"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "The statuses a request filter matches, of which one alone may be written without a list."
+    },
     "ForwardedHeaders": {
       "description": "How forwarding headers are left after they have been applied.",
       "oneOf": [
@@ -487,6 +557,34 @@
           "type": "string"
         }
       ]
+    },
+    "GroupMatch": {
+      "additionalProperties": false,
+      "description": "The requests a worker group takes for its paths: every list given must name the request's class, host or method.",
+      "properties": {
+        "client_class": {
+          "description": "Client classes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "host": {
+          "description": "Hosts: a virtual host's name or a name it answers to, or under `muructl run` the name the request carries.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "method": {
+          "description": "Methods, compared in upper case.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     },
     "HostTls": {
       "additionalProperties": false,
@@ -819,12 +917,12 @@
       "description": "The `[logs]` table of the daemon's file: how the daemon rotates the log files it and its processes write, which records the access log writes, and whether its standard streams carry the time.",
       "properties": {
         "access_log": {
-          "default": "on",
-          "description": "Which requests the access log writes: `on` (the default), `errors` (4xx and 5xx responses, requests at least `slow`, and WebSockets that closed other than normally or going away) or `off`. Requests not written are still counted in the metrics and shown on the dashboard.",
-          "type": "string"
+          "$ref": "#/$defs/FilterNames",
+          "default": "all",
+          "description": "Which requests the access log writes: those that match one of these request filters at least, as one name or a list. `errors` is 4xx and 5xx responses but 404 and WebSockets that closed badly, `http-errors` every 4xx and 5xx response, `http-errors:5xx` those of one kind, `http-errors:404` those with one status, `slow` a request of a second or more, `slow:500ms` one of at least that time and `path:/api` a path and what is under it; `all` (the default) and `none` stand alone. Requests not written are still counted in the metrics and shown on the dashboard."
         },
         "access_log_exclude": {
-          "description": "Paths whose requests the access log leaves out: `*` matches any run of characters and `?` one, for example `/static/*`.",
+          "description": "The requests the access log leaves out: those that match one of these request filters, for example `path:/healthz`.",
           "items": {
             "type": "string"
           },
@@ -886,11 +984,6 @@
           "description": "Rotate a file that reaches this size, for example 100MB.",
           "type": "string"
         },
-        "slow": {
-          "default": "1s",
-          "description": "How slow a request is to be written under `access_log = \"errors\"`.",
-          "type": "string"
-        },
         "timestamps": {
           "default": false,
           "description": "Put the full UTC time in front of every line the daemon writes to standard output and standard error, as `--timestamps` does, for a supervisor that stamps nothing. Files always carry the time.",
@@ -901,11 +994,16 @@
     },
     "Metrics": {
       "additionalProperties": false,
-      "description": "The `[metrics]` table: where the daemon serves the Prometheus exposition.",
+      "description": "The `[metrics]` table: where the daemon serves the Prometheus exposition, and what it measures for it.",
       "properties": {
         "listen": {
           "description": "The address `/metrics` is served on, an internal one such as 127.0.0.1:9464; not served when omitted.",
           "type": "string"
+        },
+        "request_cpu": {
+          "default": true,
+          "description": "Whether the CPU time of each request on an application thread is measured, for the metrics, the access log and the records of requests.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -1096,6 +1194,76 @@
         }
       ],
       "description": "One key part or several."
+    },
+    "RequestFilter": {
+      "additionalProperties": false,
+      "description": "A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.",
+      "properties": {
+        "all_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters that all have to match."
+        },
+        "any_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters, at least one of which has to match: names, `http-errors:STATUS`, `slow:DURATION` and `path:PATTERN`."
+        },
+        "app": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The application the request is for, or a list of them. A key of a filter for the whole node alone."
+        },
+        "exact": {
+          "default": false,
+          "description": "Whether each of `paths` covers that path alone, and not the paths under it.",
+          "type": "boolean"
+        },
+        "group": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The worker group that served the request, or a list of them."
+        },
+        "match": {
+          "$ref": "#/$defs/GroupMatch",
+          "description": "The client classes, hosts and methods of the requests, each list any of its entries."
+        },
+        "name": {
+          "description": "The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names.",
+          "type": "string"
+        },
+        "none_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters none of which may match."
+        },
+        "paths": {
+          "description": "Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them."
+        },
+        "slower_than": {
+          "description": "The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/FilterStatuses",
+          "description": "The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these."
+        },
+        "virtual_host": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone."
+        },
+        "websocket_close": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
     },
     "SecretDefault": {
       "additionalProperties": false,
@@ -1406,6 +1574,13 @@
       },
       "description": "Rate limits by name, from the daemon's own file or an applied one.",
       "type": "object"
+    },
+    "request_filter": {
+      "description": "Request filters: names for some requests, which `access_log`, `access_log_exclude` and the lists of `muructl requests --follow` choose them by, from the daemon's own file or an applied one. A filter here is for every application, and takes the place of one of its name that an application or its project defines.",
+      "items": {
+        "$ref": "#/$defs/RequestFilter"
+      },
+      "type": "array"
     },
     "secrets": {
       "$ref": "#/$defs/Secrets",

@@ -117,18 +117,88 @@ shop@r7              reports      0       -              2/4      4.1s          
 ```
 
 `--list` lists them, the oldest first, with `--limit` (100) on how many:
-the age, whether the request is queued or running, its kind, the worker
-that has it, the method and target, the client and the request id.
 
 ```console
-$ muructl requests shop --list --limit 5
-AGE      STATE    KIND            WORKER  REQUEST                                  CLIENT           REQUEST-ID
-1m02s    running  wsgi            1       GET /checkout                            10.0.0.7         01M5R1GN3RD59QX94CBQH28ENT
-31.0s    running  asgi            0       GET /live/summary                        10.0.0.9         01M5R1GN3RD59QX94CBQH28ENV
-4.1s     running  wsgi            1       GET /reports/annual                      10.0.0.7         01M5R1GN3RD59QX94CBQH28ENW
-1.2s     queued   -               -       GET /reports/monthly                     10.0.0.12        01M5R1GN3RD59QX94CBQH28ENX
-0.8s     running  wsgi streaming  0       GET /events                              10.0.0.3         01M5R1GN3RD59QX94CBQH28ENY
+$ muructl requests shop --list --limit 4
+AGE     PHASE     STAGE     KIND   WORKER   PID     THREAD   QUEUED   CPU     STATUS   HEAD   BYTES   ROUTE   REQUEST                CLIENT      REQUEST-ID
+1m02s   waiting   handler   wsgi   1        48190   3        0.2ms    12ms    -        -      -       /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
+31.0s   waiting   loop      asgi   0        48188   -        0.2ms    -       -        -      -       /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
+4.1s    sending   handler   wsgi   1        48190   0        1.31s    2.64s   200      85ms   812kB   /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
+1.2s    queued    -         -      -        -       -        -        -       -        -      -       /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
 ```
+
+| Column | Meaning |
+| --- | --- |
+| `PHASE` | `queued` for a worker, `waiting` for the response head, `sending` the body, or `sending-file` when the edge sends it from a file the application handed it |
+| `STAGE` | [How far it has got in its worker](#how-far-a-request-has-got): `pickup`, `gil`, `prepare`, `loop` or `handler`. `-` for a request that is queued, and until its worker has said |
+| `WORKER`, `THREAD` | The worker that has the request, and which of its application threads the request is on, by the number the [access log's record](logging.md#the-json-line) has for it. `THREAD` is `-` for a request that is queued, for one on an event loop, and for the first fifth of a second or so in its worker |
+| `PID` | The process ID of that worker. A worker that takes the place of another has its index, and the two can both have requests for a while, which the process ID tells apart |
+| `QUEUED` | How long it waited for a worker |
+| `CPU` | The CPU time its application thread has used for it, as of the last second or so. `-` for a request that has been on no application thread, until its worker has said, and where the [CPU time of requests](metrics.md#the-cpu-time-of-requests) is not measured |
+| `STATUS`, `HEAD` | The response's status, and how long after the worker took the request its head arrived |
+| `BYTES` | How much of the body has been sent |
+| `ROUTE` | The path of the route that took it, as it is configured, and `-` for an application that is served without a route, as under a development run |
+
+A `MOUNT` and a `CLASS` column show when a request in the list is on a
+named mount or has a client class other than `default`. The target has as
+much of the query string as [the access log's
+records](logging.md#the-query-string) keep.
+
+`--detail` with `--list` also asks each worker what it knows of its
+requests. A worker answers without the GIL, so one whose threads are stuck
+in an extension answers too, and one that does not answer within a second
+leaves its columns empty:
+
+```console
+$ muructl requests shop --list --detail --limit 4
+AGE     PHASE     STAGE     KIND   WORKER   PID     THREAD   QUEUED   CPU     STATUS   HEAD   BYTES   PICKUP   GIL     PREPARE   LOOP    NATIVE   APPLICATION   BLOCKED   SYNC-THREADS   TIMEOUT     ROUTE   REQUEST                CLIENT      REQUEST-ID
+1m02s   waiting   handler   wsgi   1        48190   3        0.2ms    12ms    -        -      -       0.1ms    0.3ms   0.1ms     -       48213    call          -         -              timed-out   /       GET /checkout          10.0.0.7    01M5R1GN3RD59QX94CBQH28ENT
+31.0s   waiting   handler   asgi   0        48188   -        0.2ms    -       -        -      -       0.1ms    0.2ms   0.1ms     412ms   -        -             -         140213         -           /live   GET /live/summary      10.0.0.9    01M5R1GN3RD59QX94CBQH28ENV
+4.1s    sending   handler   wsgi   1        48190   0        1.31s    2.64s   200      85ms   812kB   0.1ms    0.2ms   0.1ms     -       48209    iteration     output    -              -           /       GET /reports/annual    10.0.0.7    01M5R1GN3RD59QX94CBQH28ENW
+1.2s    queued    -         -      -        -       -        -        -       -        -      -       -        -       -         -       -        -             -         -              -           /       GET /reports/monthly   10.0.0.12   01M5R1GN3RD59QX94CBQH28ENX
+```
+
+| Column | Meaning |
+| --- | --- |
+| `PICKUP`, `GIL`, `PREPARE`, `LOOP` | How long the request was at each [stage](#how-far-a-request-has-got) before `handler`. `-` until it is past the stage, and for one it does not go through |
+| `NATIVE` | The native ID of the request's thread, as `top -H` and `py-spy` show it |
+| `APPLICATION` | How far a WSGI application is: in the `call`, in the `iteration` of its response, or in its response's `close`. `-` while the thread waits for the GIL before the call, and for an ASGI application |
+| `BLOCKED` | What the thread waits for in Muru: `input`, more of the request body from the client, or `output`, the client taking more of the response |
+| `SYNC-THREADS` | The Python identifiers of the threads that run synchronous code for a request on the event loop |
+| `TIMEOUT` | `timed-out` once the soft timeout has interrupted it, `exempt` when the timeouts do not apply to it, and `abandoned` when the worker has given it up and the client has its answer |
+
+### How far a request has got
+
+A request goes through these stages in its worker, which are the
+[phases](metrics.md#where-a-requests-time-goes) that its record and the metrics
+have times for:
+
+| Stage | The request |
+| --- | --- |
+| `pickup` | waits for a thread of the worker to start it |
+| `gil` | has a thread, which waits for the GIL |
+| `prepare` | has its environ or scope built |
+| `loop` | waits for the event loop to run it for the first time: an ASGI request, or one a WSGI view [handed](handoff.md) to ASGI |
+| `handler` | is in the application |
+
+The stage tells what a request without a response waits for. Several
+requests at `gil` are behind one that does not let go of the GIL, and
+several at `loop` are behind code that blocks the event loop. Later waits
+for either happen within `handler`, which says that the application has
+started and not that it is running at this moment.
+
+The CPU time tells the two apart. For a request on an application thread,
+the worker reads what that thread has used for it at half a second, at one
+second, and every second from then. A `CPU` that grows by about a second
+each second belongs to a request that computes, and one that stays the
+same to a request that waits, for a database or a lock. The time is user
+and system time of that thread alone: threads and processes the
+application starts are not counted.
+
+A worker says how far a request has got once it has had the request for a
+fifth of a second without a response head, so a quick request shows a
+stage only while its body is sent. It says so without the GIL, so a
+request that holds the GIL shows its thread and its CPU time too.
 
 A request's kind is what the edge can tell of it as of now: `wsgi` or
 `asgi` by the side of the worker it was sent to, `wsgi streaming` or
@@ -147,6 +217,266 @@ both WSGI and ASGI. What a worker does inside a request, such as a
 thread waiting at `breakpoint()`, stays with `debug stacks` and
 `debug status`. The command works against the daemon, a development run
 and `muructl serve`, and `--json` gives the same figures.
+
+### The process of a worker
+
+`muructl release show` lists each worker of a release with its index, its
+process ID and its state. The process ID of a request, in flight or
+finished, is that of one of them, and it is what `top` and `py-spy` ask
+for. The index alone does not say which process it was once a worker has
+been replaced.
+
+The operating system can use a process ID again after the process has
+ended. For an earlier request, read it together with the time, the
+release, the worker group and the index.
+
+## Requests as they finish
+
+`muructl requests --follow` prints each request as it finishes, until
+interrupted: the time the request arrived,
+the status, the method and target, the total time, the release, and the
+worker that served it with [its process ID](#the-process-of-a-worker).
+
+```console
+$ muructl requests shop --follow
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1 pid=48190
+2026-12-19T09:53:45.301Z 404 GET /favicon.ico 0.3ms shop@r7
+```
+
+A WebSocket has two lines, as it has in [the access
+log](logging.md#the-access-log): one when the application accepts it,
+and one when it closes, which ends with who closed it and the close
+code, as `websocket=client:1000`.
+
+The requests shown do not depend on the access log. A request is
+printed whether or not the access log is on, whatever its mode, format
+and exclusions are.
+
+The application is optional, and these options narrow what is printed:
+
+| Option | Prints |
+| --- | --- |
+| `--release NAME` | Only the requests of this release |
+| `--group NAME` | Only the requests of this worker group |
+| `--virtual-host NAME` | Only the requests of this virtual host |
+| `--one-in N` | One request of every N |
+| `--max-per-second N` | About N requests a second at most, chosen evenly from each quarter of a second |
+| `--query mask` or `--query drop` | Less of each query string than [the access log's setting](logging.md#the-query-string) keeps |
+| `--any-of FILTERS` | Only the requests that match at least one of these [request filters](request-filters.md) |
+| `--all-of FILTERS` | Only the requests that match every one of these request filters |
+| `--none-of FILTERS` | Only the requests that match none of these request filters |
+| `--mark FILTERS` | Every request, with the names of those of these request filters it matches |
+| `--keep FILTERS` | With `--one-in` or `--max-per-second`, every request that matches at least one of these request filters, and a sample of the others |
+| `--keep-per-second N` | About N of those that `--keep` matches a second at most |
+| `--for DURATION` | What finishes in this long, such as `15s` or `10m`; then the command ends |
+| `--count N` | N requests; then the command ends |
+
+With both `--for` and `--count`, the command ends at whichever comes
+first. It ends with status 0 either way.
+
+A query string is printed as the access log's setting keeps it, so
+`--query` can hide more and never show more.
+
+With `--json` each request is one JSON object on a line, with the fields
+of the [access log's JSON line](logging.md#the-json-line) under the same
+names, `started_unix_ms` in place of `time`:
+
+```console
+$ muructl requests shop --follow --json --max-per-second 20 | jq -r 'select(.total_ms > 500) | .target'
+```
+
+The command never slows the server down. When it cannot keep up with
+the requests, some are passed over, and a line on standard error says
+how many:
+
+```text
+muructl: 1204 requests were passed over: the stream fell behind
+```
+
+With `--one-in` or `--max-per-second`, and without `--json`, a line on
+standard error says how many requests there were for those shown, as
+`muructl: 5 of 212 requests shown`.
+
+The command works against the daemon, a development run and `muructl
+serve`. A request still in flight is not printed until it finishes;
+[`muructl requests`](#requests-in-flight) without `--follow` shows those.
+
+### Choosing requests with filters
+
+`--any-of`, `--all-of` and `--none-of` each take a list of request
+filters, separated by commas. A request is printed when it passes every
+list given and the other options.
+
+```console
+$ muructl requests --follow --any-of errors,slow:200ms --none-of path:/healthz
+$ muructl requests shop --follow --all-of errors,path:/api --for 10m
+```
+
+[Request filters](request-filters.md) has what an entry can be: `errors`,
+`http-errors`, `http-errors:STATUS`, `websocket-errors`, `slow`,
+`slow:DURATION`, `path:PATTERN` and the name of a [filter you
+define](request-filters.md#defining-a-filter), which `muructl filters`
+lists. With an application named, a path is the one the
+application sees. With none named, it is the path the client asked for.
+
+The lists are applied on the server, before `--one-in` and
+`--max-per-second`. A sample of a busy server's errors is a sample of the
+errors alone, and every error is printed while there are fewer than the
+rate asked for. Each list takes 16 entries at most.
+
+`--mark` takes a list too, and leaves out no request. Each line ends with
+the entries the request matches, so it shows what a filter misses beside
+what it catches:
+
+```console
+$ muructl requests shop --follow --mark errors,slow:200ms
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1 pid=48190
+2026-12-19T09:53:45.301Z 200 GET /reports 412.0ms shop@r7 worker=0 pid=48188 marked=slow:200ms
+2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 pid=48188 marked=errors,slow:200ms
+```
+
+When sampling leaves requests out, the line on standard error that says
+how many there were also says how many of them each entry matched.
+
+### Keeping some requests out of the sampling
+
+`--keep` takes a list of the requests that `--one-in` and
+`--max-per-second` do not hold for, so that the few that matter are
+printed beside a sample of the rest:
+
+```console
+$ muructl requests --follow --max-per-second 50 --keep http-errors:5xx,slow
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1 pid=48190
+2026-12-19T09:53:45.977Z 500 GET /reports 230.6ms shop@r7 worker=0 pid=48188 kept
+muructl: 14 of 1250 requests shown, 1 of the 1 that match --keep
+```
+
+It chooses nothing by itself: a request has to pass the other options
+first. `--keep-per-second` bounds these requests, and
+`--max-per-second` then bounds the others alone. With neither `--one-in`
+nor `--max-per-second` every request is printed, and `--keep` only marks
+those it matches with `kept`.
+
+### Names that are not defined
+
+A name that is not defined matches no request, and a warning on standard
+error says so. When a reload, an apply or a deploy defines it, the
+stream uses the definition from then on. With `--strict` the command
+does not start instead.
+
+### The stream in the admin API
+
+The command reads `WatchRequests`, a streaming call of the admin API,
+which a program can call directly with the definitions `muructl proto
+export` writes. Its request, `WatchRequestsRequest`, has `app`,
+`release`, `group`, `virtual_host`, `one_in`, `max_per_second`,
+`query`, `any_of`, `all_of`, `none_of`, `mark`, `keep`,
+`keep_per_second` and `strict`, as the options above, and `in_flight_limit` and `in_flight_min_age_ms`, which ask for the
+[requests in flight](#the-requests-in-flight-in-the-stream) too. It answers with a `RequestBatch` about
+every quarter of a second, including one with no requests when none
+finished, so a reader can tell a quiet server from a stream that
+stopped. A batch is sent sooner when it reaches about 2 MiB of finished
+requests, which keeps it under the 4 MiB that a gRPC client accepts by
+default; with `max_per_second` it holds a smaller sample instead. With
+`keep` as well, the others are left out before the requests kept, and
+when nothing limits those it is sent sooner. A batch has:
+
+| Field | Meaning |
+| --- | --- |
+| `requests` | The requests that finished in the interval and were kept, each a `FinishedRequest`, in the order they finished |
+| `finished` | How many requests of the application, release, worker group and virtual host asked for finished in the interval, before the three lists |
+| `matched` | How many of those passed the lists, before `one_in` and `max_per_second` |
+| `marked` | For each entry of `mark`, its `entry` and how many of the matched `requests` it matches |
+| `keep_matched` | How many of the `matched` requests an entry of `keep` matches, before any sampling or limit. Not set in a stream without `keep` |
+| `missed` | How many records were passed over, before the filters, because the reader fell behind |
+| `from_unix_ms`, `until_unix_ms` | The interval the batch covers |
+| `one_in`, `max_per_second`, `keep_per_second` | The sampling in force |
+| `unresolved` | The entries that name a filter which is not defined now, each with its `entry`, its `list`, the `release` it is looked up for when the stream names an application, and the warning as `message` |
+
+To estimate totals from a sampled stream, multiply what is counted from
+a batch's `requests` by `matched` divided by the number of requests in
+the batch.
+
+With `keep`, each request sent says in `kept` whether it is one that
+`keep` matches, and the two parts are scaled apart:
+
+| Part | Multiply by |
+| --- | --- |
+| Requests with `kept` set | `keep_matched` divided by how many of them the batch has |
+| The others | `matched` less `keep_matched`, divided by how many of them the batch has |
+
+A batch can have none of a part though some matched, as with a large
+`one_in`. Add up the counts and the requests of several batches then, and
+divide the sums.
+
+Under the daemon the stream continues when the edge is replaced or
+restarted, with a gap of up to about a second in which no batch is
+sent. It ends when the daemon itself is replaced by `muructl daemon
+upgrade`, and the reader calls again.
+
+### The requests in flight in the stream
+
+With `in_flight_limit` set in the call, each batch also says what changed
+in the requests in flight since the batch before, so that a program can
+keep a table of them and show a request while it runs or waits:
+
+| Field | Meaning |
+| --- | --- |
+| `in_flight` | The requests that are new to the reader and those that changed, each whole as an `InFlightRequest`, the message `muructl requests --list` reads. A request changes when a worker takes it, when the thread it is on becomes known or is another one, when its stage changes, when there is a new reading of its CPU time, when it is handed to the event loop or back, and when its response head arrives. `age_ms` and `bytes` are as they were when the batch was made, and a request in which only they grew is not sent again |
+| `in_flight_left` | Those to take out of the table, each with its `request_id`, and `finished`, which is false for one that is in flight still and no longer passes the filters |
+| `in_flight_waiting` | How many more there are to tell of, when a batch has no room for them. The next batches have them |
+| `in_flight_min_age_ms` | The age from which a request is told of, as it is in force |
+| `in_flight_reset` | Empty the table first: the batch is the first of the stream, or the first from an edge that took the place of another |
+
+For each batch, empty the table if `in_flight_reset` is set, take out
+`in_flight_left`, then put in `in_flight` by `request_id`.
+
+- `in_flight_limit` is the most entries one batch has in `in_flight`, up to
+  1000. A batch also stops at about 1 MiB of them, for requests with long
+  URLs.
+- `in_flight_min_age_ms` is a second when it is not set, and at least 250.
+- `app`, `release`, `group`, `virtual_host`, `any_of`, `all_of` and
+  `none_of` choose these requests too, and `mark` marks them. `slow` and
+  `slower_than` are compared with the age so far. A filter that asks for a
+  status, a reason or how a WebSocket closed matches no request in flight,
+  so `errors` in `none_of` leaves none of them out.
+- `one_in`, `max_per_second` and `keep` do not apply to them.
+- `target` has as much of the query string as the request's record will
+  have.
+
+A request in flight has its `host`, `virtual_host` and `client_class`, and
+`app_path`, the path the application sees when that is not the one the
+client asked for. These fields say where it is:
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | `queued`, `waiting for head` or `sending body` |
+| `queue_ms` | How long it waited for a worker, as `queue_ms` of its record will have it. Not set while it is queued |
+| `dispatched_unix_ms` | When a worker took it. Not set while it is queued |
+| `worker`, `worker_pid` | The worker that has it, by its index within its group, and [its process ID](#the-process-of-a-worker). `worker` is -1 and `worker_pid` is not set while it is queued |
+| `thread` | The application thread it is on, by the number `thread` of its record has. Not set, which is not the same as thread 0, while the request is queued, while it is on an event loop, and until its worker has said |
+| `stage` | [How far it has got in its worker](#how-far-a-request-has-got): `pickup`, `gil`, `prepare`, `loop` or `handler`. Empty until its worker has said |
+| `pickup_ms`, `gil_ms`, `prepare_ms`, `loop_ms` | How long it was at each stage before `handler`, as the fields of the same names of its record will have it. Not set until it is past the stage, and for one it does not go through |
+| `cpu_ms` | The CPU time its application thread had used for it at `progress_at_ms`. Not set for a request that has been on no application thread, until its worker has said, and where the [CPU time of requests](metrics.md#the-cpu-time-of-requests) is not measured |
+| `progress_at_ms` | When its worker last said how far it had got, in milliseconds from when the worker received it. Not set until it has |
+| `status`, `app_ms` | The response's status, and how long after `dispatched_unix_ms` its head arrived. Not set before that |
+| `bytes`, `sent_by_edge` | How much of the body has been sent, and whether the edge sends it from a file |
+| `mount`, `route_path` | The mount, and the path of the route that took the request, empty for one served without a route |
+
+A worker says how far a request has got, and which thread it is on, once
+it has had the request for 200 to 225 ms, also when the request holds the
+GIL or waits for it, and with the response head for one that is quicker. A
+reader has it with the batch after that, so about half a second after the
+worker received the request at the latest. The worker says it again as the
+stage or the thread changes, until the response head, and for a request on
+an application thread at 500 ms, at 1 s and every second from then until
+the request leaves the thread. The difference between two readings of
+`cpu_ms`, divided by that of `progress_at_ms`, is the share of a CPU the
+request used between them.
+
+A request that the application hands to the event loop has no `thread` from
+then on, while its record keeps the thread it began on. Its `cpu_ms` stays
+what it used on that thread.
 
 ## Stacks
 
@@ -823,12 +1153,10 @@ Everything is under one directory named as the file is.
 | `config/effective.toml` | The configuration in force as `muructl deployment show --effective` writes it: applications, releases, virtual hosts and routes as the active overlays leave them |
 | `config/in-force.json` | What is in force outside the configuration: each rollout and where it stands, the sizes releases are pinned at, the applications and virtual hosts in maintenance mode, and each overlay's state |
 | `config/daemon.toml` | The daemon's own configuration file |
-| `config/access-log-overrides.json` | The changes `muructl logging access` has in force |
 | `config/logging-setup.json` | The logging and warnings setup each running release's workers have in force, by `APP@RELEASE`, as [`muructl debug logging`](#logging-setup) gives it with `--json` |
 | `config/logger-levels.json` | The logger levels `muructl logging level` has changed in each running release's workers, by `APP@RELEASE`, as the command lists them with `--json` |
 | `config/routing-snapshot.json` | The version of the routing snapshot in force, which an access log record's `snapshot` names |
 | `config/changes.jsonl` | The events of the window that changed the configuration: an apply or a reload, traffic moved, a deploy, a rollout's step, an overlay starting or ending |
-
 | `logs/` | The logs of the window, by their names in the log directory: `access.log`, `edge.log`, `daemon.log`, a file virtual hosts name for their records, and each release's output as `apps/APP/RELEASE.log` |
 | `live/APP@RELEASE/status.json` | Each worker's state, requests and memory, as [`muructl debug status --json`](#status) gives them |
 | `live/APP@RELEASE/stacks-1.json`, `stacks-2.json`, `stacks-3.json` | The workers' [stacks](#stacks), taken three times two seconds apart |
@@ -838,6 +1166,7 @@ Everything is under one directory named as the file is.
 | `live/processes.json` | The processes as `muructl status --processes --json` gives them, narrowed to the target's application when the bundle has one |
 | `figures/metrics.txt` | The [metrics](metrics.md) as a scrape reads them, the garbage collection figures among them |
 | `figures/scaling/APP@RELEASE.json` | Each worker group's scaling, as [`muructl scale status --json`](scaling.md) gives it |
+| `figures/history.json` | The history the dashboard's charts draw, for the window: `range`, `step_s` and `points`, each point the figures of one second when the window is an hour or less (`range` is `1h`) and of one minute when it is longer (`24h`). A point has `unix_s`, `requests_per_second`, `errors_per_second`, `p50_ms`, `p95_ms`, `mean_ms`, `in_flight`, `workers`, `websockets`, `phases` (the mean time per request in each phase, `edge_ms` to `body_ms`), `gil_wait_p95_ms`, `loop_wait_p95_ms`, `gc_pause_p95_ms`, `utilization`, `edge_loop_lag_p95_ms` and `edge_cpu`. The history is kept in memory from when the daemon, the run or `muructl serve` started |
 | `host/host.json` | The machine: the kernel, the CPUs, the load averages, the memory and how much is available, the limit on open files, the room on the file system of each of Muru's directories, and on Linux the limits of the daemon's and the edge's processes and of the container's cgroup |
 | `host/APP@RELEASE/packages.txt` | The distributions installed in the release's environment, each with its version |
 | `host/APP@RELEASE/uv.lock` and the like | The lock files of the release's source that are there: `uv.lock`, `pylock.toml`, `requirements.txt`, `poetry.lock`, `pdm.lock` and `Pipfile.lock` |
@@ -852,8 +1181,7 @@ and the events and logs of the node stay.
 The `live/` parts are of each release that has workers. One sample of
 the stacks cannot tell a thread that is stuck from one that is busy, so
 they are taken three times: a thread at the same place in all three is
-waiting there. The history the dashboard's charts draw is not in a
-bundle, and the manifest lists it as not collected.
+waiting there.
 
 An event in `failures/events.jsonl` carries in its sentence what was
 [captured](#automatic-captures) when it happened: where a request was

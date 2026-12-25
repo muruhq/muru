@@ -99,7 +99,7 @@ def test_the_run_table_sets_how_the_project_is_served(tmp_path: Path) -> None:
     directory = project(
         tmp_path / "project",
         f"port = {port}\nhttps = true\nhttps_port = {https_port}\nhosts = ['shop.localhost']\n"
-        "reload = false\naccess_log = 'errors'\naccess_log_file = 'errors.jsonl'\n"
+        "reload = false\naccess_log = 'http-errors'\naccess_log_file = 'errors.jsonl'\n"
         "dashboard = 'off'\n",
     )
     server = start(directory, dashboard=False)
@@ -112,7 +112,7 @@ def test_the_run_table_sets_how_the_project_is_served(tmp_path: Path) -> None:
         assert "watching" not in server.log()
         assert "dashboard" not in server.log()
 
-        # errors, to a file in the project: a 200 is not logged, a 404 is,
+        # HTTP errors, to a file in the project: a 200 is not logged, a 404 is,
         # and the terminal has no access lines.
 
         log = directory / "errors.jsonl"
@@ -203,8 +203,8 @@ def test_print_config_says_where_each_setting_came_from(tmp_path: Path) -> None:
 
     directory = project(
         tmp_path / "project",
-        "port = 8123\nhosts = ['table.localhost']\naccess_log = 'on'\n",
-        local="[run]\nhosts = ['local.localhost']\naccess_log = 'errors'\n",
+        "port = 8123\nhosts = ['table.localhost']\naccess_log = 'all'\n",
+        local="[run]\nhosts = ['local.localhost']\naccess_log = ['errors', 'slow:2s']\n",
     )
     pyproject = directory / "pyproject.toml"
     pyproject.write_text(
@@ -248,7 +248,10 @@ def test_print_config_says_where_each_setting_came_from(tmp_path: Path) -> None:
 
     document = tomllib.loads(printed)
     assert document["processes"] == 2 and document["threads"] == 6
-    assert document["run"]["port"] == 8123 and document["run"]["access_log"] == "errors"
+    assert document["run"]["port"] == 8123 and document["run"]["access_log"] == [
+        "errors",
+        "slow:2s",
+    ]
     assert document["run"]["hosts"] == ["table.localhost", "local.localhost", "flag.localhost"]
     assert "listener" not in document and "app" not in document
 

@@ -16,6 +16,10 @@ use muru_proto::edge::v1 as pb;
 use muru_proto::edge::v1::edge_control_server::{EdgeControl, EdgeControlServer};
 use tonic::{Request, Response, Status};
 
+type RequestBatches = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<muru_proto::admin::v1::RequestBatch, Status>> + Send>,
+>;
+
 /// The edge subcommands.
 #[derive(Subcommand)]
 pub enum EdgeCommand {
@@ -540,8 +544,8 @@ impl EdgeControl for Control {
         // Section 11.2: so do the access log's filters, for the records
         // completed from now on.
 
-        if let Some(filters) = muru_edge::access::Filters::from_snapshot(&snapshot) {
-            self.access_log.set_filters(filters);
+        if let Some(choices) = muru_edge::access::Choices::from_snapshot(&snapshot) {
+            self.access_log.set_choices(choices);
         }
 
         self.resolver.replace(certificates);
@@ -578,14 +582,11 @@ impl EdgeControl for Control {
         _: Request<pb::MetricsRequest>,
     ) -> Result<Response<pb::MetricsReport>, Status> {
         let routing = self.pools.current();
-        let samples = muru_edge::metrics::edge_samples(
-            self.access_log.metrics(),
-            &routing,
-            &self.connections,
-        )
-        .iter()
-        .map(muru_edge::metrics::Sample::to_message)
-        .collect();
+        let samples =
+            muru_edge::metrics::edge_samples(&self.access_log, &routing, &self.connections)
+                .iter()
+                .map(muru_edge::metrics::Sample::to_message)
+                .collect();
         Ok(Response::new(pb::MetricsReport { samples }))
     }
 
@@ -704,6 +705,21 @@ impl EdgeControl for Control {
             &request.app,
             request.limit as usize,
         )))
+    }
+
+    type WatchRequestsStream = RequestBatches;
+
+    async fn watch_requests(
+        &self,
+        request: Request<muru_proto::admin::v1::WatchRequestsRequest>,
+    ) -> Result<Response<Self::WatchRequestsStream>, Status> {
+        use futures::StreamExt as _;
+
+        let watch = muru_edge::finished::Watch::parse(&request.into_inner())
+            .map_err(Status::invalid_argument)?;
+        let batches = muru_edge::finished::watch(&self.access_log, watch);
+
+        Ok(Response::new(Box::pin(batches.map(Ok))))
     }
 
     async fn reopen_logs(

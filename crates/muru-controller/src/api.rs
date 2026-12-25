@@ -427,6 +427,7 @@ type EventStream = Pin<Box<dyn Stream<Item = Result<pb::Event, Status>> + Send>>
 type LogStream = Pin<Box<dyn Stream<Item = Result<pb::LogLine, Status>> + Send>>;
 type CommandStream = Pin<Box<dyn Stream<Item = Result<pb::CommandOutput, Status>> + Send>>;
 type DetourStream = Pin<Box<dyn Stream<Item = Result<pb::DetourMessage, Status>> + Send>>;
+type RequestBatches = Pin<Box<dyn Stream<Item = Result<pb::RequestBatch, Status>> + Send>>;
 
 /// Held by a detour's stream: when the stream is dropped, because its run
 /// went away or the daemon ended it, the daemon is told, and a detour it
@@ -667,7 +668,11 @@ impl Admin for Service {
         let maintenance = app_maintenance(&self.handle.store).map_err(internal)?(&app.name);
         let owners = self.handle.store.ownership().map_err(internal)?;
         Ok(Response::new(pb::App {
-            caps_in_force: self.caps_in_force(&app.name),
+            caps_in_force: self.caps_in_force(&crate::caps::Around::after(
+                &self.handle.store,
+                &app.name,
+                &[],
+            )),
             deployment: owner_of(&owners, Kind::App, &app.name),
             ..app_message(app, maintenance)
         }))
@@ -745,6 +750,7 @@ impl Admin for Service {
             .app(&request.app)
             .map(|app| app.settings)
             .unwrap_or_default();
+        let filters_were = self.filters();
 
         let settings = self
             .handle
@@ -765,10 +771,13 @@ impl Admin for Service {
             .map_err(Status::invalid_argument)?;
 
         // Section 4.6: the caps bound the releases that serve, and
-        // section 4.14: so do the application's own client classes, so
-        // the edge is told now.
+        // section 4.14: so do the application's own client classes, and
+        // section 11.2: its request filters, so the edge is told now.
 
-        if settings.limits != before.limits || settings.client_classes != before.client_classes {
+        if settings.limits != before.limits
+            || settings.client_classes != before.client_classes
+            || settings.request_filters != before.request_filters
+        {
             let (done, pushed) = oneshot::channel();
 
             self.handle
@@ -838,6 +847,7 @@ impl Admin for Service {
 
         Ok(Response::new(pb::AppSettings {
             notice,
+            warnings: self.filters().warnings(&filters_were, false),
             ..settings.to_message()
         }))
     }
@@ -941,54 +951,6 @@ impl Admin for Service {
         }))
     }
 
-    async fn override_access_log(
-        &self,
-        request: Request<pb::OverrideAccessLogRequest>,
-    ) -> Result<Response<pb::AccessLogOverrides>, Status> {
-        let request = request.into_inner();
-
-        if !request.app.is_empty() {
-            self.handle.store.app(&request.app).map_err(not_found)?;
-        }
-
-        let change = if request.reset || request.mode.is_empty() {
-            None
-        } else {
-            Some(
-                muru_edge::access::Override::requested(
-                    &request.mode,
-                    &request.app,
-                    &request.paths,
-                    Duration::from_millis(request.duration_ms),
-                )
-                .map_err(Status::invalid_argument)?,
-            )
-        };
-
-        let (done_tx, done_rx) = oneshot::channel();
-        self.handle
-            .commands
-            .send(Command::OverrideAccessLog {
-                change,
-                reset: request.reset.then_some(request.app),
-                done: done_tx,
-            })
-            .await
-            .map_err(|_| Status::unavailable(STOPPING))?;
-        let (overrides, reset) = done_rx
-            .await
-            .map_err(|_| Status::unavailable(STOPPING))?
-            .map_err(Status::failed_precondition)?;
-
-        Ok(Response::new(pb::AccessLogOverrides {
-            overrides: overrides
-                .iter()
-                .map(muru_edge::access::Override::to_admin_message)
-                .collect(),
-            reset: u32::try_from(reset).unwrap_or(u32::MAX),
-        }))
-    }
-
     async fn deploy(
         &self,
         request: Request<pb::DeployRequest>,
@@ -1040,6 +1002,7 @@ impl Admin for Service {
 
         let (created_tx, created_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
+        let made = spec.clone();
         self.handle
             .commands
             .send(Command::Deploy {
@@ -1067,6 +1030,10 @@ impl Admin for Service {
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::invalid_argument)?;
 
+        let filters = self.filter_report(&created.app, &created.id, &made, file.as_ref());
+        placing.notes.extend(filters.replaced);
+        placing.warnings.extend(filters.warnings);
+
         self.record_placing(&request.app, &placing, file.is_some(), was_deployed)
             .map_err(internal)?;
 
@@ -1074,23 +1041,10 @@ impl Admin for Service {
         // releases from them. A deploy on it works, for an emergency,
         // and its caller is told what the files will do with the release.
 
-        let declared = !self
-            .handle
-            .store
-            .declared_releases(&request.app)
-            .unwrap_or_default()
-            .is_empty();
+        let declared = self.declared_in_files(&request.app);
         let noticed = |release: Release| {
             let notice = if declared {
-                format!(
-                    "{app} is declared in applied files, which do not have {app}@{id}: the next \
-                     apply moves traffic back when the files name the release that serves, and \
-                     an apply with --prune removes {id} once it neither serves nor is the \
-                     release a rollback restores. Add it to the files to keep it; muructl \
-                     deployment export writes it",
-                    app = release.app,
-                    id = release.id
-                )
+                undeclared_release(&release.app, &release.id)
             } else {
                 String::new()
             };
@@ -1243,6 +1197,7 @@ impl Admin for Service {
         // is made against.
 
         let mut file_changes = Vec::new();
+        let mut planned = Vec::new();
         let mut after = None;
 
         if let (Some(file), Some(spec)) = (&file, &spec) {
@@ -1255,6 +1210,7 @@ impl Admin for Service {
             );
             file_changes = plan.changes.iter().map(change_line).collect();
             after = Some(config::app_after(app.clone(), &request.app, &plan.changes));
+            planned = plan.changes;
         }
 
         let after = after.as_ref();
@@ -1329,6 +1285,11 @@ impl Admin for Service {
             placing.notes.extend(classes.replaced);
             placing.warnings.extend(classes.warnings);
 
+            let filters = self.filter_report(&request.app, &id, spec, file.as_ref());
+            placing.notes.extend(filters.defined);
+            placing.notes.extend(filters.replaced);
+            placing.warnings.extend(filters.warnings);
+
             // Issue 1246: a revision the templates name and the
             // deploy would not record.
 
@@ -1338,8 +1299,20 @@ impl Admin for Service {
                 .extend(crate::app_settings::secret_lines(spec));
         }
 
+        // ADR 0082: what applied files would do with the release, which
+        // the deploy's answer gives as its notice (issue 1426).
+
+        if self.declared_in_files(&request.app) {
+            placing.warnings.push(undeclared_release(&request.app, &id));
+        }
+
+        // Section 4.6: the caps as the file leaves them, which are those
+        // the release would come under.
+
+        let around = crate::caps::Around::after(store, &request.app, &planned);
+
         Ok(Response::new(pb::DeployPlan {
-            caps_in_force: self.caps_in_force(&request.app),
+            caps_in_force: self.caps_in_force(&around),
             deployment: placing.name,
             deployment_origin: placing.phrase,
             notes: placing.notes,
@@ -1351,12 +1324,8 @@ impl Admin for Service {
             lowered: spec
                 .as_ref()
                 .map(|spec| {
-                    crate::caps::lowered_for(
-                        &self.handle.store,
-                        &request.app,
-                        spec,
-                        &self.handle.info.limits.read().expect("limits poisoned"),
-                    )
+                    let limits = self.handle.info.limits.read().expect("limits poisoned");
+                    around.lowered(spec, &limits)
                 })
                 .unwrap_or_default(),
             commands,
@@ -1913,7 +1882,7 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::failed_precondition)?;
-        Ok(Response::new(release_message(release, &self.handle)))
+        Ok(Response::new(moved_message(release, &self.handle)))
     }
 
     async fn drain_release(
@@ -2046,13 +2015,8 @@ impl Admin for Service {
         }
 
         let lines = crate::logs::tail(path, request.lines as usize, request.follow);
-        let stream = tokio_stream::StreamExt::map(lines, move |line| {
-            Ok(pb::LogLine {
-                app: app.clone(),
-                release: release.clone(),
-                line,
-            })
-        });
+        let stream =
+            tokio_stream::StreamExt::map(lines, move |line| Ok(line.into_message(&app, &release)));
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -2277,11 +2241,7 @@ impl Admin for Service {
                             return;
                         };
 
-                        let message = pb::LogLine {
-                            app: app.clone(),
-                            release: release.clone(),
-                            line,
-                        };
+                        let message = line.into_message(&app, &release);
 
                         if sender.send(Ok(message)).await.is_err() {
                             return;
@@ -2983,6 +2943,25 @@ impl Admin for Service {
         Ok(Response::new(pb::MetricsText { text }))
     }
 
+    async fn get_history(
+        &self,
+        request: Request<pb::GetHistoryRequest>,
+    ) -> Result<Response<pb::History>, Status> {
+        crate::history::answer(&self.handle.history, &request.into_inner()).map(Response::new)
+    }
+
+    type WatchHistoryStream = crate::history::PointStream;
+
+    async fn watch_history(
+        &self,
+        request: Request<pb::WatchHistoryRequest>,
+    ) -> Result<Response<Self::WatchHistoryStream>, Status> {
+        Ok(Response::new(crate::history::watch(
+            Arc::clone(&self.handle.history),
+            &request.into_inner(),
+        )))
+    }
+
     async fn list_web_sockets(
         &self,
         request: Request<pb::ListWebSocketsRequest>,
@@ -3002,38 +2981,16 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable(STOPPING))?
             .map_err(|error| Status::unavailable(error.to_string()))?;
-        Ok(Response::new(pb::WebSocketList {
-            open: report.open,
-            endpoints: report
-                .endpoints
-                .into_iter()
-                .map(|endpoint| pb::WebSocketEndpoint {
-                    app: endpoint.app,
-                    pattern: endpoint.pattern,
-                    open: endpoint.open,
-                })
-                .collect(),
-            sockets: report
-                .sockets
-                .into_iter()
-                .map(|socket| pb::OpenWebSocket {
-                    request_id: socket.request_id,
-                    client: socket.client,
-                    app: socket.app,
-                    release: socket.release,
-                    host: socket.host,
-                    group: socket.group,
-                    mount: socket.mount,
-                    path: socket.path,
-                    worker: socket.worker,
-                    opened_unix_ms: socket.opened_unix_ms,
-                    received: socket.received,
-                    sent: socket.sent,
-                    received_bytes: socket.received_bytes,
-                    sent_bytes: socket.sent_bytes,
-                })
-                .collect(),
-        }))
+        let mut list = muru_edge::endpoints::admin_list(report);
+
+        if request.detail {
+            crate::in_worker::of_websockets(&mut list, |app, release| {
+                self.bookkeeping(app, release)
+            })
+            .await;
+        }
+
+        Ok(Response::new(list))
     }
 
     async fn get_request(
@@ -3064,7 +3021,63 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable(STOPPING))?
             .map_err(|error| Status::unavailable(error.to_string()))?;
-        Ok(Response::new(muru_edge::requests::admin_list(report)))
+        let mut list = muru_edge::requests::admin_list(report);
+
+        if request.detail {
+            crate::in_worker::of_requests(&mut list, |app, release| self.bookkeeping(app, release))
+                .await;
+        }
+
+        Ok(Response::new(list))
+    }
+
+    type WatchRequestsStream = RequestBatches;
+
+    async fn watch_requests(
+        &self,
+        request: Request<pb::WatchRequestsRequest>,
+    ) -> Result<Response<Self::WatchRequestsStream>, Status> {
+        let request = request.into_inner();
+
+        // The edge would refuse it too, but only once it is asked, and
+        // the daemon asks it again after each replacement. A name that
+        // nothing defines is refused here alone, so that a stream which
+        // is running is never ended for one.
+
+        let watch =
+            muru_edge::finished::Watch::parse(&request).map_err(Status::invalid_argument)?;
+
+        watch
+            .refuse_strict(&self.filters().defined())
+            .map_err(Status::failed_precondition)?;
+        let (batches, received) = tokio::sync::mpsc::channel(4);
+        self.handle
+            .commands
+            .send(Command::WatchRequests { request, batches })
+            .await
+            .map_err(|_| Status::unavailable(STOPPING))?;
+
+        let stream = futures::stream::unfold(received, |mut received| async move {
+            received.recv().await.map(|batch| (Ok(batch), received))
+        });
+
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn list_request_filters(
+        &self,
+        request: Request<pb::ListRequestFiltersRequest>,
+    ) -> Result<Response<pb::ListRequestFiltersResponse>, Status> {
+        let app = request.into_inner().app;
+
+        if !app.is_empty() {
+            self.handle
+                .store
+                .app(&app)
+                .map_err(|_| Status::not_found(format!("no application named {app}")))?;
+        }
+
+        Ok(Response::new(self.filters().listed(&app)))
     }
 
     async fn reload_config(
@@ -3084,7 +3097,50 @@ impl Admin for Service {
         Ok(Response::new(pb::ReloadConfigResponse {
             message: reloaded.message,
             stale: reloaded.stale,
+            notes: reloaded.classes.notes,
+            warnings: reloaded
+                .classes
+                .warnings
+                .into_iter()
+                .chain(reloaded.filters)
+                .collect(),
         }))
+    }
+
+    async fn plan_reload(
+        &self,
+        request: Request<pb::PlanReloadRequest>,
+    ) -> Result<Response<pb::PlanReloadResponse>, Status> {
+        let store = &self.handle.store;
+        let request = request.into_inner();
+        let taking = crate::clients::taking_requests(store, &[]);
+        let file = request.client_classes;
+        let change = crate::clients::node_change(
+            &taking,
+            &self.node_classes(),
+            &taking,
+            &crate::clients::node_names(&file, store, &[]),
+        );
+        let mut warnings = change.warnings;
+        let mut notes = change.notes;
+
+        // Section 11.2: what the file's lists and what is served would
+        // name that nothing defines.
+
+        if let Some(rules) = request.filters {
+            let file = crate::filters::File::from_message(&rules);
+            let after = crate::filters::Filters::on_node(&file, store, &[]);
+
+            if let Some(circle) = after.node_circle() {
+                return Err(Status::failed_precondition(circle));
+            }
+
+            let before = self.filters();
+            warnings.extend(after.warnings(&before, true));
+            notes.extend(after.notes(&before));
+        }
+
+        Ok(Response::new(pb::PlanReloadResponse { notes, warnings }))
     }
 
     async fn list_events(
@@ -3100,26 +3156,37 @@ impl Admin for Service {
         };
         let store = &self.handle.store;
 
+        let filter = crate::events::EventFilter::from_request(request.filter)
+            .map_err(Status::invalid_argument)?;
+
         // The newest when a count of them is asked for, as a log's tail
         // reads; otherwise the first after the sequence, to page forward.
 
         let events = if request.last > 0 {
-            store.events_latest(request.after, request.last as usize)
+            store.events_latest_matching(request.after, request.last as usize, &filter)
         } else {
-            store.events_after(request.after, limit)
+            store.events_after_matching(request.after, limit, &filter)
         }
         .map_err(internal)?;
 
         // Issue 1256: a reader that goes on from a number whose
-        // successors retention has removed is told which have gone.
+        // successors retention has removed is told which have gone, and so
+        // is one that asks for a period starting before the oldest kept
+        // (issue 511).
 
-        let (past_retention_first, past_retention_last) = match request.after {
-            0 => (0, 0),
-            after => store
-                .events_removed_after(after)
-                .map_err(internal)?
-                .unwrap_or((0, 0)),
+        let removed = match request.after {
+            0 => {
+                let oldest = store.events_after(0, 1).map_err(internal)?;
+                filter.removed_since(
+                    oldest
+                        .first()
+                        .map(|event| (event.sequence, event.time_unix_ms)),
+                )
+            }
+            after => store.events_removed_after(after).map_err(internal)?,
         };
+
+        let (past_retention_first, past_retention_last) = removed.unwrap_or((0, 0));
 
         Ok(Response::new(pb::ListEventsResponse {
             events: events.into_iter().map(event_message).collect(),
@@ -3135,10 +3202,12 @@ impl Admin for Service {
         request: Request<pb::WatchEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
         let request = request.into_inner();
+        let filter = crate::events::EventFilter::from_request(request.filter)
+            .map_err(Status::invalid_argument)?;
         let watch = self
             .handle
             .events
-            .watch(request.after, request.last as usize);
+            .watch(request.after, request.last as usize, filter);
         let stream =
             tokio_stream::StreamExt::map(watch, |event| event.map(event_message).map_err(internal));
 
@@ -3864,7 +3933,7 @@ impl Admin for Service {
             .await
             .map_err(|_| Status::unavailable(STOPPING))?
             .map_err(Status::failed_precondition)?;
-        Ok(Response::new(release_message(release, &self.handle)))
+        Ok(Response::new(moved_message(release, &self.handle)))
     }
 
     async fn set_scale(
@@ -4056,7 +4125,10 @@ impl Admin for Service {
                     canonical_redirect_permanent: host.canonical_redirect.is_permanent(),
                     max_body_size: cap_text(host.limits.as_ref(), "max_body_size"),
                     timeouts: timeouts_map(host.limits.as_ref()),
-                    access_log: host.access_log.unwrap_or_default(),
+                    access_log: host
+                        .access_log
+                        .map(|names| names.list().join(", "))
+                        .unwrap_or_default(),
                     compression: compression_note(host.compression.as_ref()),
                     request_headers: crate::overlays::describe_request_headers(
                         host.request_headers.as_ref(),
@@ -4838,55 +4910,82 @@ struct Placing {
 /// The names of the node's client classes (section 4.14): the daemon's
 /// file's and the applied files'.
 fn node_classes(handle: &Handle) -> Vec<String> {
-    let mut names = handle
+    let defined = handle.info.defined.read().expect("defined names poisoned");
+
+    crate::clients::node_names(&defined.client_classes, &handle.store, &[])
+}
+
+/// The request filters the node defines and what names them.
+fn filters(handle: &Handle) -> crate::filters::Filters {
+    let file = handle
         .info
         .defined
         .read()
         .expect("defined names poisoned")
-        .client_classes
+        .filters
         .clone();
-    names.extend(
-        handle
-            .store
-            .client_classes()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, class)| class.name),
-    );
-    names
+
+    crate::filters::Filters::on_node(&file, &handle.store, &[])
+}
+
+/// A release that a rollback or a promotion gave the traffic, with the
+/// names its application's lists have and it does not define.
+fn moved_message(release: Release, handle: &Handle) -> pb::Release {
+    let warnings = filters(handle).warnings_for(&release.app, &release.id);
+
+    pb::Release {
+        deploy_warnings: warnings,
+        ..release_message(release, handle)
+    }
 }
 
 /// The application's own client classes that apply to a release's
 /// requests now (ADR 0123), in the order they are tried, each with
-/// where it is defined.
+/// where it is defined, and then those its groups and rules name that
+/// nothing defines (issue 1425).
 fn own_classes(release: &Release, handle: &Handle) -> Vec<String> {
     let own = handle
         .store
         .app(&release.app)
         .map(|app| app.settings.client_classes)
         .unwrap_or_default();
+    let node = node_classes(handle);
+    let classed = crate::clients::Classed::new(&release.app, &release.id, &own, &release.spec);
 
-    crate::clients::of_app(
-        &release.app,
-        &own,
-        &release.spec.client_classes,
-        &release.spec.source,
-        &node_classes(handle),
-    )
-    .sources
-    .into_iter()
-    .map(|(name, by)| format!("{name} ({by})"))
-    .collect()
+    classed
+        .layered(&node)
+        .sources
+        .into_iter()
+        .map(|(name, by)| format!("{name} ({by})"))
+        .chain(
+            classed
+                .undefined(&node)
+                .iter()
+                .map(crate::clients::Undefined::row),
+        )
+        .collect()
 }
 
-/// What a deploy says of its application's client classes (ADR 0123).
+/// What a deploy says of its application's client classes (ADR 0123), and
+/// of its request filters.
 struct ClassReport {
-    /// Each class that stands, with the level that defines it.
+    /// Each that stands, with the level that defines it.
     defined: Vec<String>,
     /// Each definition a level above replaces.
     replaced: Vec<String>,
-    /// Each class a group or a requests rule names that nothing defines.
+    /// Each name in use that nothing defines.
     warnings: Vec<String>,
+}
+
+/// What applied files that declare the application, and do not have the
+/// release, would do with it (ADR 0082).
+fn undeclared_release(app: &str, id: &str) -> String {
+    format!(
+        "{app} is declared in applied files, which do not have {app}@{id}: the next apply moves \
+         traffic back when the files name the release that serves, and an apply with --prune \
+         removes {id} once it neither serves nor is the release a rollback restores. Add it to \
+         the files to keep it; muructl deployment export writes it"
+    )
 }
 
 /// A planned change as one line, as a deploy's dry run lists what its
@@ -5035,6 +5134,44 @@ impl Service {
         node_classes(&self.handle)
     }
 
+    /// The request filters the node defines and what names them.
+    fn filters(&self) -> crate::filters::Filters {
+        filters(&self.handle)
+    }
+
+    /// What a deploy of the release `id` of `app` says of its request
+    /// filters: a line for each that is the application's or the
+    /// project's, for each that a level above replaces, and a warning
+    /// for each name that nothing defines. The application's settings
+    /// are those the deploy's file states, when it reads one, else those
+    /// recorded.
+    fn filter_report(
+        &self,
+        app: &str,
+        id: &str,
+        spec: &ReleaseSpec,
+        file: Option<&DeployFile>,
+    ) -> ClassReport {
+        let mut record = config::app_after(self.handle.store.app(app).ok(), app, &[]);
+
+        if let Some(table) = file.and_then(|file| file.declared.document.app.get(app)) {
+            record.access_log = crate::model::AccessLogSpec::from_table(table);
+            record
+                .settings
+                .request_filters
+                .clone_from(&table.request_filter);
+        }
+
+        let mut filters = self.filters();
+        filters.add(&record, id, spec);
+
+        ClassReport {
+            defined: filters.defined_for(app, id),
+            replaced: filters.replaced_for(app, id),
+            warnings: filters.warnings_for(app, id),
+        }
+    }
+
     /// What a deploy says of its application's client classes (ADR
     /// 0123, issue 1172): a note for each definition a level above
     /// replaces, with a line for each class and where it is defined,
@@ -5078,6 +5215,17 @@ impl Service {
             replaced: layered.replaced,
             warnings,
         }
+    }
+
+    /// Whether applied files declare releases of the application, so that
+    /// a deploy makes one they do not have (ADR 0082).
+    fn declared_in_files(&self, app: &str) -> bool {
+        !self
+            .handle
+            .store
+            .declared_releases(app)
+            .unwrap_or_default()
+            .is_empty()
     }
 
     /// The deployment a deploy puts its application in (ADR 0123, issue
@@ -6914,12 +7062,10 @@ fn app_message(app: crate::model::App, (maintenance, by): (bool, String)) -> pb:
 impl Service {
     /// Issue 1255: the caps in force on what an application may ask
     /// for a request, the node's alone for one that does not exist.
-    fn caps_in_force(&self, app: &str) -> Vec<pb::RequestCap> {
+    fn caps_in_force(&self, around: &crate::caps::Around) -> Vec<pb::RequestCap> {
         let info = &self.handle.info;
 
-        crate::caps::in_force_for(
-            &self.handle.store,
-            app,
+        around.in_force(
             &info.limits.read().expect("limits poisoned"),
             &info.caps_stated.read().expect("caps poisoned"),
         )
@@ -6961,6 +7107,30 @@ impl Service {
             &format!("{what} despite the freeze set by overlay {by}"),
         );
         Ok(())
+    }
+
+    /// What the workers of a release say of the requests they have
+    /// (section 11.7); nothing for one that cannot be asked.
+    async fn bookkeeping(&self, app: String, release: String) -> Vec<crate::host::WorkerReply> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let sent = self
+            .handle
+            .commands
+            .send(Command::Debug {
+                app,
+                id: release,
+                op: crate::in_worker::OPERATION.to_owned(),
+                worker: None,
+                args: crate::in_worker::arguments(),
+                done: done_tx,
+            })
+            .await;
+
+        if sent.is_err() {
+            return Vec::new();
+        }
+
+        done_rx.await.ok().and_then(Result::ok).unwrap_or_default()
     }
 
     fn current_release(&self, app: &str, release: &str) -> Result<String, Status> {
@@ -8209,6 +8379,7 @@ fn event_message(event: Event) -> pb::Event {
         subject: event.subject,
         level: event.level.to_owned(),
         message: event.message,
+        data: event.data,
     }
 }
 

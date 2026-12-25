@@ -150,7 +150,8 @@ header_read=`, or for a
 
 A limit the application asked for and a cap lowered is reported, with
 the cap and what raises it. `muructl run` and `muructl serve` say it as
-they start, and `muructl deploy` as it deploys:
+they start. `muructl deploy` says it as it deploys, `muructl apply` for
+each release it adds, and both in their `--dry-run`:
 
 ```
 muru: warning: /uploads asks for max_body_size 500MB; lowered to the cap of 100MB (raise it with --max-body-size, or max_body_size in [run.limits] of muru.local.toml)
@@ -160,8 +161,12 @@ muru: warning: /uploads asks for max_body_size 500MB; lowered to the cap of 100M
 muru: warning: the release asks for request_deadline 3600s; lowered to the cap of 600s (the daemon's [limits])
 ```
 
-`muructl deploy --dry-run` and `muructl release show` list the same
-lines, `--print-config` lists the caps and what they lower, and
+The caps are those the command leaves: a limit that a file changes along
+with the release is counted as changed. An apply that lowers a cap and
+adds no release gives no warning for the releases already there.
+
+`muructl release show` lists what the caps lower now, `--print-config`
+lists the caps and what they lower, and
 `muructl deployment show --effective` lists every route's limits with
 where each came from:
 

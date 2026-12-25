@@ -52,6 +52,7 @@ Each column replaces the one to its left, a setting by its name.
 | --- | --- | --- | --- |
 | [Places](../howto/places.md) and [named values](../howto/environment.md#named-values) | Declares each, with a default or none | Binds each: `[places]` and `[vars]` in `muru.local.toml` or `muru.serve.toml`, `[app.NAME.places]` and `[app.NAME.vars]` | `--place` and `--var`; the daemon's `[places]` and `[vars]` |
 | [Client classes](../howto/client-classes.md#where-classes-are-defined) | Defines its own in `[[tool.muru.client_class]]` | Replaces or adds one: `[[client_class]]` in `muru.local.toml` or `muru.serve.toml`, `[[app.NAME.client_class]]` | Defines the node's: the serve file, the daemon's file, the top level of an applied file |
+| [Request filters](../howto/request-filters.md#where-filters-are-defined) | Defines its own in `[[tool.muru.request_filter]]` | Replaces or adds one: `[[request_filter]]` in `muru.local.toml` or `muru.serve.toml`, `[[app.NAME.request_filter]]` | Defines the node's: the serve file, the daemon's file, the top level of an applied file |
 | [Secrets](../howto/secrets.md#binding-a-name) | Names each | Binds each: `[secrets]` in `muru.local.toml` or `muru.serve.toml`, `[app.NAME.secrets]` | `--secret`; the serve file; the daemon's stores and `[secrets.default]` |
 
 The operator's client classes are matched first, before a request is
@@ -388,8 +389,9 @@ for it.
 | The node bounds a wider cap | 500MB | route 1GB | 100MB, and it is reported |
 
 A limit the application asked for and a cap lowered is reported by
-`muructl run` and `muructl serve` as they start and by `muructl deploy`,
-with the cap and what raises it. `muructl release show`, `muructl
+`muructl run` and `muructl serve` as they start, and by `muructl deploy`
+and `muructl apply` for the release they add, with the cap and what
+raises it. `muructl release show`, `muructl
 deployment show --effective` and `--print-config` show it afterwards,
 and the 413 or 504 page of a request a cap bounded names the cap.
 

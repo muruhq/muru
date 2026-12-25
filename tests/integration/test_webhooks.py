@@ -12,6 +12,8 @@ import hashlib
 import hmac
 import http.server
 import json
+import os
+import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -157,6 +159,75 @@ def test_events_arrive_signed_in_order_and_filtered(tmp_path: Path, receiver: Re
             assert headers["x-muru-event"] == json.loads(body)["type"]
             assert headers["x-muru-delivery"] == json.loads(body)["id"]
             assert headers["user-agent"].startswith("muru/")
+    finally:
+        daemon.stop()
+
+
+def test_worker_events_carry_fields_and_are_filtered(tmp_path: Path, receiver: Receiver) -> None:
+    """Issue 511: an event about a worker has what its message says as
+    fields, in the listing and in the delivery, and muructl events
+    filters by type, application, level and time."""
+
+    daemon = start_daemon(
+        tmp_path,
+        config_extra=sink_config(receiver.port, types="['worker.recycled']")
+        + sink_config(receiver.port, types="['worker.*']", level="'notice'").replace(
+            "'ops'", "'trouble'"
+        ),
+    )
+
+    def listed(*arguments: str) -> list[dict[str, Any]]:
+        answer = daemon.muructl("events", "--json", *arguments)
+        found: list[dict[str, Any]] = json.loads(answer.stdout)["events"]
+        return found
+
+    try:
+        daemon.deploy("shop", SHOP, "--processes", "1", "--max-requests", "20")
+
+        # A worker is recycled after max_requests and up to a tenth more,
+        # and the event comes once the old process has gone. Requests sent
+        # until then would take the new worker to its own limit.
+
+        for _ in range(22):
+            assert daemon.get("/").status == 200
+
+        wait_for(lambda: bool(listed("--type", "worker.recycled")))
+        (recycled,) = listed("--type", "worker.recycled", "--app", "shop@r1")
+        data = recycled["data"]
+        assert recycled["message"].startswith(
+            f"worker 0 (pid {data['pid']}) replaced by pid {data['new_pid']}: served "
+        )
+        assert (data["group"], data["worker"], data["reason"]) == ("default", 0, "max_requests")
+        assert data["requests"] >= 20 and data["uptime_ms"] > 0
+
+        # The delivery has the same fields beside the message.
+
+        wait_for(lambda: len(receiver.events()) == 1)
+        assert receiver.events()[0]["data"] == {"message": recycled["message"], **data}
+
+        # A worker that is killed exits with a signal.
+
+        os.kill(data["new_pid"], signal.SIGKILL)
+        wait_for(lambda: bool(listed("--type", "*.exited")))
+        (exited,) = listed("--app", "shop", "--level", "warning", "--since", "1h")
+        assert exited["type"] == "worker.exited"
+        assert exited["data"]["pid"] == data["new_pid"]
+        assert (exited["data"]["reason"], exited["data"]["signal"]) == ("crashed", "SIGKILL")
+        assert "exit_status" not in exited["data"]
+
+        # Issue 1448: a sink's level takes the more serious ones with it,
+        # and not the workers starting.
+
+        wait_for(lambda: "dev.muru.worker.exited" in receiver.types())
+        assert set(receiver.types()) == {"dev.muru.worker.recycled", "dev.muru.worker.exited"}
+
+        # The count is of what matches, and other types have no data.
+
+        first, second = listed("--type", "release.*", "--lines", "2")
+        assert "data" not in first and "data" not in second
+        assert listed("--app", "other") == []
+        refused = daemon.muructl("events", "--level", "loud", check=False)
+        assert refused.returncode == 2 and "possible values" in refused.stderr
     finally:
         daemon.stop()
 

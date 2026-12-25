@@ -205,7 +205,7 @@ ok      rule          scale pins, gates and import reports belong to a release
 ok      rule          rollouts, runs and maintenance belong to an application
 ok      rule          each release has a number of its own, none past the count
 ok      rule          event sequence numbers have no gaps
-ok      rule          no route, host, overlay, rate limit, worker group or rollout names something removed
+ok      rule          no route, overlay or rollout names something removed
 ```
 
 - `integrity` and `foreign keys` are SQLite's own `integrity_check` and

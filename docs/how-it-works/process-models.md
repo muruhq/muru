@@ -113,6 +113,53 @@ An application whose paths need different numbers can split them into
 a cheap status endpoint and single-threaded processes for a report
 generator, all forked from the same host.
 
+## The GIL switch interval
+
+When one thread of a worker is computing in Python and another is ready
+to run, the interpreter makes the first give up the GIL after the
+*switch interval*, 5 ms unless something changes it. So a thread that
+comes back from a short wait, such as a query or a sleep, waits about
+one interval for each thread that is computing beside it, and pays that
+after every wait it makes.
+
+`switch_interval` shortens it:
+
+```toml
+[tool.muru]
+switch_interval = "2ms"
+
+[tool.muru.groups.reports]
+paths = ["/reports"]
+switch_interval = "5ms"
+```
+
+It is worth trying for a worker whose threads both compute and make
+short waits, with 1 to 2 ms as the range to start from. It does not
+raise throughput. It moves waiting from the requests that wait often to
+the ones that compute for long, whose slowest responses take longer, and
+well under a millisecond the switching itself costs throughput. A worker
+whose requests only compute is helped by more processes with fewer
+threads each, and one whose requests only wait has nothing to wait
+behind.
+
+A worker group without its own takes the application's, which comes from
+`muructl deploy`, `muructl run` or `muructl serve` with
+`--switch-interval`, from [the application's
+settings](../howto/daemon.md#settings-on-the-application), or from the
+project's `[tool.muru]` table, in that order. With none of them it is
+Python's own. The shortest is a microsecond, `0.001ms`.
+
+An application whose own code calls `sys.setswitchinterval` keeps the
+value it set, over every one of these, and the log says so once for each
+group whose setting it replaced. There is one case Muru cannot see: an
+application that is [imported before the fork](preload.md)
+and sets the very value already in force is taken to have set none, so a
+worker group's own `switch_interval` applies over it. A value set in the
+`post_fork` hook always holds.
+
+`muructl debug inspect` shows the interval in force in each worker. On a
+free-threaded interpreter it does nothing.
+
 ## The GIL and free-threaded Python
 
 On a regular interpreter only one thread in a process runs Python at a

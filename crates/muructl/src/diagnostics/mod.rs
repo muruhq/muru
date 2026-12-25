@@ -577,6 +577,7 @@ impl Installation {
             after: 0,
             limit: EVERY_EVENT,
             last: 0,
+            filter: None,
         }))
         .await
         .map(|answer| answer.events)

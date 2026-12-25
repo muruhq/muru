@@ -19,7 +19,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[tools]` | daemon file | uv path and version constraints, its configuration file, interpreter downloads and install directory, offline mode and the wheel directory (section 8.4) |
 | `[[edge.pool]]`, `[[listener]]` | daemon file | listeners, protocols, processes, threads |
 | `[proxy]` | daemon or listener | trusted proxies and header types |
-| `[metrics]` | daemon file | the internal address `/metrics` is served on (`listen`), none by default |
+| `[metrics]` | daemon file | the internal address `/metrics` is served on (`listen`), none by default, and whether the CPU time of requests is measured (`request_cpu`), true by default |
 | `[dashboard]` | daemon file | the loopback address the dashboard and JSON gateway are served on (`listen`), none by default |
 | `[overlay_webhook]` | daemon file | the address of the overlays' signed webhook (`listen`) and its key (`secret` or `secret_file`), none by default |
 | `[limits]` | global, host, application, route | the caps on a request's limits and timeouts, and the node's connection limits |
@@ -43,6 +43,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[overlay.NAME]` | application files | overlays and triggers |
 | `[[client_class]]` | daemon or application files; the serve file, muru.serve.toml and muru.local.toml | classification rules |
 | `[[tool.muru.client_class]]`, `[[app.NAME.client_class]]` | the project; application files and muru.deploy.toml | one application's own classification rules (section 4.14) |
+| `[[request_filter]]` | daemon or application files; the serve file, muru.serve.toml and muru.local.toml | request filters, which the access log's lists and the stream of requests name (section 11.2) |
+| `[[tool.muru.request_filter]]`, `[[app.NAME.request_filter]]` | the project; application files and muru.deploy.toml | one application's own request filters (section 11.2) |
 | `[rate_limit.NAME]` | daemon or application files | rate limits |
 
 ## C.2 Key settings
@@ -80,6 +82,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | min_workers = 0 (scale to zero), host_idle_timeout | group; host_idle_timeout in the release's own scaling table | none, off | 7.4 |
 | priority (the order in which the node's budget admits scale-ups, highest first) | application | 0 | 7.4 |
 | serving (the release that serves the application's traffic; the others an apply adds are held) | application | the last release in id order an apply adds, else the one that serves | 10.4 |
+| switch_interval | application, release, group, `[serve]` | Python's own, 5ms | 6.4 |
 | max_requests, max_lifetime | release, group | off, off | 7.7 |
 | max_surge, max_unavailable (how many workers a group may run over and under its count while workers are swapped) | release, group | 1, 0 | 7.8 |
 | memory.measure, soft_limit, soft_for, reclaim_first, hard_limit, check_interval, malloc_arena_max, allocator | group | uss, off, 2m, true, off, 5s, unset, system | 7.7 |
@@ -106,7 +109,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | maintenance (exempt_paths, exempt_addresses, bypass_cookie, retry_after) | release, host | none, none, none, 60s | 4.12 |
 | accept_redirects_from, internal | route, mount | none, false | 4.10 |
 | names, listeners, tls, canonical, https_redirect, use_canonical_name, canonical_redirect | host | none, all, none, none, false, false, false; the two redirects also take "temporary" (307, as true) or "permanent" (308) | 4.3 |
-| access_log, slow, access_log_exclude | `[logs]`, host, application | on, 1s, none | 11.2 |
+| access_log, access_log_exclude (lists of request filters) | `[logs]`, host, application, run table, serve table | all, none left out | 11.2 |
 | access_log_format | `[logs]`, host | json | 11.2 |
 | access_log_file | host | none (`access.log`) | 11.2 |
 | traffic: split, sticky, hash_key, salt, sticky_grace, classes | route | 100% to newest ready release, off, cookie, per route, 10m, none | 9.4, 4.14 |
@@ -166,14 +169,14 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 
 | Category | Types (prefix dev.muru.) |
 | --- | --- |
-| Configuration | config.applied, config.apply_failed, route.changed, traffic_policy.changed, maintenance.changed, access_log.changed, access_log.reverted |
+| Configuration | config.applied, config.apply_failed, route.changed, traffic_policy.changed, maintenance.changed |
 | Releases | release.created, release.building, release.built, release.build_failed, release.loaded, release.state_changed, release.removed, release.retention, release.retention_failed, cache.pruned, cache.prune_failed, source.stored, source.removed, rollout.started, rollout.step, rollout.capacity, rollout.gate_failed, rollout.completed, rollout.rolled_back, deploy.freeze_overridden, release.idle, release.woken |
 | Processes | host.started, host.exited, worker.started, worker.ready, worker.exited, worker.oom_killed, worker.recycled, worker.timeout_killed, worker.loop_stalled, worker.gil_stalled, worker.restarted, worker.swap_waiting, restart.started, restart.finished, host.events_dropped, server.started, server.ready, server.exited, server.failed, server.crash_looping, server.gave_up, server.unresponsive, server.memory_stopped, service.started, service.ready, service.exited, service.failed, service.not_ready, service.unresponsive, service.memory_stopped, service.crash_looping, service.gave_up, service.daemonized, service.stopped, service.killed, service.restart_stopped, service.adopted, service.changed, service.user_is_root, service.user_not_applied |
 | Capacity | scaling.decision, scaling.denied_by_budget, churn_budget.exhausted, schedule.activated, schedule.expired, schedule.end_refused, schedule.over_budget |
 | Platform | daemon.started, daemon.upgraded, daemon.restarted, edge.replaced, snapshot.applied, snapshot.rejected, certificate.renewed, certificate.issued, certificate.expiring, logs.reopened, logs.rotated, logs.truncated, logs.pruned, clock.unsynchronized, clock.synchronized, disk.low, disk.recovered, events.sink.failing, events.sink.recovered, events.sink.lost, events.past_retention (sent to a watcher, never stored) |
 | Warnings | preload.unsafe_import, preload.fell_back, release.import_failed, memory.leak_suspected, upload_spool.full, upstream.unhealthy, upstream.unusable, output.dropping, output.held, output.failing, output.caught_up, output.relay_restarting |
 | Overlays | overlay.activated, overlay.ended, overlay.skipped, overlay.would_activate, overlay.warming, overlay.promoted, overlay.end_refused |
-| Clients | ratelimit.enforcing, client_class.list_reloaded |
+| Clients | ratelimit.enforcing, client_class.list_reloaded, client_class.undefined, client_class.resolved, request_filter.undefined, request_filter.resolved |
 | Dashboard | dashboard.login_issued |
 | A tunnel | tunnel.started, tunnel.exited, tunnel.failed, tunnel.crash_looping, tunnel.gave_up, tunnel.stopped, tunnel.killed, tunnel.up, tunnel.down (section 13.17), and for a named tunnel tunnel.adopted as well, with tunnel.restarted and tunnel.restart_failed for a restart of a daemon's agent by hand, a daemon's under the subject `tunnel NAME` (section 13.18) |
 | Commands | command.started, command.finished, command.failed |

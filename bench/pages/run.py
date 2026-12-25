@@ -412,7 +412,7 @@ class Variant:
                     "max_connections_per_client = 0",
                     "",
                     "[logs]",
-                    'access_log = "off"',
+                    'access_log = "none"',
                     "",
                 ]
             )

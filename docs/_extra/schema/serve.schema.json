@@ -174,6 +174,82 @@
         }
       ]
     },
+    "FilterNames": {
+      "anyOf": [
+        {
+          "description": "One entry.",
+          "type": "string"
+        },
+        {
+          "description": "Entries, any of which a request may match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A list of request filters, of which one alone may be written as a string."
+    },
+    "FilterStatus": {
+      "anyOf": [
+        {
+          "description": "One status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "A range or a class of them, or one written as text.",
+          "type": "string"
+        }
+      ],
+      "description": "A status a request filter matches: a number, a range such as `500-503` or a class such as `4xx`."
+    },
+    "FilterStatuses": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FilterStatus",
+          "description": "One status, range or class."
+        },
+        {
+          "description": "Several, any of which a response may have.",
+          "items": {
+            "$ref": "#/$defs/FilterStatus"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "The statuses a request filter matches, of which one alone may be written without a list."
+    },
+    "GroupMatch": {
+      "additionalProperties": false,
+      "description": "The requests a worker group takes for its paths: every list given must name the request's class, host or method.",
+      "properties": {
+        "client_class": {
+          "description": "Client classes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "host": {
+          "description": "Hosts: a virtual host's name or a name it answers to, or under `muructl run` the name the request carries.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "method": {
+          "description": "Methods, compared in upper case.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Instrumentation": {
       "additionalProperties": false,
       "description": "One instrumentation module of a release: a tool such as an import timer or an APM agent, imported before the application and set up apart from it, with settings that only it is given.",
@@ -230,6 +306,76 @@
       },
       "type": "object"
     },
+    "RequestFilter": {
+      "additionalProperties": false,
+      "description": "A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.",
+      "properties": {
+        "all_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters that all have to match."
+        },
+        "any_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters, at least one of which has to match: names, `http-errors:STATUS`, `slow:DURATION` and `path:PATTERN`."
+        },
+        "app": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The application the request is for, or a list of them. A key of a filter for the whole node alone."
+        },
+        "exact": {
+          "default": false,
+          "description": "Whether each of `paths` covers that path alone, and not the paths under it.",
+          "type": "boolean"
+        },
+        "group": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The worker group that served the request, or a list of them."
+        },
+        "match": {
+          "$ref": "#/$defs/GroupMatch",
+          "description": "The client classes, hosts and methods of the requests, each list any of its entries."
+        },
+        "name": {
+          "description": "The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names.",
+          "type": "string"
+        },
+        "none_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters none of which may match."
+        },
+        "paths": {
+          "description": "Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them."
+        },
+        "slower_than": {
+          "description": "The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/FilterStatuses",
+          "description": "The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these."
+        },
+        "virtual_host": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone."
+        },
+        "websocket_close": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "SecretBinding": {
       "additionalProperties": false,
       "description": "Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.",
@@ -250,12 +396,12 @@
       "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
       "properties": {
         "access_log": {
-          "default": "on",
-          "description": "The access log: `on` (the default), `errors` or `off`.",
-          "type": "string"
+          "$ref": "#/$defs/FilterNames",
+          "default": "all",
+          "description": "Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`."
         },
         "access_log_exclude": {
-          "description": "Paths left out of the access log.",
+          "description": "The requests left out of the access log, by request filter.",
           "items": {
             "type": "string"
           },
@@ -421,6 +567,11 @@
           "default": "auto",
           "description": "Worker processes, or `auto` for the container's CPU limit, else the CPU count."
         },
+        "request_cpu": {
+          "default": true,
+          "description": "Whether the CPU time of each request on an application thread is measured.",
+          "type": "boolean"
+        },
         "services": {
           "description": "Which of the project's services run in the container: `all`, `none`, or their names.",
           "items": {
@@ -439,11 +590,6 @@
           "description": "How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response.",
           "type": "string"
         },
-        "slow": {
-          "default": "1s",
-          "description": "How slow a request is to count as an error for `access_log = \"errors\"`.",
-          "type": "string"
-        },
         "spool_quota": {
           "default": "1GB",
           "description": "The most request bodies spooled to disk at once.",
@@ -453,6 +599,11 @@
           "default": "staticfiles",
           "description": "The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project.",
           "type": "string"
+        },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+          "type": "string",
+          "x-default": "Python's own, 5ms"
         },
         "sync_threads": {
           "default": 8,
@@ -647,6 +798,13 @@
       },
       "description": "Where the project's named places are in this deployment, by name, over `[tool.muru.serve.places]`: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`.",
       "type": "object"
+    },
+    "request_filter": {
+      "description": "Request filters in this deployment: names for some requests, which `access_log` and `access_log_exclude` and the lists of `muructl requests --follow` choose them by. One in the file `--config` names takes the place of one of its name in muru.serve.toml.",
+      "items": {
+        "$ref": "#/$defs/RequestFilter"
+      },
+      "type": "array"
     },
     "secrets": {
       "additionalProperties": {

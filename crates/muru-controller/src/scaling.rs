@@ -236,6 +236,9 @@ pub struct WorkerSignals {
     pub cores: Option<f64>,
     /// The 95th percentile wait for the GIL, in milliseconds.
     pub gil_wait_p95_ms: Option<f64>,
+    /// The GIL switch interval the workers run with, in milliseconds,
+    /// the longest where they differ (section 6.4); none when none said.
+    pub switch_interval_ms: Option<f64>,
     /// The 95th percentile lateness of the event loop, in milliseconds.
     pub loop_lag_p95_ms: Option<f64>,
     /// The 95th percentile wait for a thread of the requests handed
@@ -276,6 +279,7 @@ impl WorkerSignals {
         let mut cpu = Vec::new();
         let mut cores = Vec::new();
         let mut gil_wait = Vec::new();
+        let mut switch_interval_us = None;
         let mut loop_lag = Vec::new();
         let mut handoff_wait = Vec::new();
         let mut gc = Vec::new();
@@ -301,6 +305,7 @@ impl WorkerSignals {
                 cpu.push(used / usable);
             }
 
+            switch_interval_us = switch_interval_us.max(worker.switch_interval_us);
             add_growth(&mut gil_wait, &worker.gil_wait, &earlier.gil_wait);
             add_growth(&mut loop_lag, &worker.loop_lag, &earlier.loop_lag);
             add_growth(
@@ -345,10 +350,11 @@ impl WorkerSignals {
             worker_cpu: mean(&cpu),
             cores: mean(&cores),
             gil_wait_p95_ms: p95_ms(&gil_wait),
+            switch_interval_ms: switch_interval_us.map(|us| us as f64 / 1000.0),
             loop_lag_p95_ms: p95_ms(&loop_lag),
             handoff_queue_wait_p95_ms: p95_ms(&handoff_wait),
             gc_share: mean(&gc),
-            gc_freed_per_young: (young.0 > 0).then(|| young.1 as f64 / young.0 as f64),
+            gc_freed_per_young: (young.0 > 0).then_some(young.1 as f64 / young.0 as f64),
             throttled_share: None,
             edge_lag_p95_ms: None,
         }
@@ -360,9 +366,10 @@ fn mean(values: &[f64]) -> Option<f64> {
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
-/// Add one worker's histogram growth to a group's.
+/// Add one worker's histogram growth to a group's. Counts over other
+/// bounds than the group's so far cannot be added to them.
 fn add_growth(sum: &mut Vec<u64>, now: &[u64], then: &[u64]) {
-    if now.len() != then.len() {
+    if now.len() != then.len() || !(sum.is_empty() || sum.len() == now.len()) {
         return;
     }
 
@@ -376,8 +383,8 @@ fn add_growth(sum: &mut Vec<u64>, now: &[u64], then: &[u64]) {
 /// The 95th percentile of a histogram over the signal bounds, in
 /// milliseconds: the bound of the first count holding 95 percent of all,
 /// infinity for what lies beyond the last, or none without observations.
-fn p95_ms(counts: &[u64]) -> Option<f64> {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
+pub fn p95_ms(counts: &[u64]) -> Option<f64> {
+    let bounds = muru_proto::worker::v1::signal_bounds(counts)?;
     let total = *counts.last()?;
 
     if total == 0 {
@@ -480,6 +487,15 @@ pub const EDGE_BEHIND_MS: f64 = 100.0;
 /// is taken to be empty: the lowest bound of its histogram.
 pub const QUEUE_EMPTY_MS: f64 = 1.0;
 
+/// Python's own GIL switch interval, in milliseconds, taken for workers
+/// whose runtime library does not say theirs.
+const PYTHON_SWITCH_INTERVAL_MS: f64 = 5.0;
+
+/// The longest wait for the GIL, in milliseconds, that is never taken to
+/// be contention, however short the switch interval: a busy machine
+/// starts a thread that much late with no other holding the GIL.
+const GIL_WAIT_LEAST_MS: f64 = 0.5;
+
 /// Classify a group's bottleneck. `utilization` is busy slots over all,
 /// `loop_wait_p95_ms` the p95 of its requests' waits for their workers'
 /// event loops, and `memory_near_limit` whether its workers are within
@@ -575,7 +591,17 @@ pub fn diagnose(
         );
     }
 
-    if gil_wait >= 10.0 {
+    // Issue 533: a thread behind one that is computing waits about one
+    // switch interval, so what counts as a long wait goes with it. The
+    // wait is its bucket's upper bound: a wait of just over Python's own
+    // 5 ms reads as the next bound, 10 ms.
+
+    let switch_interval = signals
+        .switch_interval_ms
+        .unwrap_or(PYTHON_SWITCH_INTERVAL_MS)
+        .max(GIL_WAIT_LEAST_MS);
+
+    if gil_wait > switch_interval {
         return diagnosis("gil", "GIL bound", "more processes with fewer threads each");
     }
 
@@ -3472,12 +3498,15 @@ mod tests {
             uss: None,
             cpu_ms: Some(cpu_ms),
             gil_enabled,
+            switch_interval_us: None,
             gil_wait,
             gil_wait_us: 0,
             loop_lag: Vec::new(),
             loop_lag_us: 0,
             handoff_wait: Vec::new(),
             handoff_wait_us: 0,
+            threads_held_us: None,
+            request_cpu_us: None,
             loop_waiting: None,
             loop_waiting_max: None,
             gc: Vec::new(),
@@ -3490,11 +3519,11 @@ mod tests {
         // a thread within a millisecond and ten waited up to half a
         // second, so the 95th percentile is the half second.
 
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
         let mut before = worker(1, 0, zeros.clone(), true);
-        before.handoff_wait = vec![5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+        before.handoff_wait = vec![5; 16];
         let mut after = worker(1, 0, zeros.clone(), true);
-        after.handoff_wait = vec![5, 5, 15, 15, 15, 15, 15, 25, 25, 25, 25];
+        after.handoff_wait = vec![5, 5, 5, 15, 15, 15, 15, 15, 15, 15, 15, 25, 25, 25, 25, 25];
         let signals = WorkerSignals::between(
             &[before.clone()],
             &[after],
@@ -3518,7 +3547,7 @@ mod tests {
 
     #[test]
     fn the_gc_share_is_the_time_collecting_over_the_wall_time() {
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
         let generation = |nanos: u64| crate::host::GcGeneration {
             generation: "2".to_owned(),
             collections: 1,
@@ -3545,7 +3574,7 @@ mod tests {
 
     #[test]
     fn worker_signals_are_the_growth_between_two_reports() {
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
 
         // Two workers over ten seconds: one used 9 s of CPU, the other 7 s;
         // 100 GIL waits arrived, 96 of them within 5 ms.
@@ -3558,16 +3587,22 @@ mod tests {
             worker(
                 1,
                 10_000,
-                vec![0, 0, 50, 96, 96, 100, 100, 100, 100, 100, 100],
+                vec![
+                    0, 0, 0, 50, 60, 96, 96, 96, 100, 100, 100, 100, 100, 100, 100, 100,
+                ],
                 true,
             ),
-            worker(2, 7_500, zeros.clone(), true),
+            crate::host::WorkerStatus {
+                switch_interval_us: Some(500),
+                ..worker(2, 7_500, zeros.clone(), true)
+            },
             worker(3, 99_000, zeros.clone(), true),
         ];
         let signals =
             WorkerSignals::between(&before, &after, "default", Duration::from_secs(10), 4);
         assert_eq!(signals.worker_cpu, Some(0.8));
         assert_eq!(signals.gil_wait_p95_ms, Some(5.0));
+        assert_eq!(signals.switch_interval_ms, Some(0.5));
         assert_eq!(signals.loop_lag_p95_ms, None);
 
         // Without a GIL a worker can use a core per thread.
@@ -3581,6 +3616,38 @@ mod tests {
         );
         assert_eq!(free.worker_cpu, Some(0.2));
         assert_eq!(free.cores, Some(0.8));
+    }
+
+    #[test]
+    fn a_gil_wait_is_long_by_the_switch_interval() {
+        let bottleneck = |wait: f64, interval: Option<f64>| {
+            let signals = WorkerSignals {
+                worker_cpu: Some(0.6),
+                gil_wait_p95_ms: Some(wait),
+                switch_interval_ms: interval,
+                ..WorkerSignals::default()
+            };
+            diagnose(0.5, None, None, &signals, false).bottleneck
+        };
+
+        // Python's own 5 ms, said or not: a wait within it is none.
+
+        for interval in [None, Some(5.0)] {
+            assert_eq!(bottleneck(5.0, interval), "none");
+            assert_eq!(bottleneck(10.0, interval), "gil");
+        }
+
+        // The same contention with a shorter interval, and a longer one.
+
+        assert_eq!(bottleneck(1.0, Some(2.0)), "none");
+        assert_eq!(bottleneck(2.5, Some(2.0)), "gil");
+        assert_eq!(bottleneck(10.0, Some(20.0)), "none");
+        assert_eq!(bottleneck(50.0, Some(20.0)), "gil");
+
+        // Too short a wait to tell from a busy machine's.
+
+        assert_eq!(bottleneck(0.5, Some(0.1)), "none");
+        assert_eq!(bottleneck(1.0, Some(0.1)), "gil");
     }
 
     #[test]
@@ -3752,7 +3819,7 @@ mod tests {
 
     #[test]
     fn the_objects_young_collections_free_are_averaged_over_them() {
-        let zeros = vec![0; 11];
+        let zeros = vec![0; 16];
         let generation = |name: &str, collections: u64, collected: u64| crate::host::GcGeneration {
             generation: name.to_owned(),
             collections,
@@ -3792,14 +3859,20 @@ mod tests {
         assert_eq!(describe_p95(2500.0, QUEUE_LARGEST_MS), "under 2.5 s");
         assert_eq!(describe_p95(0.5, SIGNAL_LARGEST_MS), "under 0.5 ms");
         assert_eq!(describe_p95(f64::INFINITY, SIGNAL_LARGEST_MS), "over 5 s");
-        assert_eq!(describe_p95(f64::INFINITY, QUEUE_LARGEST_MS), "over 10 s");
+        assert_eq!(describe_p95(f64::INFINITY, QUEUE_LARGEST_MS), "over 300 s");
 
         // Past the last of the signal bounds is infinity, which the
         // diagnosis still counts as over every threshold.
 
-        let mut counts = vec![0; 11];
-        counts[10] = 20;
+        let mut counts = vec![0; 16];
+        counts[15] = 20;
         assert_eq!(p95_ms(&counts), Some(f64::INFINITY));
+
+        // Counts over the bounds before issue 1406 are read by those,
+        // and of no known shape not at all.
+
+        assert_eq!(p95_ms(&[0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9]), Some(10.0));
+        assert_eq!(p95_ms(&[0, 0, 0, 0, 9]), None);
     }
 
     #[test]

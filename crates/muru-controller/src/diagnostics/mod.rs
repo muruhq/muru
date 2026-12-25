@@ -226,14 +226,13 @@ pub fn frameworks(modules: &serde_json::Value) -> Vec<String> {
 
 /// The events that change the configuration in force, by type, a type
 /// ending in a full stop standing for every type that starts with it.
-const CONFIGURATION_EVENTS: [&str; 16] = [
+const CONFIGURATION_EVENTS: [&str; 15] = [
     "config.applied",
     "config.reloaded",
     "traffic.",
     "traffic_policy.",
     "route.",
     "maintenance.changed",
-    "access_log.",
     "release.created",
     "release.removed",
     "rollout.",
@@ -392,6 +391,7 @@ pub fn event_message(event: crate::model::Event) -> pb::Event {
         subject: event.subject,
         level: event.level.to_owned(),
         message: event.message,
+        data: event.data,
     }
 }
 
@@ -468,7 +468,6 @@ mod tests {
             "release.created",
             "rollout.step",
             "overlay.ended",
-            "access_log.reverted",
         ] {
             assert!(changes_configuration(kind), "{kind}");
         }

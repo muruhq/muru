@@ -195,7 +195,7 @@ def test_full_writes_every_setting_with_where_it_came_from() -> None:
     assert comment(printed, "shutdown_timeout") == "default"
     assert (
         "# Not set, and off unless set: timeouts.soft_timeout, memory.soft_limit, "
-        "memory.hard_limit, max_requests, max_lifetime." in printed
+        "memory.hard_limit, switch_interval, max_requests, max_lifetime." in printed
     )
     assert "# python is not set: the daemon finds the interpreter" in printed
 

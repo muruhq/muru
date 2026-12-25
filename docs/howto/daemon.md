@@ -100,8 +100,11 @@ id already taken, an overlay that freezes the application's deploys, a
 setting that fails its check, a managed server's command that would be
 refused when its instances start, or a release the node's memory budget
 has no room for. An interpreter the node does not have is reported and not
-installed. The exit code is 0 when the deploy would go ahead and 1 when
-it would be refused, and `--json` prints the plan as JSON.
+installed. What the deploy would warn of, the dry run warns of too. The
+exit code is 0 when the deploy would go ahead and 1 when it would be
+refused, and `--json` prints the plan as JSON. `--strict` makes a
+warning a failure as well (see
+[failing a script on a warning](#failing-a-script-on-a-warning)).
 
 ```
 muructl release list shop
@@ -289,15 +292,17 @@ what the application's releases may ask for a request beneath them:
 muructl app unset shop env.SHOP_DATABASE processes
 muructl app unset shop timeouts.hard_timeout memory.soft_limit
 muructl app unset shop secrets.db_password client_class.office
+muructl app unset shop request_filter.payments
 muructl app unset shop --all
 muructl app show shop
 ```
 
 `muructl app show` lists what an applied file or `muru.deploy.toml` set
 as well: the [secrets the application's bindings
-name](secrets.md#binding-a-name) as `secrets.NAME`, and its own [client
-classes](client-classes.md) as `client_class.NAME`. `secrets` and
-`client_class` alone remove every one.
+name](secrets.md#binding-a-name) as `secrets.NAME`, its own [client
+classes](client-classes.md) as `client_class.NAME`, and its own [request
+filters](request-filters.md) as `request_filter.NAME`. `secrets`,
+`client_class` and `request_filter` alone remove every one.
 
 The same settings go on an application's table in a file given to
 `muructl apply` (see [declaring applications in
@@ -342,7 +347,7 @@ A deploy reads two things of it for the daemon:
 - the `[app.NAME]` table of the application being deployed: the
   settings `muructl app set` takes, `env`, `secrets`, which binds each
   [secret the project names](secrets.md#under-a-daemon) to a store and
-  key, `[[app.NAME.client_class]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
+  key, `[[app.NAME.client_class]]`, `[[app.NAME.request_filter]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
   [application's table](#declaring-applications-in-files). A relative
   path is taken from the file's directory.
 
@@ -385,10 +390,11 @@ application's table, saying what to use:
 | --- | --- | --- |
 | A table of another application | a deploy reads the table of its own application alone | deploy that application from its own project, or `muructl apply -f` |
 | A release table, or `serving` | a deploy makes its own release, and an apply of the file with `--prune` would remove every release a deploy made | `muructl apply -f`, or take the release tables out |
-| Hosts, routes, upstreams, services, overlays, top-level client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+| Hosts, routes, upstreams, services, overlays, top-level client classes and request filters, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
 
 The application's own [client classes](client-classes.md#under-the-daemon)
-are part of its table, so a deploy reads them:
+and [request filters](request-filters.md#where-filters-are-defined) are
+part of its table, so a deploy reads them:
 
 ```toml
 # muru.deploy.toml
@@ -660,10 +666,10 @@ two files set: the keys of its `[app.NAME]` table go in one file.
 The application's own table holds the [settings on the
 application](#settings-on-the-application) that `muructl app set` sets,
 with the same keys: `env`, `processes`, `threads`, `sync_threads`,
-`concurrency`, `max_requests`, `max_lifetime`, `max_surge`,
-`max_unavailable`, a `timeouts` table of the host's timeouts and a
-`memory` table. The file states them in full, as
-it states the application's user, so applying a file whose application
+`concurrency`, `switch_interval`, `max_requests`, `max_lifetime`,
+`max_surge`, `max_unavailable`, a `timeouts` table of the host's
+timeouts and a `memory` table. The file states them in full, as it
+states the application's user, so applying a file whose application
 has none removes those `muructl app set` gave, and `muructl deployment
 export` writes them, so settings made at a terminal can be kept in a
 file:
@@ -821,7 +827,7 @@ concurrency = 1000                      # default
 preload = "auto"                        # default
 ...
 
-# Not set, and off unless set: timeouts.soft_timeout, timeouts.hard_timeout, memory.soft_limit, memory.hard_limit, max_requests, max_lifetime.
+# Not set, and off unless set: timeouts.soft_timeout, timeouts.hard_timeout, memory.soft_limit, memory.hard_limit, switch_interval, max_requests, max_lifetime.
 # python is not set: the daemon finds the interpreter when the file is applied,
 # as a deploy does.
 ```
@@ -937,7 +943,8 @@ applied, 2 for a dry run with changes planned, and 1 for errors, for a
 release that did not start, for a change that failed, and for a
 snapshot the edge did not take, which the report names: the changes
 were made, and the edge serves what it had until a later snapshot
-reaches it.
+reaches it. With `--strict` a dry run exits with 1 for a warning too
+(see [failing a script on a warning](#failing-a-script-on-a-warning)).
 
 `muructl deployment export` writes desired state as a file of this form, with
 a header naming the daemon's version, the node, the time and the state
@@ -976,6 +983,42 @@ $ muructl deployment show --app shop --effective
 #   shop@r3: sync_threads = 8 (default)
 ...
 ```
+
+### Failing a script on a warning
+
+A warning says that a change can go ahead and that something in it is
+probably not what was meant, such as a client class that a worker group
+names, or a [request filter](request-filters.md) that a list names, and
+nothing defines. `--strict` makes any warning a failure, for a
+script or a pipeline that is to stop at one. `muructl deploy --dry-run`,
+`muructl apply --dry-run` and `muructl daemon config check` take it:
+
+| With `--strict` | Exit code |
+| --- | --- |
+| an error or a refusal, or any warning | 1 |
+| neither, and changes planned (`muructl apply --dry-run`) | 2 |
+| none of those | 0 |
+
+When a warning is the only reason the command failed, its last line, on
+standard error, says so:
+
+```console
+$ muructl apply -f config/ --dry-run --strict
+muru: plan (nothing changed)
+  create-app      shop
+  deploy          shop@r1                  serving: shop.wsgi:application 2x8 from /srv/shop
+muru: deployment shop (automatic: the file declares only the application shop)
+muru: warning: shop@r1: client class search-bot is named by group verified, but no [[client_class]] defines it, so the group takes no requests for it
+muru: --strict: 1 warning is treated as an error
+$ echo $?
+1
+```
+
+Notes, the lines that say what else a change does, do not count. With
+`--json` the warnings are in the answer, with `--strict` or without.
+
+`--strict` is refused on a deploy or an apply without `--dry-run`, which
+goes ahead and warns.
 
 ### Which release serves
 
@@ -1204,10 +1247,10 @@ state it, with its `deployment` key at the top.
   refused, naming both. That holds for everything one object names in
   another: a route its host, its application or upstream, its client
   classes, its rate limits and the releases in its traffic; a host its
-  rate limits; a rate limit and a worker group their client classes; an
-  overlay its condition, its applications, its routes and what it
-  changes them to. Take the reference out first, or apply both
-  deployments together.
+  rate limits; a rate limit its client classes, and a worker group those
+  its application does not define itself; an overlay its condition, its
+  applications, its routes and what it changes them to. Take the
+  reference out first, or apply both deployments together.
 
   ```console
   $ muructl apply -f shop.toml --prune
@@ -2213,7 +2256,14 @@ $ muructl daemon reload
 
 `check FILE` checks a file that is somewhere else, its relative paths
 taken from its own directory, as a daemon started with `--config FILE`
-would read it. `replace FILE` installs a whole file as the daemon's,
+would read it. What the daemon would take and warn of, such as a
+condition that may flap, `check` gives as a warning, and with `--strict`
+it exits with 1 for one (see
+[failing a script on a warning](#failing-a-script-on-a-warning)). With
+the daemon running, `check` also says what loading the file would do to
+the [client classes](client-classes.md#changing-them) of its
+applications.
+`replace FILE` installs a whole file as the daemon's,
 checked in the daemon's place, written and reloaded, and takes `-` for
 standard input, for a script that generates the file:
 
@@ -2285,7 +2335,8 @@ finds nothing to serve.
 file again, checks it whole, and applies what changed:
 
 - the `[proxy]`, `[compression]`, `[error_pages]`, `[error_override]`,
-  `[[client_class]]`, `[rate_limit]` and `[limits]` tables, and the
+  `[[client_class]]`, `[[request_filter]]`, `[rate_limit]` and
+  `[limits]` tables, and the
   `h2c` setting and the `limits` and `proxy` tables of a `[[listener]]`
   entry, which the edge is given at once; a connection already open keeps the limits it was accepted
   under;
@@ -2324,7 +2375,7 @@ file again, checks it whole, and applies what changed:
 - the `[logs]` table: the daemon rotates on the new policy from its
   next check, and a period that changed rotates each file once;
   `reopen_on_rename` turns the check for renamed files on or off at
-  once; the access log's `access_log`, `access_log_exclude`, `slow`,
+  once; the access log's `access_log`, `access_log_exclude`,
   `access_log_format` and `access_log_query` go to the edge at once,
   for the requests completed from then on;
   `on_overflow` and `output_queue` apply to each application at its
@@ -2342,6 +2393,9 @@ file again, checks it whole, and applies what changed:
 
 - the dashboard's `actions` switch, `[dashboard] actions`;
 
+- whether the [CPU time of requests](metrics.md#the-cpu-time-of-requests)
+  is measured, `[metrics] request_cpu`;
+
 - `[daemon] pass_env`, for releases started from then on;
 
 - the machine-wide [named places](places.md#under-the-daemon),
@@ -2350,8 +2404,8 @@ file again, checks it whole, and applies what changed:
 - the machine-wide [named values](environment.md#named-values),
   `[vars]`, for processes started from then on.
 
-The rest of the file is read when the daemon starts: the `[metrics]`
-table, the `[dashboard]` table's `listen` address, the
+The rest of the file is read when the daemon starts: the `listen`
+addresses of the `[metrics]` and `[dashboard]` tables, the
 `[overlay_webhook]` table and the `[daemon]` table's `user` and
 `detours`. A change to
 those takes effect when the daemon is restarted, as [the next

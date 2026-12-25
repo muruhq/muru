@@ -344,6 +344,10 @@ pub(crate) async fn handle(
     let (back, reader, response_head) = loop {
         let mut opening = false;
 
+        if retried {
+            recording.in_flight.queued_again();
+        }
+
         let acquired = tokio::time::timeout(
             queue_timeout.saturating_sub(queued.elapsed()),
             pool.acquire_avoiding(&head.mount, avoid, false, &mut opening),
@@ -389,11 +393,18 @@ pub(crate) async fn handle(
         };
 
         recording.record.worker = Some(lease.number);
+        recording.record.worker_pid = lease.conn.pid;
         recording.record.retried = retried;
         recording.connected(lease.connect);
-        recording.in_flight.grpc(lease.number, lease.on_loop);
+        recording.in_flight.grpc(
+            lease.number,
+            lease.conn.pid,
+            lease.on_loop,
+            recording.record.queue,
+        );
         let dispatched = Instant::now();
         let worker = lease.worker;
+        let pid = lease.conn.pid;
         let mut reader = lease.conn.reader;
         let mut writer = lease.conn.writer;
         let pool = lease.woken.unwrap_or_else(|| Arc::clone(&pool));
@@ -416,7 +427,7 @@ pub(crate) async fn handle(
             return recorded(recording, trailers_only(protocol, &status));
         }
 
-        let back = Return::new(Arc::clone(&pool), worker, lease.permit);
+        let back = Return::new(Arc::clone(&pool), worker, pid, lease.permit);
         let replay = crate::link::Replay::new();
 
         tokio::spawn(pump_messages(
@@ -432,9 +443,20 @@ pub(crate) async fn handle(
         // before it.
 
         let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
+        let until = deadline.unwrap_or(far);
 
-        let first =
-            tokio::time::timeout_at(deadline.unwrap_or(far).into(), frame::read(&mut reader)).await;
+        let first = loop {
+            match tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await {
+                Ok(Ok(Some(next))) if next.kind == kind::PROGRESS => {
+                    // Section 5.5: how far the call has got, which its
+                    // listing says.
+
+                    let said = pb::Progress::decode(next.payload).unwrap_or_default();
+                    recording.progressed(&said);
+                }
+                first => break first,
+            }
+        };
 
         // The application ran until its head, its END or the deadline,
         // whichever came.
@@ -450,11 +472,11 @@ pub(crate) async fn handle(
             }
             Ok(Ok(Some(next))) if next.kind == kind::RESPONSE => {
                 replay.release();
-                break (
-                    back,
-                    reader,
-                    pb::ResponseHead::decode(next.payload).unwrap_or_default(),
-                );
+                let head = pb::ResponseHead::decode(next.payload).unwrap_or_default();
+                recording
+                    .in_flight
+                    .responding(200, recording.record.application, Some(&head));
+                break (back, reader, head);
             }
             Ok(Ok(Some(next))) if next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -665,11 +687,29 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
         idle_out = true;
     }
 
-    let next = tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await;
+    // How far the call has got is no sign that its response goes on, so
+    // the wait goes on over it (issue 1451).
+
+    let next = loop {
+        match tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await {
+            Ok(Ok(Some(next))) if next.kind == kind::PROGRESS => {
+                if let Some(recording) = &mut state.recording {
+                    let said = pb::Progress::decode(next.payload).unwrap_or_default();
+                    recording.progressed(&said);
+                }
+            }
+            next => break next,
+        }
+    };
 
     let frame = match next {
         Ok(Ok(Some(next))) if next.kind == kind::MESSAGE => {
             state.bytes += next.payload.len() as u64;
+
+            if let Some(recording) = &state.recording {
+                recording.in_flight.sent(state.bytes);
+            }
+
             let data = state.framed(0, &next.payload);
             state.reader = Some(reader);
             Frame::data(data)

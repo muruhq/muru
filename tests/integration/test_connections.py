@@ -308,7 +308,12 @@ def test_running_out_of_open_files_does_not_end_the_edge() -> None:
         )
     )
     held: list[socket.socket] = []
-    failed = "could not be accepted: Too many open files"
+
+    # The line of the run's own listener: a connection something else
+    # makes to its admin socket meanwhile, such as another muructl on the
+    # machine, fails as well and is logged on a line of its own.
+
+    failed = f"a connection to 127.0.0.1:{server.port} could not be accepted: Too many open files"
 
     try:
         assert "the limit on open files was raised from 96 to 192" in server.log(), server.log()

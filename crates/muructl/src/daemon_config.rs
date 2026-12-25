@@ -48,6 +48,11 @@ pub enum DaemonConfigCommand {
         /// The file to check (default: the daemon's own).
         file: Option<PathBuf>,
 
+        /// Exit with 1 when there is any warning, as for a file the
+        /// daemon would refuse.
+        #[arg(long)]
+        strict: bool,
+
         #[command(flatten)]
         output: JsonArgs,
 
@@ -174,9 +179,52 @@ impl Target {
         }
     }
 
-    /// Check `text` as the daemon would were it the file.
-    fn check(&self, text: &str) -> anyhow::Result<()> {
+    /// Check `text` as the daemon would were it the file, for what it
+    /// warns of.
+    fn check(&self, text: &str) -> anyhow::Result<Checked> {
         checked(text, &self.path, &self.secrets, &self.run)
+    }
+
+    /// What a reload of the file `checked` would do to the applications
+    /// of the daemon that runs (issue 1424), and the names in it that
+    /// nothing defines. One from before it could be asked says nothing.
+    async fn plan(&self, checked: &Checked) -> anyhow::Result<pb::PlanReloadResponse> {
+        // With no daemon to ask, the file's request filters are judged by
+        // themselves (section 11.2).
+
+        let Some((endpoint, _)) = &self.running else {
+            let filters = muru_controller::filters::Filters::of_file(&checked.filters);
+
+            return Ok(pb::PlanReloadResponse {
+                warnings: filters
+                    .problems()
+                    .into_iter()
+                    .map(|problem| {
+                        format!(
+                            "{}; no daemon is running to say whether an applied file defines it",
+                            problem.line
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        };
+
+        let answer = client::connect(endpoint)
+            .await?
+            .plan_reload(pb::PlanReloadRequest {
+                client_classes: checked.client_classes.clone(),
+                filters: Some(checked.filters.to_message()),
+            })
+            .await;
+
+        match answer {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                Ok(pb::PlanReloadResponse::default())
+            }
+            Err(status) => Err(anyhow::anyhow!("{}", status.message())),
+        }
     }
 
     /// The flags the daemon was started with that stand over the file.
@@ -187,12 +235,26 @@ impl Target {
     }
 }
 
+/// What a check of a file that the daemon would take found.
+struct Checked {
+    /// What the daemon would warn of.
+    warnings: Vec<String>,
+    /// The names of its `[[client_class]]` rules.
+    client_classes: Vec<String>,
+    /// Its request filters, and the lists of its `[logs]` table.
+    filters: muru_controller::filters::File,
+}
+
 /// Check `text` as the daemon checks its file, as though it were at
-/// `path`. A refusal names the file, which some of the daemon's own
-/// messages leave to whoever started it to know.
-fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Result<()> {
+/// `path`, for what it warns of and defines. A refusal names the file, which some of
+/// the daemon's own messages leave to whoever started it to know.
+fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Result<Checked> {
     NodeSettings::check(text, path, secrets, run, &Overrides::default())
-        .map(drop)
+        .map(|settings| Checked {
+            client_classes: settings.client_rules.defined().client_classes,
+            filters: settings.filters(),
+            warnings: settings.warnings,
+        })
         .map_err(|error| {
             let at = path.display().to_string();
 
@@ -249,8 +311,23 @@ async fn target(place: &Where) -> anyhow::Result<Target> {
     })
 }
 
-/// Run one of the subcommands.
-pub async fn run(command: DaemonConfigCommand) -> anyhow::Result<()> {
+/// Run one of the subcommands, for its exit code.
+pub async fn run(command: DaemonConfigCommand) -> anyhow::Result<i32> {
+    if let DaemonConfigCommand::Check {
+        file,
+        strict,
+        output,
+        place,
+    } = command
+    {
+        return check(&target(&place).await?, file, strict, output.json).await;
+    }
+
+    carry_on(command).await.map(|()| 0)
+}
+
+/// Run one of the subcommands whose exit code is only whether it worked.
+async fn carry_on(command: DaemonConfigCommand) -> anyhow::Result<()> {
     match command {
         DaemonConfigCommand::Path(place) => {
             let target = target(&place).await?;
@@ -268,11 +345,7 @@ pub async fn run(command: DaemonConfigCommand) -> anyhow::Result<()> {
             output,
             place,
         } => show(&target(&place).await?, full, output.json),
-        DaemonConfigCommand::Check {
-            file,
-            output,
-            place,
-        } => check(&target(&place).await?, file, output.json),
+        DaemonConfigCommand::Check { .. } => unreachable!("check is matched on its own"),
         DaemonConfigCommand::Edit { how, place } => edit(&target(&place).await?, &how).await,
         DaemonConfigCommand::Set {
             key,
@@ -351,20 +424,43 @@ fn show(target: &Target, full: bool, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Check the daemon's file, or one named, where it lies.
-fn check(target: &Target, file: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
-    let valid = |path: &Path| {
+/// Check the daemon's file, or one named, where it lies. The exit code
+/// is 0 for a file the daemon would take, and with `strict` 1 when it
+/// warns of anything in it.
+async fn check(
+    target: &Target,
+    file: Option<PathBuf>,
+    strict: bool,
+    json: bool,
+) -> anyhow::Result<i32> {
+    let valid = |path: &Path, warnings: &[String], notes: &[String]| {
         if json {
-            return crate::admin::print_answer(&serde_json::json!({"path": path, "valid": true}));
+            crate::admin::print_answer(&serde_json::json!({
+                "path": path,
+                "valid": true,
+                "warnings": warnings,
+                "notes": notes,
+            }))?;
+        } else {
+            println!("muru: {} is valid", path.display());
+
+            for warning in warnings {
+                eprintln!("muru: warning: {warning}");
+            }
+
+            for note in notes {
+                eprintln!("muru: note: {note}");
+            }
         }
 
-        println!("muru: {} is valid", path.display());
-        Ok(())
+        Ok(crate::admin::strict_code(strict, warnings.len(), 0))
     };
 
     let Some(file) = file else {
-        target.check(&target.text()?)?;
-        return valid(&target.path);
+        let mut found = target.check(&target.text()?)?;
+        let plan = target.plan(&found).await?;
+        found.warnings.extend(plan.warnings);
+        return valid(&target.path, &found.warnings, &plan.notes);
     };
 
     // A file named is checked where it is: would a daemon started with
@@ -374,8 +470,10 @@ fn check(target: &Target, file: Option<PathBuf>, json: bool) -> anyhow::Result<(
     let text =
         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     let path = std::fs::canonicalize(&file).unwrap_or(file);
-    checked(&text, &path, &target.secrets, &target.run)?;
-    valid(&path)
+    let mut found = checked(&text, &path, &target.secrets, &target.run)?;
+    let plan = target.plan(&found).await?;
+    found.warnings.extend(plan.warnings);
+    valid(&path, &found.warnings, &plan.notes)
 }
 
 /// The file's text with one key set, or taken out when `value` is none,
@@ -510,7 +608,7 @@ async fn edit(target: &Target, how: &How) -> anyhow::Result<()> {
         }
 
         match target.check(&after) {
-            Ok(()) => {
+            Ok(_) => {
                 // Somebody else may have changed the file meanwhile.
 
                 if target.text()? != before {
@@ -591,14 +689,42 @@ struct Installed {
     stale: Vec<String>,
     /// Whether the daemon was restarted.
     restarted: bool,
-    /// Keys the change touched that a start flag stands over.
+    /// What the check of the file warns of, and the keys the change
+    /// touched that a start flag stands over.
     warnings: Vec<String>,
+    /// What the change does, or would do, to the applications' own
+    /// client classes.
+    notes: Vec<String>,
     /// Why a step after the write failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
 impl Installed {
+    /// Give a warning.
+    fn warn(&mut self, json: bool, warning: String) {
+        if !json {
+            eprintln!("muru: warning: {warning}");
+        }
+
+        self.warnings.push(warning);
+    }
+
+    /// Say what the change does to the applications.
+    fn applications(&mut self, json: bool, warnings: Vec<String>, notes: Vec<String>) {
+        for warning in warnings {
+            self.warn(json, warning);
+        }
+
+        if !json {
+            for note in &notes {
+                eprintln!("muru: note: {note}");
+            }
+        }
+
+        self.notes = notes;
+    }
+
     /// Say something in place of a reload.
     fn note(&mut self, json: bool, note: &str) {
         if !json {
@@ -617,9 +743,15 @@ async fn carry_out(
     json: bool,
     done: &mut Installed,
 ) -> anyhow::Result<()> {
-    target.check(text)?;
+    let checked = target.check(text)?;
+
+    for warning in &checked.warnings {
+        done.warn(json, warning.clone());
+    }
 
     if how.check {
+        let plan = target.plan(&checked).await?;
+        done.applications(json, plan.warnings, plan.notes);
         done.note(
             json,
             &format!("valid as {}; nothing was written", target.path.display()),
@@ -643,14 +775,12 @@ async fn carry_out(
     }
 
     for warning in overridden(&before, text, target.start_flags()) {
-        if !json {
-            eprintln!("muru: warning: {warning}");
-        }
-
-        done.warnings.push(warning);
+        done.warn(json, warning);
     }
 
     if how.no_reload {
+        let plan = target.plan(&checked).await?;
+        done.applications(json, plan.warnings, plan.notes);
         return Ok(());
     }
 
@@ -675,6 +805,7 @@ async fn carry_out(
 
     done.reload = response.message;
     done.stale = response.stale;
+    done.applications(json, response.warnings, response.notes);
 
     if !how.restart {
         return Ok(());
@@ -696,7 +827,7 @@ async fn carry_out(
 /// The keys of the file a start flag stands over, with the flag.
 const FLAGGED: [(&str, &[&str]); 4] = [
     ("--listen", &["listener"]),
-    ("--metrics", &["metrics"]),
+    ("--metrics", &["metrics", "listen"]),
     ("--dashboard", &["dashboard"]),
     ("--user", &["daemon", "user"]),
 ];

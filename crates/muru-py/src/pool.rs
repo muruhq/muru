@@ -9,9 +9,9 @@
 //! the thread's context variables, so values set during one request are gone
 //! when the next request runs on the same thread.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -22,6 +22,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::asgi::{Asgi, Channel};
+use crate::cpu::{self, ThreadClock};
+use crate::progress::{self, Place, Told};
 
 /// A request the soft timeout interrupted (section 7.6).
 pub struct Interrupted {
@@ -155,6 +157,13 @@ pub struct RequestInfo {
     pub thread: Option<u64>,
     /// That thread's native identifier, for a reader from outside.
     pub native: Option<u64>,
+    /// That thread among the worker's application threads, whose index
+    /// the access record has (issue 1408).
+    pub on_thread: Option<Arc<AppThread>>,
+    /// What the edge has been told of how far the request has got, with
+    /// PROGRESS frames (section 5.5, issue 1451); none for an edge that
+    /// does not take them.
+    pub told: Option<Told>,
     /// The threads of the event loop's pool for synchronous code that
     /// are running the request's code now (section 6.6), by their Python
     /// identifiers: an ASGI request holds one for each `sync_to_async`
@@ -198,11 +207,25 @@ pub enum Abandon {
     All,
 }
 
+/// What an application thread waits for in a bridge call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Wait {
+    /// More of the request body.
+    Input = 1,
+    /// Room for more of the response, which the client takes slower than
+    /// the application makes it.
+    Output = 2,
+}
+
 /// The soft timeout's way into a bridge call the application thread is
 /// waiting in (section 7.6): a wait on the body channel or the response
 /// channel races against this, so the thread returns to Python bytecode
 /// at once, where the injected exception is raised.
 pub struct Interrupt {
+    /// What the application thread waits for in the bridge now, as a
+    /// `Wait`; 0 for nothing (section 11.7).
+    waiting: AtomicU8,
     fired: AtomicBool,
     /// Whether the request body stopped before its end (issue 1234).
     body_cut: AtomicBool,
@@ -213,6 +236,7 @@ pub struct Interrupt {
 impl Interrupt {
     fn new(runtime: tokio::runtime::Handle) -> Self {
         Self {
+            waiting: AtomicU8::new(0),
             fired: AtomicBool::new(false),
             body_cut: AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
@@ -244,10 +268,24 @@ impl Interrupt {
         self.body_cut.load(Ordering::SeqCst)
     }
 
-    /// Block the calling thread on `future`, returning None if the
-    /// interrupt fires first. Called with the interpreter detached.
-    pub fn block_on<F: std::future::Future>(&self, future: F) -> Option<F::Output> {
-        self.runtime.block_on(async {
+    /// What the application thread waits for in the bridge now, as
+    /// inspection names it: `input` for more of the request body,
+    /// `output` for room for its response, none for nothing.
+    pub fn waiting(&self) -> Option<&'static str> {
+        match self.waiting.load(Ordering::Relaxed) {
+            1 => Some("input"),
+            2 => Some("output"),
+            _ => None,
+        }
+    }
+
+    /// Block the calling thread on `future`, a wait for `wait`,
+    /// returning None if the interrupt fires first. Called with the
+    /// interpreter detached.
+    pub fn block_on<F: std::future::Future>(&self, wait: Wait, future: F) -> Option<F::Output> {
+        self.waiting.store(wait as u8, Ordering::Relaxed);
+
+        let output = self.runtime.block_on(async {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -260,12 +298,54 @@ impl Interrupt {
                 output = future => Some(output),
                 () = notified => None,
             }
-        })
+        });
+
+        self.waiting.store(0, Ordering::Relaxed);
+        output
     }
 }
 
 /// A unit of work for an application thread.
-pub type Job = Box<dyn for<'py> FnOnce(Python<'py>) + Send + 'static>;
+pub struct Job {
+    /// The request it serves, noted as being on the thread as soon as the
+    /// thread takes the job, before its wait for the GIL.
+    request: Option<(Arc<Shared>, u64)>,
+    /// Whether the thread reads its CPU clock for the request.
+    reads_cpu: bool,
+    run: Box<dyn for<'py> FnOnce(Python<'py>) + Send + 'static>,
+}
+
+impl Job {
+    /// A job that serves the request with this id in `shared`, for which
+    /// the thread reads its CPU clock when `reads_cpu` says so.
+    pub fn serving(
+        shared: Arc<Shared>,
+        request: u64,
+        reads_cpu: bool,
+        run: impl for<'py> FnOnce(Python<'py>) + Send + 'static,
+    ) -> Self {
+        Self {
+            request: Some((shared, request)),
+            reads_cpu,
+            run: Box::new(run),
+        }
+    }
+
+    /// The calling thread has taken the job, at `ready` by the monotonic
+    /// clock. This needs no interpreter: a request that waits for the GIL
+    /// behind one that never lets go of it is on its thread all the same.
+    fn taken(&self, ready: u64) {
+        if let Some((shared, request)) = &self.request {
+            let used = self.reads_cpu.then(cpu::this_thread).flatten();
+
+            if let Some(thread) = this_app_thread() {
+                thread.usage().begin(ready, used);
+            }
+
+            shared.request_on_this_thread(*request, ready, used);
+        }
+    }
+}
 
 /// The names of the threads the runtime created, by Python thread
 /// identifier, for inspection (section 11.7): Python's threading module
@@ -365,6 +445,19 @@ pub struct RequestSummary {
     pub sync: Vec<u64>,
     /// Those threads' native identifiers.
     pub sync_native: Vec<u64>,
+    /// The application thread it is on, by its index among the worker's.
+    pub thread_index: Option<u32>,
+    /// The soft timeout has fired for it.
+    pub timed_out: bool,
+    /// It is exempt from the timeouts.
+    pub exempt: bool,
+    /// The worker gave it up: the edge has answered the client.
+    pub abandoned: bool,
+    /// How far its WSGI application is: `call`, `iteration` or `close`;
+    /// none before the call and for an ASGI application.
+    pub app_phase: Option<&'static str>,
+    /// What its thread waits for in the bridge: `input` or `output`.
+    pub blocked_on: Option<&'static str>,
 }
 
 /// The runtime's thread names by Python identifier, as a dict.
@@ -485,6 +578,12 @@ pub struct Shared {
     /// bytes and have not yet finished with it.
     link_open: AtomicU32,
     link_busy: AtomicU32,
+    /// The task that tells the edge how far requests have got (section
+    /// 5.5) found none in flight, or an edge that is not told, and waits
+    /// for the next request, and what wakes it. The flag changes only
+    /// under the lock of `active`.
+    teller_idle: AtomicBool,
+    teller_wake: tokio::sync::Notify,
 }
 
 /// Counts a link connection as open, or as busy with a request, until it
@@ -535,6 +634,8 @@ impl Shared {
             link_stopped: tokio::sync::watch::channel(false).0,
             link_open: AtomicU32::new(0),
             link_busy: AtomicU32::new(0),
+            teller_idle: AtomicBool::new(false),
+            teller_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -740,52 +841,64 @@ impl Shared {
     /// Count a request as started, returning its id for when it finishes,
     /// the interrupt its bridge waits race against, and its timing, whose
     /// first mark is this moment. Called on the link runtime, as soon as
-    /// the request head is decoded.
+    /// the request head is decoded. `progress` is whether the edge it
+    /// came from takes PROGRESS frames.
     pub fn request_started(
         &self,
         head: &muru_proto::worker::v1::RequestHead,
+        progress: bool,
     ) -> (u64, Arc<Interrupt>, Arc<crate::timing::Timing>) {
-        let timing = Arc::new(crate::timing::Timing::decoded(head.dispatched_mono_ns));
+        let timing = Arc::new(crate::timing::Timing::decoded(
+            head.dispatched_mono_ns,
+            !head.no_cpu,
+        ));
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         self.total.fetch_add(1, Ordering::Relaxed);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let interrupt = Arc::new(Interrupt::new(tokio::runtime::Handle::current()));
-        self.active
-            .lock()
-            .expect("active requests poisoned")
-            .insert(
-                id,
-                RequestInfo {
-                    started: Instant::now(),
-                    request_id: head.request_id.clone(),
-                    method: head.method.clone(),
-                    deadline_unix_ms: head.deadline_unix_ms,
-                    path: if head.query.is_empty() {
-                        String::from_utf8_lossy(&head.raw_path).into_owned()
-                    } else {
-                        format!(
-                            "{}?{}",
-                            String::from_utf8_lossy(&head.raw_path),
-                            String::from_utf8_lossy(&head.query)
-                        )
-                    },
-                    thread: None,
-                    native: None,
-                    sync: Vec::new(),
-                    sync_native: Vec::new(),
-                    channel: None,
-                    interrupt: Arc::clone(&interrupt),
-                    timed_out: false,
-                    exempt: false,
-                    websocket: false,
-                    outgoing: None,
-                    abandoned: false,
-                    trace: head
-                        .record
-                        .then(|| Arc::new(crate::record::Trace::new(Instant::now(), "iterable"))),
-                    timing: Arc::clone(&timing),
+        let mut active = self.active.lock().expect("active requests poisoned");
+
+        if self.teller_idle.load(Ordering::Relaxed) {
+            self.teller_idle.store(false, Ordering::Relaxed);
+            self.teller_wake.notify_one();
+        }
+
+        active.insert(
+            id,
+            RequestInfo {
+                started: Instant::now(),
+                request_id: head.request_id.clone(),
+                method: head.method.clone(),
+                deadline_unix_ms: head.deadline_unix_ms,
+                path: if head.query.is_empty() {
+                    String::from_utf8_lossy(&head.raw_path).into_owned()
+                } else {
+                    format!(
+                        "{}?{}",
+                        String::from_utf8_lossy(&head.raw_path),
+                        String::from_utf8_lossy(&head.query)
+                    )
                 },
-            );
+                thread: None,
+                native: None,
+                on_thread: None,
+                told: progress.then(Told::default),
+                sync: Vec::new(),
+                sync_native: Vec::new(),
+                channel: None,
+                interrupt: Arc::clone(&interrupt),
+                timed_out: false,
+                exempt: false,
+                websocket: false,
+                outgoing: None,
+                abandoned: false,
+                trace: head
+                    .record
+                    .then(|| Arc::new(crate::record::Trace::new(Instant::now(), "iterable"))),
+                timing: Arc::clone(&timing),
+            },
+        );
+        drop(active);
         (id, interrupt, timing)
     }
 
@@ -873,6 +986,14 @@ impl Shared {
             let Some(outgoing) = &info.outgoing else {
                 continue;
             };
+
+            // Section 5.3: the response ends here for its thread, which
+            // may never read its own clock again.
+
+            if let Some(thread) = &info.on_thread {
+                info.timing.cpu_read(|| thread.clock.read());
+            }
+
             let abort = crate::wsgi::Outgoing::Abort {
                 error: error.to_owned(),
                 reason: reason.to_owned(),
@@ -1120,8 +1241,12 @@ impl Shared {
             }
         }
 
+        // What it has used of its thread is read before it leaves it.
+
+        info.timing.cpu_read(cpu::this_thread);
         info.thread = None;
         info.native = None;
+        info.on_thread = None;
         info.channel = Some(channel);
     }
 
@@ -1232,8 +1357,10 @@ impl Shared {
         }
     }
 
-    /// Note which Python thread serves a request: the calling one.
-    pub fn request_on_this_thread(&self, id: u64) {
+    /// Note which Python thread serves a request, from `ready` by the
+    /// monotonic clock: the calling one, which need not be attached to
+    /// the interpreter and has used `used` of its CPU clock.
+    pub fn request_on_this_thread(&self, id: u64, ready: u64, used: Option<u64>) {
         // SAFETY: PyThread_get_thread_ident reads the calling thread's
         // identifier and needs no interpreter state.
 
@@ -1247,7 +1374,132 @@ impl Shared {
         {
             info.thread = Some(thread as u64);
             info.native = Some(native_thread_id());
+            info.on_thread = this_app_thread();
+            info.timing.taken(ready);
+            info.timing.cpu_from(used);
         }
+    }
+
+    /// The calling thread is done with a request it took, which another
+    /// thread finishes, or ended without serving it: it is on none. A
+    /// timeout exception injected as the request ended, which nothing
+    /// raised, is withdrawn, or the thread's next request would have it.
+    /// Called attached to the interpreter.
+    pub fn request_off_thread(&self, id: u64) {
+        if let Some(info) = self
+            .active
+            .lock()
+            .expect("active requests poisoned")
+            .get_mut(&id)
+        {
+            if info.timed_out
+                && let Some(thread) = info.thread
+            {
+                // SAFETY: called on the request's own thread, attached; a
+                // null exception withdraws a pending one.
+
+                unsafe {
+                    ffi::PyThreadState_SetAsyncExc(
+                        thread as std::os::raw::c_long,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+
+            info.thread = None;
+            info.native = None;
+            info.on_thread = None;
+        }
+    }
+
+    /// Tell the edge how far the requests in flight have got, for as long
+    /// as the worker serves (section 5.5, issue 1451), on the schedule
+    /// `progress` keeps for each. It runs on the link's runtime and never
+    /// needs the interpreter, so a request that holds the GIL is told of
+    /// like any other. One look over the requests serves them all: at most
+    /// forty a second while one is held up before its application starts,
+    /// at most five while none is and none is near its time, and none
+    /// while the worker is idle.
+    pub async fn tell_progress(self: Arc<Self>) {
+        loop {
+            match self.tell_progress_due(muru_proto::clock::monotonic_ns()) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => {
+                    self.teller_wake.notified().await;
+                    tokio::time::sleep(progress::FIRST).await;
+                }
+            }
+        }
+    }
+
+    /// Tell the edge of the requests due to be told of at `now`, by the
+    /// monotonic clock, and return how long until the next look, or none
+    /// when there is nothing to look for and the next request is to wake
+    /// the task.
+    fn tell_progress_due(&self, now: u64) -> Option<Duration> {
+        let mut active = self.active.lock().expect("active requests poisoned");
+
+        let mut next = None;
+
+        for info in active.values_mut() {
+            let Some(told) = &mut info.told else {
+                continue;
+            };
+
+            next = next.or(Some(progress::FIRST));
+
+            if info.abandoned {
+                continue;
+            }
+
+            let age = info.timing.age(now);
+            let place = Place {
+                stage: info.timing.stage(),
+                thread: info.on_thread.as_ref().map(|thread| thread.index),
+            };
+            let headed = info.timing.head_produced();
+
+            if told.due(age, place, headed) == Some(Duration::ZERO)
+                && let Some(outgoing) = &info.outgoing
+                && info.timing.tell()
+            {
+                // The thread cannot leave the request, and so not take
+                // another, while the lock is held.
+
+                if let Some(thread) = &info.on_thread {
+                    info.timing.cpu_read(|| thread.clock.read());
+                }
+
+                // Sent under the lock, so a request handed to the event
+                // loop, which takes the lock before it says so to the
+                // edge, is never said to be on its thread after that. A
+                // full channel has a response on its way; the request is
+                // tried again at a later look.
+
+                let progress = info.timing.progress(place, now);
+
+                if outgoing
+                    .try_send(crate::wsgi::Outgoing::Progress(Box::new(progress)))
+                    .is_ok()
+                {
+                    told.told(age, place);
+                } else {
+                    info.timing.told();
+                }
+            }
+
+            if let Some(due) = told.due(age, place, headed)
+                && !due.is_zero()
+            {
+                next = next.min(Some(due));
+            }
+        }
+
+        if next.is_none() {
+            self.teller_idle.store(true, Ordering::Relaxed);
+        }
+
+        next.map(|next| next.max(progress::SPACING))
     }
 
     /// The requests in flight as Python dicts, for inspection: the
@@ -1295,6 +1547,12 @@ impl Shared {
                 native: info.native,
                 sync: info.sync.clone(),
                 sync_native: info.sync_native.clone(),
+                thread_index: info.on_thread.as_ref().map(|thread| thread.index),
+                timed_out: info.timed_out,
+                exempt: info.exempt,
+                abandoned: info.abandoned,
+                app_phase: info.thread.and_then(|_| info.timing.phase()),
+                blocked_on: info.interrupt.waiting(),
             })
             .collect()
     }
@@ -1605,9 +1863,10 @@ impl Pool {
 
         for index in 0..threads {
             let receiver = Arc::clone(&receiver);
+            let number = THREADS_STARTED.fetch_add(1, Ordering::Relaxed);
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-{index}"))
-                .spawn(move || thread_main(receiver))?;
+                .spawn(move || thread_main(receiver, number))?;
             handles.push(handle);
         }
 
@@ -1655,7 +1914,8 @@ impl Pool {
 /// One application thread: attach once, then run jobs until the pool
 /// closes, inside `muru._pool.serve_jobs`, so the thread always has a
 /// Python frame that a reader from outside can start from (section 11.7).
-fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>) {
+fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>, number: u32) {
+    let _app_thread = Enlisted::new(number);
     let name = std::thread::current().name().map(str::to_owned);
 
     if let Some(name) = &name {
@@ -1706,10 +1966,171 @@ thread_local! {
     static PICKUP: Cell<Option<Pickup>> = const { Cell::new(None) };
 }
 
+/// The application threads the worker has started, in all its pools:
+/// each takes the count as its index, so the indexes run from 0 in the
+/// order the threads were started and stay as they are for the life of
+/// the worker, whose pools are of a fixed size.
+static THREADS_STARTED: AtomicU32 = AtomicU32::new(0);
+
+/// One of the worker's application threads.
+pub struct AppThread {
+    /// Its index among them.
+    index: u32,
+    /// Its CPU clock, read for the request it has (issue 1451).
+    clock: ThreadClock,
+    /// What requests have had of it (issues 1453 and 1454).
+    usage: Mutex<Usage>,
+}
+
+impl AppThread {
+    fn usage(&self) -> std::sync::MutexGuard<'_, Usage> {
+        self.usage.lock().expect("thread usage poisoned")
+    }
+}
+
+/// How long requests have held an application thread and the CPU time
+/// they have used on it, in nanoseconds: those it is done with, and
+/// where its clocks stood when it took the one it has.
+#[derive(Debug, Default)]
+struct Usage {
+    held: u64,
+    cpu: u64,
+    /// The monotonic clock and the thread's CPU clock then.
+    since: Option<(u64, Option<u64>)>,
+}
+
+impl Usage {
+    /// The thread takes a request.
+    fn begin(&mut self, now: u64, cpu: Option<u64>) {
+        self.since = Some((now, cpu));
+    }
+
+    /// The thread is done with what it took, `close()` included.
+    fn end(&mut self, now: u64, cpu: Option<u64>) {
+        (self.held, self.cpu) = self.at(now, cpu);
+        self.since = None;
+    }
+
+    /// Whether the CPU clock was read as the thread took what it has.
+    fn reads_cpu(&self) -> bool {
+        self.since.is_some_and(|(_, cpu)| cpu.is_some())
+    }
+
+    /// The totals with the clocks at these readings, the request the
+    /// thread has included.
+    fn at(&self, now: u64, cpu: Option<u64>) -> (u64, u64) {
+        let Some((from, cpu_from)) = self.since else {
+            return (self.held, self.cpu);
+        };
+
+        let used = cpu
+            .zip(cpu_from)
+            .map_or(0, |(now, from)| now.saturating_sub(from));
+
+        (self.held + now.saturating_sub(from), self.cpu + used)
+    }
+}
+
+/// Every application thread the worker has started. Its pools are of a
+/// fixed size, so the list grows no further than that.
+static APP_THREADS: Mutex<Vec<Arc<AppThread>>> = Mutex::new(Vec::new());
+
+/// What the last report said of each total, which the next is never
+/// below: a thread's own reading of its clock and another's of it may be
+/// a little apart.
+static REPORTED: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// The time requests have held the worker's application threads and the
+/// CPU time they have used on them, added up over the threads, as fields
+/// to add to a status line. They grow while a request is on its thread
+/// and need no interpreter.
+pub fn thread_report_fields() -> String {
+    let (held, cpu) = APP_THREADS
+        .lock()
+        .expect("application threads poisoned")
+        .iter()
+        .map(|thread| {
+            // The clock is read under the lock, so the thread is not done
+            // with its request between the two.
+
+            let usage = thread.usage();
+            usage.at(muru_proto::clock::monotonic_ns(), thread.clock.read())
+        })
+        .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+
+    let mut reported = REPORTED.lock().expect("reported totals poisoned");
+    *reported = (reported.0.max(held), reported.1.max(cpu));
+
+    format!(
+        ",\"threads_held_us\":{},\"request_cpu_us\":{}",
+        reported.0 / 1_000,
+        reported.1 / 1_000
+    )
+}
+
+thread_local! {
+    /// This application thread; none on any other thread.
+    static THREAD: RefCell<Option<Arc<AppThread>>> = const { RefCell::new(None) };
+}
+
+/// Makes the calling thread an application thread until it is dropped,
+/// which is before the thread ends, so nothing reads the CPU clock of one
+/// that has.
+struct Enlisted(Arc<AppThread>);
+
+impl Enlisted {
+    fn new(index: u32) -> Self {
+        let app_thread = Arc::new(AppThread {
+            index,
+            clock: ThreadClock::of_this_thread(),
+            usage: Mutex::default(),
+        });
+        APP_THREADS
+            .lock()
+            .expect("application threads poisoned")
+            .push(Arc::clone(&app_thread));
+        THREAD.set(Some(Arc::clone(&app_thread)));
+        Self(app_thread)
+    }
+}
+
+impl Drop for Enlisted {
+    fn drop(&mut self) {
+        self.0
+            .usage()
+            .end(muru_proto::clock::monotonic_ns(), cpu::this_thread());
+        self.0.clock.ended();
+    }
+}
+
+/// The calling thread, when it is one of the worker's application
+/// threads.
+fn this_app_thread() -> Option<Arc<AppThread>> {
+    THREAD.with_borrow(Clone::clone)
+}
+
+/// The calling thread's index among the worker's application threads
+/// (issue 1408); none when it is not one of them.
+pub(crate) fn thread_index() -> Option<u32> {
+    THREAD.with_borrow(|thread| thread.as_ref().map(|thread| thread.index))
+}
+
 /// When the calling application thread took its job, and its wait for
 /// the GIL then, once.
 pub(crate) fn take_pickup() -> Option<Pickup> {
     PICKUP.with(Cell::take)
+}
+
+thread_local! {
+    /// What the job this application thread runs said that the thread had
+    /// used of its CPU clock as it ended, which saves reading it again.
+    static JOB_USED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The calling application thread has used `reading` of its CPU clock,
+/// and its job runs nothing of the application from here on.
+pub(crate) fn job_used(reading: Option<u64>) {
+    JOB_USED.set(reading);
 }
 
 /// Run jobs until the pool closes.
@@ -1722,11 +2143,14 @@ fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
 
         let (next, ready, ready_mono_ns) = py.detach(|| {
             let next = receiver.lock().expect("pool receiver poisoned").recv();
-            (
-                next,
-                std::time::Instant::now(),
-                muru_proto::clock::monotonic_ns(),
-            )
+            let ready = std::time::Instant::now();
+            let ready_mono_ns = muru_proto::clock::monotonic_ns();
+
+            if let Ok(job) = &next {
+                job.taken(ready_mono_ns);
+            }
+
+            (next, ready, ready_mono_ns)
         });
         let waited = ready.elapsed();
         crate::signals::GIL_WAIT.record(waited);
@@ -1739,7 +2163,19 @@ fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
         });
 
         match next {
-            Ok(job) => run_in_context(py, job),
+            Ok(job) => {
+                run_in_context(py, job);
+
+                if let Some(thread) = this_app_thread() {
+                    let mut usage = thread.usage();
+
+                    let used = JOB_USED
+                        .take()
+                        .or_else(|| usage.reads_cpu().then(cpu::this_thread).flatten());
+
+                    usage.end(muru_proto::clock::monotonic_ns(), used);
+                }
+            }
             Err(_) => break,
         }
     }
@@ -1757,18 +2193,18 @@ fn run_in_context(py: Python<'_>, job: Job) {
 
         if context.is_null() {
             report_error(py, "copying the context");
-            job(py);
+            (job.run)(py);
             return;
         }
 
         if ffi::PyContext_Enter(context) != 0 {
             report_error(py, "entering the context");
             ffi::Py_DECREF(context);
-            job(py);
+            (job.run)(py);
             return;
         }
 
-        job(py);
+        (job.run)(py);
 
         if ffi::PyContext_Exit(context) != 0 {
             report_error(py, "leaving the context");

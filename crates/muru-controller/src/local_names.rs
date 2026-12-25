@@ -415,7 +415,7 @@ mod tests {
         let site = Host {
             default: true,
             canonical: Some("shop.example.com".to_owned()),
-            access_log: Some("errors".to_owned()),
+            access_log: Some(vec!["errors".to_owned()].into()),
             rate_limits: vec!["site".to_owned()],
             ..host(&["shop.example.com"])
         };
@@ -489,7 +489,7 @@ mod tests {
             .expect("the shop's host");
         assert_eq!(shop.names, ["shop.localhost", "*.shop.localhost"]);
         assert_eq!(shop.listeners, ["127.0.0.1:9080"]);
-        assert_eq!(shop.access_log.as_deref(), Some("errors"));
+        assert_eq!(shop.access_log.as_ref().unwrap().list(), ["errors"]);
         assert_eq!(shop.rate_limits, ["site"]);
         assert!(!shop.default && shop.canonical.is_none());
 

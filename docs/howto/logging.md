@@ -4,9 +4,6 @@
 `muructl logging level APP NAME=LEVEL --for 10m` changes a logger's level
 in a release's workers for a period, without a restart; the
 [inspecting workers guide](debugging.md) has the details.
-`muructl logging access on --for 10m` does the same for the access log,
-as [changing it for a while](#changing-the-access-log-for-a-while)
-describes.
 ```
 
 A development run writes two kinds of lines to the terminal: what your
@@ -307,25 +304,31 @@ received from the client and sent to it:
 05:47:26.402 101 GET /ws/chat/42 12kB 5m03s websocket=closed by=client code=1000 received=12 sent=40 worker=0 id=01M5P6WZD3740HFT2N80MAV4YV
 ```
 
-`--access-log` chooses which requests get a line:
+`--access-log` chooses which requests get a line, as a list of [request
+filters](request-filters.md) separated by commas. A request that matches
+one of them gets its line:
 
 | Value | Effect |
 | --- | --- |
-| `on` (default) | every request |
-| `errors` | only 4xx and 5xx responses, requests slower than `--slow` (default `1s`), and WebSockets that closed other than normally or going away |
-| `off` | nothing |
+| `all` (default) | every request |
+| `errors` | 4xx and 5xx responses except 404, and WebSockets that closed other than normally or going away |
+| `http-errors` | every 4xx and 5xx response |
+| `http-errors:5xx`, `http-errors:404` | the responses with a status of that class, or with that one status |
+| `slow` | requests that took a second or more |
+| `errors,slow:200ms` | the errors, and requests that took 200 milliseconds or more |
+| `none` | nothing |
 
 `--access-log-file PATH` writes the lines to that file in place of the
 terminal, as JSON lines appended one object per request. The two go
 together, so `--access-log errors --access-log-file errors.jsonl` keeps
-only the requests that need attention, in a file you can read after a
-long session or a load test.
+only the requests that failed, in a file you can read after a long
+session or a load test.
 
-`--access-log-exclude PATTERN`, repeatable, hides requests whose path
-matches: `*` matches any run of characters and `?` one, so
-`--access-log-exclude '/static/*' --access-log-exclude '/healthz'` keeps
-assets and probes out of the terminal. Under the daemon the `[logs]`
-table makes the same choices, as [what the daemon's access log
+`--access-log-exclude FILTERS` leaves out the requests that match any of
+its filters, whatever `--access-log` says, so
+`--access-log-exclude path:/static,path:/healthz` keeps assets and
+probes out of the terminal. Under the daemon the `[logs]` table makes the
+same choices, as [what the daemon's access log
 writes](#what-the-daemons-access-log-writes) describes.
 
 `--access-log-query WHAT`, or `access_log_query` in the run table,
@@ -353,7 +356,7 @@ A JSON line has these fields:
  "client": "127.0.0.1", "app": "shop", "release": "r1", "host": "shop.example.com",
  "virtual_host": "shop", "group": "default", "mount": "default", "method": "GET", "target": "/hello",
  "version": "HTTP/1.1", "listener": "0.0.0.0:443", "status": 200, "reason": "", "bytes": 18,
- "worker": 0,
+ "worker": 0, "worker_pid": 48188,
  "retried": false, "queue_ms": 0.2, "app_ms": 0.3, "total_ms": 0.7, "snapshot": 3,
  "redirects": [],
  "client_class": "default", "websocket": null, "handoff": null,
@@ -361,7 +364,7 @@ A JSON line has these fields:
  "edge_ms": 0.011, "transit_ms": 0.024, "pickup_ms": 0.031, "gil_ms": 0.002,
  "prepare_ms": 0.014, "loop_ms": null, "handler_ms": 0.212, "return_ms": 0.027,
  "body_ms": 0.180, "gil_wait_ms": 0.002, "gil_waits": 1, "gc_pause_ms": 0.000,
- "loop_held_ms": null, "read_ms": 0.041, "send_blocked_ms": null}
+ "loop_held_ms": null, "cpu_ms": 0.183, "read_ms": 0.041, "send_blocked_ms": null, "thread": 1}
 ```
 
 `reason` is empty for responses the application produced and names the
@@ -416,6 +419,20 @@ loop. `gil_wait_ms` and `gil_waits` are null on an interpreter without
 a GIL, and `loop_held_ms` for a request that did not run on an event
 loop.
 
+`cpu_ms` is the CPU time, user and system, that the application thread
+used for the request, from taking it until the end of the response.
+Beside `handler_ms` and `body_ms` it says whether a slow request was
+computing or waiting. A request that was
+[handed](handoff.md) between a thread and an event loop has the time it
+used on threads. For a request whose worker was killed, or whose client
+left before the response had ended, it is the last the worker said while
+the request ran, if anything. It is null for a request that ran on an
+event loop alone, for one no worker ran, and where the [CPU time of
+requests](metrics.md#the-cpu-time-of-requests) is not measured. The CPU time of threads and
+processes the application starts is not in it, and neither is what the
+response's `close()` uses after a response with a `Content-Length` has
+been sent.
+
 Two are [the client's part](metrics.md#the-clients-part). `read_ms` is
 how long the request took to arrive, from its first byte on the
 connection to its head having been read, with the time receiving an
@@ -424,6 +441,21 @@ HTTP/2 and for one pipelined behind another. `send_blocked_ms` is how
 long the client kept the edge from sending the response, added up
 between the pieces of its body, and is part of `body_ms`; it is null
 for a response sent in one piece and for one no worker served.
+
+`worker` is the index within its group of the worker that served the
+request, and `worker_pid` the process ID of that worker, which tells it
+from the worker that had the index before it. The operating system can use
+a process ID again, so read it together with the line's time, release,
+group and index. Both are null for a response Muru made itself. The compact
+line has the index alone.
+
+`thread` is the application thread of the worker that ran the request. A worker numbers its application
+threads from 0 as it starts them, those reserved for a
+[mount](mounts.md) among them, and a thread keeps its number for as long
+as the worker lives. A WSGI request has the thread that ran it, and so
+has a request an ASGI application [handed](handoff.md) to WSGI. It is
+null for a request that ran on a worker's event loop alone, as an ASGI
+request does, and for a response Muru made itself.
 
 `connect_ms`, present only on the line of a request that opened a
 connection to its worker rather than using one kept open, is how long
@@ -518,6 +550,18 @@ $ muructl logs --access --lines 1
 2026-11-02T05:42:23.101Z 200 GET /catalog 118B 1.2ms release=shop@r1 host=127.0.0.1 queue=0.1ms app=0.9ms worker=1 id=01M5P6WZBK740HFT2N80MAV4YV
 ```
 
+A follower reads the file as fast as its lines are taken. When lines are
+written faster than they are read, and the follower is more than 16 MiB
+behind the end of the file, it moves ahead to the file's last lines so
+that what it prints is current, and says on standard error how many
+bytes it skipped:
+
+```
+muru: lines were written faster than they were read: 18874368 bytes of the log were skipped to catch up
+```
+
+The file itself holds every line.
+
 `--no-timestamps` leaves the times off. The same command against a
 development run shows the run's lines with their times as well, and
 there the application can be left out, as `muructl logs` alone, since a
@@ -553,14 +597,15 @@ The daemon's access log writes a line for every request unless its
 
 ```toml
 [logs]
-access_log = 'errors'                            # on (the default), errors or off
-slow = '500ms'                                   # what errors counts as slow, 1s by default
-access_log_exclude = ['/healthz', '/static/*']
+access_log = ['errors', 'slow:500ms']
+access_log_exclude = ['path:/healthz', 'path:/static']
 ```
 
-`errors` writes 4xx and 5xx responses, requests at least `slow`, and
-WebSockets that closed other than normally or going away, and `off`
-writes nothing. A request that is not written is still counted in the
+Both are lists of [request filters](request-filters.md). A request is
+written when it matches an entry of `access_log`, which is `all` when not
+given, and no entry of `access_log_exclude`. A list can also name filters
+you [define](request-filters.md#defining-a-filter) with
+`[[request_filter]]`. `access_log = 'none'` writes nothing. A request that is not written is still counted in the
 [metrics](metrics.md) and shown among the dashboard's recent requests;
 `muructl logs --access` reads the file, so it shows only what was
 written.
@@ -571,24 +616,23 @@ quiet while the rest are logged:
 
 ```toml
 [app.shop]
-access_log = 'off'
+access_log = 'none'
 ```
 
 A [virtual host](virtual-hosts.md#settings-for-a-hosts-routes) takes the
-same three keys for the requests it serves, whatever application
+same two keys for the requests it serves, whatever application
 answers them:
 
 ```toml
 [host.intranet]
 names = ["intranet.example.com"]
-access_log = "errors"
-slow = "2s"
-access_log_exclude = ["/healthz"]
+access_log = ["errors", "slow:2s"]
+access_log_exclude = ["path:/healthz"]
 ```
 
-For a request, `access_log` and `slow` are the application's when it
-sets them, else the host's, else the `[logs]` table's, and the paths
-all three leave out are left out. A request the edge answers before an
+For a request, `access_log` is the application's when it sets one, else
+the host's, else the `[logs]` table's, and what any of the three
+`access_log_exclude` lists matches is left out. A request the edge answers before an
 application is chosen, such as a 404 for a path with no route, is
 written by its host's choice.
 
@@ -637,7 +681,7 @@ the request line, the status, the bytes sent, and the request's
 `Referer` and `User-Agent`, with `-` for what is absent; a WebSocket has
 one line, for its handshake. The file name is a plain name, not a path.
 Hosts may share a file when they give the same format. Which records
-are written is chosen as before, by `access_log`, `slow` and
+are written is chosen as before, by `access_log` and
 `access_log_exclude`. A host's files are
 [rotated](#rotation) and reopened with `access.log`.
 
@@ -688,32 +732,17 @@ the JSON record's `redirects`. The records kept in memory, which
 the run table, and `muructl serve` as `--access-log-query`, `access_log_query`
 in its serve table or `MURU_SERVE_ACCESS_LOG_QUERY`.
 
-### Changing the access log for a while
+### Watching some requests for a while
 
-`muructl logging access` changes which requests the access log writes
-for a period, then goes back on its own, with nothing to remember to
-undo. Against the daemon it covers every application or one; against a
-development run or `muructl serve`, the one application:
+`muructl requests --follow` prints the requests you ask for as they
+finish, whatever the access log writes, and changes nothing for anyone
+who reads the log. [Requests as they
+finish](debugging.md#requests-as-they-finish) has its options:
 
 ```
-muructl logging access on --for 10m                            # every request, for every application
-muructl logging access on --app shop --path '/api/*' --for 5m  # every request to shop's API
-muructl logging access off --app blog --for 1h                 # nothing from blog
-muructl logging access                                         # what is in force, and for how long
-muructl logging access --reset                                 # put every change back now
+muructl requests --follow --for 10m                         # every request, for every application
+muructl requests shop --follow --any-of path:/api --for 5m  # every request to shop's API
 ```
-
-A change covers the requests of the application `--app` names, or of
-every one, whose path matches one of the `--path` patterns, or any path.
-It writes those it covers by its mode, `on`, `errors` or `off`, with the
-configured `slow`, and a change that names paths writes them even where
-`access_log_exclude` leaves them out. Where two changes cover a request,
-the newer decides. `--reset --app APP` puts back only that application's.
-
-A change takes effect at once, for every request completed from then on,
-and ends when its period does, when it is reset, or when the daemon
-starts again. The daemon records the `access_log.changed` and
-`access_log.reverted` events; a development run prints them.
 
 ## Rotation
 
@@ -729,6 +758,10 @@ names what was rotated.
 
 An archive's name is the log's with the UTC time of the rotation, as
 `access.log.20261025-000000`, and `.zst` or `.gz` once it is compressed.
+A file with one of those endings is complete, so it can be copied
+elsewhere as soon as it appears: while it is being written its name ends
+in `.partial`, which is not an archive to take. An archive has the log's
+mode and owner.
 A rotation in a second that already has an archive of the log takes the
 next second's time. The names are the same whether the size, the clock
 or `muructl logs rotate` rotated the file, and are not configurable.

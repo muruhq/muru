@@ -703,7 +703,7 @@ which the edge measures for every request.
 The 95th percentiles here and in `QUEUE-P95` come from histograms, so
 each is the upper bound of the bucket the percentile fell in: `under
 250 ms` means between the bucket below and 250 ms, and `over 5 s` (for
-the queue, `over 10 s`) means past the largest bucket. `IDLE` is in
+the queue, `over 300 s`) means past the largest bucket. `IDLE` is in
 worker equivalents, to two decimal places.
 
 The `diagnosis` line names what holds the group back and what to change
@@ -717,7 +717,7 @@ in the next release:
 | paused by garbage collection | 10% or more of the workers' time spent collecting, freeing fewer | fewer long-lived objects created after the fork, or `gc.freeze()` once the worker has warmed up (see [debugging](debugging.md)) |
 | CPU bound on the event loop, with requests waiting on it | loop wait p95 of 10 ms or more, queue wait p95 of 1 ms or less, and each worker using 80% of a core or more | more processes, or the requests that compute moved off the event loop, to WSGI or to a worker group of their own (see [requests waiting on the event loop](#requests-waiting-on-the-event-loop)) |
 | event loop held by blocking code | loop lag p95 of 100 ms or more | await blocking calls, or run them in a thread |
-| GIL bound | GIL wait p95 of 10 ms or more | more processes with fewer threads each |
+| GIL bound | GIL wait p95 longer than the workers' [switch interval](../how-it-works/process-models.md#the-gil-switch-interval): `under 10 ms` or more with Python's own 5 ms. A wait of half a millisecond or less never counts | more processes with fewer threads each |
 | CPU bound | CPU at 80% or more of what a worker can use | more processes, up to the node's cores |
 | requests handed to WSGI wait for a thread | handoff wait p95 of 100 ms or more | more threads for the requests [handed over](handoff.md#from-asgi-to-wsgi), or a mount for the paths that are |
 | waiting for the workers' first report | 80% or more of the slots busy, before the workers have a CPU figure | |

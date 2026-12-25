@@ -49,17 +49,14 @@ impl Asks {
     /// virtual host's own, or by that of the declared host an automatic
     /// host is like.
     pub fn takes(&self, client: &Client<'_>, carried: Option<&str>) -> bool {
-        (self.classes.is_empty() || self.classes.iter().any(|name| name == client.client_class))
-            && (self.hosts.is_empty()
-                || self.hosts.iter().any(|host| {
-                    let host = Some(host.as_str());
-                    host == carried || host == client.virtual_host || host == client.like
-                }))
-            && (self.methods.is_empty()
-                || self
-                    .methods
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(client.method)))
+        muru_common::filters::asks(
+            &self.classes,
+            &self.hosts,
+            &self.methods,
+            client.client_class,
+            [carried, client.virtual_host, client.like],
+            client.method,
+        )
     }
 }
 

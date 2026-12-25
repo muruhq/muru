@@ -192,6 +192,43 @@ pub fn archive_base(name: &str) -> Option<&str> {
     (archived && !base.is_empty()).then_some(base)
 }
 
+/// What follows an archive's name while its compressed form is still
+/// being written, so that nothing takes it for an archive (issue 1436).
+pub const PARTIAL_SUFFIX: &str = ".partial";
+
+/// The name of the log a file is an unfinished archive of, if it is one.
+pub fn partial_base(name: &str) -> Option<&str> {
+    archive_base(name.strip_suffix(PARTIAL_SUFFIX)?)
+}
+
+/// The unfinished archives of every log in the directory, by path: those
+/// being written now and any an interrupted compression left.
+pub fn partials(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let apps = directory.join("apps");
+    let mut places = vec![
+        directory.to_path_buf(),
+        directory.join("services"),
+        directory.join("tunnels"),
+    ];
+
+    for app in subdirectories(&apps)? {
+        places.push(apps.join(&app));
+        places.push(apps.join(&app).join("services"));
+    }
+
+    let mut found = Vec::new();
+
+    for place in places {
+        for (name, _) in regular_files(&place)? {
+            if partial_base(&name).is_some() {
+                found.push(place.join(name));
+            }
+        }
+    }
+
+    Ok(found)
+}
+
 /// Every log in the directory, by name. A file is taken for a log only
 /// when its place and its name say it is one, so anything else put in
 /// the directory is left out. With no record of what exists nothing is
@@ -1215,6 +1252,13 @@ mod tests {
         assert_eq!(archive_base("access.log"), None);
         assert_eq!(archive_base("shop.2.log"), None);
         assert_eq!(archive_base("access.log.truncating"), None);
+        assert_eq!(archive_base("access.log.20261025-000000.zst.partial"), None);
+        assert_eq!(
+            partial_base("access.log.20261025-000000.zst.partial"),
+            Some("access.log")
+        );
+        assert_eq!(partial_base("access.log.partial"), None);
+        assert_eq!(partial_base("access.log.20261025-000000.zst"), None);
     }
 
     #[test]

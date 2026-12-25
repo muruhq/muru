@@ -19,7 +19,7 @@ default-members = [
 
 [workspace.package]
 # The only place the project version is stated. Change it with `just bump`.
-version = "0.1.0-alpha.48"
+version = "0.1.0-alpha.49"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -47,7 +47,7 @@ hyper = { version = "1.7", features = ["http1", "http2", "server", "client"] }
 ignore = "0.4"
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "client", "client-legacy", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "webpki-tokio"] }
-jiff = "0.2"
+jiff = "1"
 libc = "0.2"
 signal-hook-registry = "1.4"
 mime_guess = "2"

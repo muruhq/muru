@@ -685,6 +685,7 @@ def inspect(every: bool = False) -> dict[str, Any]:
             "interface": current.interface,
             "process_model": current.process_model,
             "gil_enabled": getattr(sys, "_is_gil_enabled", lambda: True)(),
+            "switch_interval_us": round(sys.getswitchinterval() * 1e6),
         },
     }
 

@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 use std::time::UNIX_EPOCH;
 
+use muru_proto::admin::v1 as admin;
 use muru_proto::edge::v1 as pb;
 
-use crate::access::{AccessLog, Side};
+use crate::access::{AccessLog, LiveRequest, Side};
 use crate::routing::Routing;
 
 type Groups = BTreeMap<(String, String, String), pb::RequestGroup>;
@@ -86,26 +87,7 @@ pub fn report(log: &AccessLog, routing: &Routing, app: &str, limit: usize) -> pb
         }
     }
 
-    let requests = live
-        .iter()
-        .take(limit)
-        .map(|request| pb::InFlightRequest {
-            request_id: request.request_id.clone(),
-            client: request.client.to_string(),
-            app: request.app.clone(),
-            release: request.release.clone(),
-            group: request.group.clone(),
-            method: request.method.clone(),
-            target: request.target.clone(),
-            state: if request.running { "running" } else { "queued" }.to_owned(),
-            kind: request.kind.clone(),
-            worker: request
-                .worker
-                .map_or(-1, |worker| i32::try_from(worker).unwrap_or(i32::MAX)),
-            started_unix_ms: request.started.duration_since(UNIX_EPOCH).map_or(0, millis),
-            age_ms: millis(request.age),
-        })
-        .collect();
+    let requests = live.iter().take(limit).cloned().map(message).collect();
 
     pb::Requests {
         in_flight: clamp(live.len()),
@@ -114,11 +96,100 @@ pub fn report(log: &AccessLog, routing: &Routing, app: &str, limit: usize) -> pb
     }
 }
 
+/// A request in flight as the edge lists it.
+fn message(request: LiveRequest) -> pb::InFlightRequest {
+    pb::InFlightRequest {
+        client: request.client.to_string(),
+        state: if request.running { "running" } else { "queued" }.to_owned(),
+        worker: request
+            .worker
+            .map_or(-1, |worker| i32::try_from(worker).unwrap_or(i32::MAX)),
+        started_unix_ms: request.started.duration_since(UNIX_EPOCH).map_or(0, millis),
+        age_ms: millis(request.age),
+        request_id: request.request_id,
+        app: request.app,
+        release: request.release,
+        group: request.group,
+        method: request.method,
+        target: request.target,
+        kind: request.kind,
+        host: request.host,
+        virtual_host: request.virtual_host,
+        client_class: request.client_class,
+        app_path: request.app_path.unwrap_or_default(),
+        mount: request.mount,
+        route_path: request.route,
+        phase: request.phase.to_owned(),
+        queue_ms: request.queue.map(fractional),
+        dispatched_unix_ms: request
+            .dispatched
+            .map(|at| at.duration_since(UNIX_EPOCH).map_or(0, millis)),
+        thread: request.thread,
+        status: request.status.map(u32::from),
+        app_ms: request.application.map(fractional),
+        bytes: request.bytes,
+        sent_by_edge: request.sent_by_edge,
+        stage: request.stage.to_owned(),
+        pickup_ms: request.steps.pickup.map(fractional),
+        gil_ms: request.steps.gil.map(fractional),
+        prepare_ms: request.steps.prepare.map(fractional),
+        loop_ms: request.steps.event_loop.map(fractional),
+        cpu_ms: request.cpu.map(fractional),
+        progress_at_ms: request.said_at.map(fractional),
+        worker_pid: request.worker_pid,
+    }
+}
+
+/// And as the admin API does, with the entries of a watch's `mark` that
+/// it matches.
+pub(crate) fn admin_message(request: LiveRequest, marked: Vec<String>) -> admin::InFlightRequest {
+    admin_request(message(request), marked)
+}
+
+fn admin_request(request: pb::InFlightRequest, marked: Vec<String>) -> admin::InFlightRequest {
+    admin::InFlightRequest {
+        request_id: request.request_id,
+        client: request.client,
+        app: request.app,
+        release: request.release,
+        group: request.group,
+        method: request.method,
+        target: request.target,
+        state: request.state,
+        kind: request.kind,
+        worker: request.worker,
+        started_unix_ms: request.started_unix_ms,
+        age_ms: request.age_ms,
+        host: request.host,
+        virtual_host: request.virtual_host,
+        client_class: request.client_class,
+        app_path: request.app_path,
+        marked,
+        mount: request.mount,
+        route_path: request.route_path,
+        phase: request.phase,
+        queue_ms: request.queue_ms,
+        dispatched_unix_ms: request.dispatched_unix_ms,
+        thread: request.thread,
+        status: request.status,
+        app_ms: request.app_ms,
+        bytes: request.bytes,
+        sent_by_edge: request.sent_by_edge,
+        in_worker: None,
+        stage: request.stage,
+        pickup_ms: request.pickup_ms,
+        gil_ms: request.gil_ms,
+        prepare_ms: request.prepare_ms,
+        loop_ms: request.loop_ms,
+        cpu_ms: request.cpu_ms,
+        progress_at_ms: request.progress_at_ms,
+        worker_pid: request.worker_pid,
+    }
+}
+
 /// The report as the admin API answers it, which the daemon and a
 /// development run both serve.
-pub fn admin_list(report: pb::Requests) -> muru_proto::admin::v1::RequestList {
-    use muru_proto::admin::v1 as admin;
-
+pub fn admin_list(report: pb::Requests) -> admin::RequestList {
     admin::RequestList {
         in_flight: report.in_flight,
         groups: report
@@ -142,20 +213,7 @@ pub fn admin_list(report: pb::Requests) -> muru_proto::admin::v1::RequestList {
         requests: report
             .requests
             .into_iter()
-            .map(|request| admin::InFlightRequest {
-                request_id: request.request_id,
-                client: request.client,
-                app: request.app,
-                release: request.release,
-                group: request.group,
-                method: request.method,
-                target: request.target,
-                state: request.state,
-                kind: request.kind,
-                worker: request.worker,
-                started_unix_ms: request.started_unix_ms,
-                age_ms: request.age_ms,
-            })
+            .map(|request| admin_request(request, Vec::new()))
             .collect(),
     }
 }
@@ -164,6 +222,11 @@ fn clamp(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-fn millis(duration: std::time::Duration) -> u64 {
+/// Milliseconds with their fraction, as the access record has a time.
+fn fractional(duration: std::time::Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+pub(crate) fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }

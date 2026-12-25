@@ -600,6 +600,54 @@
         }
       ]
     },
+    "FilterNames": {
+      "anyOf": [
+        {
+          "description": "One entry.",
+          "type": "string"
+        },
+        {
+          "description": "Entries, any of which a request may match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A list of request filters, of which one alone may be written as a string."
+    },
+    "FilterStatus": {
+      "anyOf": [
+        {
+          "description": "One status.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "A range or a class of them, or one written as text.",
+          "type": "string"
+        }
+      ],
+      "description": "A status a request filter matches: a number, a range such as `500-503` or a class such as `4xx`."
+    },
+    "FilterStatuses": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FilterStatus",
+          "description": "One status, range or class."
+        },
+        {
+          "description": "Several, any of which a response may have.",
+          "items": {
+            "$ref": "#/$defs/FilterStatus"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "The statuses a request filter matches, of which one alone may be written without a list."
+    },
     "Group": {
       "additionalProperties": false,
       "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings. What a group's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule with the same `paths` and `match`.",
@@ -674,6 +722,11 @@
         "scaling": {
           "$ref": "#/$defs/Scaling",
           "description": "How the group is scaled; static when absent."
+        },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+          "type": "string",
+          "x-default": "the release's"
         },
         "sync_threads": {
           "description": "Threads for synchronous code called from an ASGI application.",
@@ -1164,6 +1217,76 @@
         }
       ]
     },
+    "RequestFilter": {
+      "additionalProperties": false,
+      "description": "A `[[request_filter]]` table: a name for some requests, which the access log's lists, the lists of `muructl requests --follow` and other filters choose them by. A request matches when every key given holds, and a key with several entries holds when any of them does, except `all_of` and `none_of`. A filter only says which requests are seen, and changes nothing for them.",
+      "properties": {
+        "all_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters that all have to match."
+        },
+        "any_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters, at least one of which has to match: names, `http-errors:STATUS`, `slow:DURATION` and `path:PATTERN`."
+        },
+        "app": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The application the request is for, or a list of them. A key of a filter for the whole node alone."
+        },
+        "exact": {
+          "default": false,
+          "description": "Whether each of `paths` covers that path alone, and not the paths under it.",
+          "type": "boolean"
+        },
+        "group": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The worker group that served the request, or a list of them."
+        },
+        "match": {
+          "$ref": "#/$defs/GroupMatch",
+          "description": "The client classes, hosts and methods of the requests, each list any of its entries."
+        },
+        "name": {
+          "description": "The filter's name: lowercase letters, digits and hyphens, up to 63 characters. `errors`, `http-errors`, `websocket-errors` and `slow` are Muru's own filters, and `all`, `none` and `path` are entries of a list, so no filter may have one of these names.",
+          "type": "string"
+        },
+        "none_of": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Request filters none of which may match."
+        },
+        "paths": {
+          "description": "Path patterns, one of which covers the request's path: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/healthz` covers `/healthz` and every path under it. A filter for every application compares the path the client sent; one that names an application, or that an application or a project defines, the path the application sees.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "Muru's reason for a response it made itself, such as `queue_timeout`, or a list of them."
+        },
+        "slower_than": {
+          "description": "The least total time, for example 500ms. The record of a WebSocket closing never matches, since its time is how long the socket was open.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/FilterStatuses",
+          "description": "The response's status: a number such as 404, a range such as `500-503`, a class such as `4xx`, or a list of these."
+        },
+        "virtual_host": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "The virtual host that took the request, by its name in the configuration, or a list of them. A key of a filter for the whole node alone."
+        },
+        "websocket_close": {
+          "$ref": "#/$defs/FilterNames",
+          "description": "How a WebSocket closed, on the record of it closing: `normal`, `going_away`, `idle_timeout`, `drained`, `abnormal`, `too_large`, `protocol_error`, `server_error` or `other`, or a list of them."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "RequestRule": {
       "additionalProperties": false,
       "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
@@ -1459,12 +1582,12 @@
       "description": "The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and in muru.local.toml: how `muructl run` serves this project, with a key for each flag of the command that describes the serving rather than the application. The daemon ignores it. Lists add across the layers, as a list flag adds to a key.",
       "properties": {
         "access_log": {
-          "default": "on",
-          "description": "Which requests the access log writes: `on` (the default), `errors` or `off`.",
-          "type": "string"
+          "$ref": "#/$defs/FilterNames",
+          "default": "all",
+          "description": "Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`."
         },
         "access_log_exclude": {
-          "description": "Paths left out of the access log.",
+          "description": "The requests left out of the access log, by request filter.",
           "items": {
             "type": "string"
           },
@@ -1574,15 +1697,15 @@
           },
           "type": "array"
         },
+        "request_cpu": {
+          "default": true,
+          "description": "Whether the CPU time of each request on an application thread is measured; `false` is `--no-request-cpu`. Not used by a detour, whose requests the daemon's edge asks for.",
+          "type": "boolean"
+        },
         "services": {
           "default": true,
           "description": "Start the project's services that start automatically beside the application.",
           "type": "boolean"
-        },
-        "slow": {
-          "default": "1s",
-          "description": "How long a request may take before `errors` shows it.",
-          "type": "string"
         },
         "timestamps": {
           "default": false,
@@ -1849,12 +1972,12 @@
       "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
       "properties": {
         "access_log": {
-          "default": "on",
-          "description": "The access log: `on` (the default), `errors` or `off`.",
-          "type": "string"
+          "$ref": "#/$defs/FilterNames",
+          "default": "all",
+          "description": "Which requests the access log writes: those that match one of these request filters, such as `errors`, `slow` or `path:/api`, or `all` (the default) or `none`."
         },
         "access_log_exclude": {
-          "description": "Paths left out of the access log.",
+          "description": "The requests left out of the access log, by request filter.",
           "items": {
             "type": "string"
           },
@@ -2023,6 +2146,11 @@
           "default": "auto",
           "description": "Worker processes, or `auto` for the container's CPU limit, else the CPU count."
         },
+        "request_cpu": {
+          "default": true,
+          "description": "Whether the CPU time of each request on an application thread is measured.",
+          "type": "boolean"
+        },
         "services": {
           "description": "Which of the project's services run in the container: `all`, `none`, or their names.",
           "items": {
@@ -2041,11 +2169,6 @@
           "description": "How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response.",
           "type": "string"
         },
-        "slow": {
-          "default": "1s",
-          "description": "How slow a request is to count as an error for `access_log = \"errors\"`.",
-          "type": "string"
-        },
         "spool_quota": {
           "default": "1GB",
           "description": "The most request bodies spooled to disk at once.",
@@ -2062,6 +2185,11 @@
           "default": "staticfiles",
           "description": "The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project.",
           "type": "string"
+        },
+        "switch_interval": {
+          "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+          "type": "string",
+          "x-default": "Python's own, 5ms"
         },
         "sync_threads": {
           "default": 8,
@@ -2763,6 +2891,13 @@
       "description": "Serve gRPC server reflection for the registered services.",
       "type": "boolean"
     },
+    "request_filter": {
+      "description": "The project's own request filters: names for some of the application's requests, which `access_log` and `access_log_exclude` in the run and serve tables name, and the lists of `muructl requests APP --follow`. A filter of the same name that whoever runs the application defines takes this one's place.",
+      "items": {
+        "$ref": "#/$defs/RequestFilter"
+      },
+      "type": "array"
+    },
     "requests": {
       "description": "Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers.",
       "items": {
@@ -2813,6 +2948,11 @@
         "$ref": "#/$defs/StaticDir"
       },
       "type": "array"
+    },
+    "switch_interval": {
+      "description": "How long a thread computing in Python keeps the GIL once another waits for it, for example 2ms, as `sys.setswitchinterval` takes it. A value the application's own code sets holds over it, and it does nothing in a worker without a GIL.",
+      "type": "string",
+      "x-default": "Python's own, 5ms"
     },
     "sync_threads": {
       "default": 8,

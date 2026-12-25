@@ -85,10 +85,6 @@ service Admin {
   // replaced stay, and a replacement already started is finished.
   rpc CancelRestart(CancelRestartRequest) returns (RestartReleaseResponse);
 
-  // Change which requests the access log writes for a
-  // period, put the changes back, or list those in force.
-  rpc OverrideAccessLog(OverrideAccessLogRequest) returns (AccessLogOverrides);
-
   // A single-use link that signs a browser in to the
   // dashboard, which shows and never changes.
   rpc DashboardLogin(DashboardLoginRequest) returns (DashboardLoginLink);
@@ -180,6 +176,17 @@ service Admin {
   // Metrics: the node's Prometheus text exposition.
   rpc GetMetrics(GetMetricsRequest) returns (MetricsText);
 
+  // The history of the last hour, a point for each second, or of the
+  // last day, a point for each minute: request rates, times and the
+  // like, as the dashboard's charts draw them. A daemon, a development
+  // run and muructl serve each record it from when they start, and it
+  // is kept in memory only.
+  rpc GetHistory(GetHistoryRequest) returns (History);
+
+  // Each new point of the history as it is recorded, one a second,
+  // after any that are kept and were asked for.
+  rpc WatchHistory(WatchHistoryRequest) returns (stream HistoryPoint);
+
   // The WebSockets open now, counted by endpoint and listed.
   rpc ListWebSockets(ListWebSocketsRequest) returns (WebSocketList);
 
@@ -191,9 +198,26 @@ service Admin {
   // 11.7). The daemon and muructl serve keep none.
   rpc GetRequest(GetRequestRequest) returns (RequestRecord);
 
+  // The requests as they finish, for a live view of traffic: each
+  // request's record with the fields the access log's JSON line has,
+  // whatever the access log's own format, exclusions and files are, in
+  // a batch about four times a second, with filters and sampling. A
+  // reader never holds requests up: what it is too slow to take is
+  // passed over and counted. A daemon, a development run and muructl
+  // serve all answer.
+  rpc WatchRequests(WatchRequestsRequest) returns (stream RequestBatch);
+
+  // The request filters that are defined and the lists that name them,
+  // with the names that nothing defines.
+  rpc ListRequestFilters(ListRequestFiltersRequest) returns (ListRequestFiltersResponse);
+
   // Re-read the daemon's configuration file for what can change while
   // running.
   rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigResponse);
+
+  // What a reload of a configuration file would do to the applications,
+  // from the names of what the file defines. Nothing is changed.
+  rpc PlanReload(PlanReloadRequest) returns (PlanReloadResponse);
 
   // Re-exec the daemon from the installed binary and replace the edge.
   // The daemon answers, then re-executes; the hosts and
@@ -625,6 +649,7 @@ message ServiceBrief {
 message ListWebSocketsRequest {
   string app = 1;                   // only this application's; all when empty
   uint32 limit = 2;                 // sockets listed, the longest open first; 0 for none
+  bool detail = 3;                  // ask the workers about the sockets listed too, for a second or so at most
 }
 
 message WebSocketList {
@@ -656,10 +681,147 @@ message OpenWebSocket {
   uint64 sent = 12;                 // messages to the client
   uint64 received_bytes = 13;
   uint64 sent_bytes = 14;
+  optional uint64 received_ago_ms = 15; // since the last message from the client; absent before the first
+  optional uint64 sent_ago_ms = 16; // since the last message to the client; absent before the first
+  string route_path = 17;           // the path of the route that took its handshake, as configured
+  InWorker in_worker = 18;          // from ListWebSockets with detail, as InFlightRequest.in_worker
 }
 
 message GetRequestRequest {
   string request_id = 1;
+}
+
+message WatchRequestsRequest {
+  string app = 1;                   // only this application's requests; all when empty
+  string release = 2;               // only this release's; all when empty
+  string group = 3;                 // only this worker group's; all when empty
+  string virtual_host = 4;          // only those this virtual host took, by its name in the configuration; all when empty
+  uint32 one_in = 5;                // send one of every this many of the requests that pass the filters; 0 or 1 for every one
+  uint32 max_per_second = 6;        // send at most this many records a second, chosen evenly among those of each batch's interval; 0 for no limit
+  string query = 7;                 // what the records keep of the query string, mask or drop, on top of what the access log's own setting kept: it can only ask for less; as the access log has it when empty or keep
+  repeated string any_of = 8;       // only the requests that match one of these entries at least, each a request filter's name, http-errors:STATUS, slow:DURATION or path:PATTERN, or all or none alone; every request when empty. A path is compared with the one the application sees when app is set, and else with the client's
+  repeated string all_of = 9;       // only those that match every one of these entries
+  repeated string none_of = 10;     // only those that match none of these entries
+  repeated string mark = 11;        // entries as those of none_of, which choose nothing: each request says which of them it matches, and each batch counts them
+  bool strict = 12;                 // refuse the stream when an entry names a filter that is not defined, when it starts and at no other time
+  uint32 in_flight_limit = 13;      // tell of the requests in flight too, with at most this many entries in one batch, and never more than 1000; 0 for none
+  uint32 in_flight_min_age_ms = 14; // tell of a request once it has been in flight this long; a second when 0, and never less than the 250 ms between batches
+  repeated string keep = 15;        // entries as those of mark: the requests that match one of these at least are not sampled with the rest. It chooses nothing by itself: they have to pass any_of, all_of and none_of first, and without one_in and max_per_second every request is sent as without it
+  uint32 keep_per_second = 16;      // with one_in or max_per_second, send at most this many records a second of those that match keep, chosen evenly as for max_per_second, which then holds for the others alone; 0 for no limit
+}
+
+// The requests that finished in one interval, a quarter of a second
+// unless the stream was held up or the batch was full before it was
+// over. A batch is sent for an interval in which nothing finished too,
+// so a reader can tell no traffic from a stream that has stopped.
+message RequestBatch {
+  repeated FinishedRequest requests = 1;  // in the order they finished
+  uint64 matched = 2;               // the requests that finished in the interval and passed the filters; requests holds a sample of them when it is shorter, and a count over it is scaled by matched over its length
+  uint64 missed = 3;                // records passed over because the stream fell behind the requests, before the filters, so how many of them would have passed, or matched keep, is not known
+  uint64 from_unix_ms = 4;          // when the interval began
+  uint64 until_unix_ms = 5;         // and when it ended
+  uint32 one_in = 6;                // the sampling in force, as asked for
+  uint32 max_per_second = 7;
+  uint64 finished = 8;              // the requests of the interval counted before any_of, all_of and none_of, which matched counts after
+  repeated MarkCount marked = 9;    // how many of the matched requests each entry of mark matches, in the order given
+  repeated UnresolvedFilter unresolved = 10; // the entries that name a filter which is not defined now
+  repeated InFlightRequest in_flight = 11; // with in_flight_limit set, the requests in flight that are new to the reader and those that changed since it was told of them, each whole, in the order they arrived. A worker taking it, the thread it is on becoming known or changing, a change of its stage, a new reading of its CPU time, and its response head arriving are changes; an age and the bytes sent are not. A reader keeps them by request_id, and takes in_flight_left out before it puts these in
+  repeated InFlightLeft in_flight_left = 12; // those the reader was told of that are to be taken out
+  uint32 in_flight_waiting = 13;    // how many more there are to tell of, which later batches have
+  uint32 in_flight_min_age_ms = 14; // the age in force; 0 without in_flight_limit
+  bool in_flight_reset = 15;        // forget every request in flight told of before this batch: it is the first of a stream, or of the edge that took the place of the one before
+  optional uint64 keep_matched = 16; // how many of the matched requests an entry of keep matches, before any sampling or limit; those sent have kept set. The kept are scaled by it over how many of them were sent, and the others by matched less it over the rest of requests. Set in every batch of a call with keep, and absent without it and from a Muru that does not know keep
+  uint32 keep_per_second = 17;      // the limit on them, as asked for
+}
+
+// A request in flight that a reader was told of and that is to be taken
+// out of what it keeps.
+message InFlightLeft {
+  string request_id = 1;
+  bool finished = 2;                // it is in flight no longer; otherwise it no longer passes the filters, or was sent on inside the edge and is told of again
+}
+
+// How many requests an entry of mark matches.
+message MarkCount {
+  string entry = 1;                 // as it was written
+  uint64 requests = 2;              // before one_in and max_per_second
+}
+
+// An entry of a list that names a request filter which is not defined,
+// itself or through the filter it names. It matches no request until
+// the filter is.
+message UnresolvedFilter {
+  string entry = 1;                 // as it was written
+  string list = 2;                  // any_of, all_of, none_of, mark or keep
+  string release = 3;               // the release the filter is missing for, as APP@RELEASE; empty for a name of the whole node
+  string message = 4;               // the warning, whole
+}
+
+// One finished request, with the fields of the access log's JSON line.
+// A time or a count is absent where the line has null. A WebSocket has
+// two: its handshake, and one when it closes, with websocket set.
+message FinishedRequest {
+  uint64 started_unix_ms = 1;       // when the request arrived, or for a WebSocket's close when it closed
+  string request_id = 2;
+  string client = 3;
+  string app = 4;
+  string release = 5;
+  string host = 6;                  // the name the request matched its virtual host with, else the host the client asked for
+  string virtual_host = 7;          // that host's name in the configuration; empty when none took the request
+  string group = 8;
+  string mount = 9;
+  string method = 10;
+  string target = 11;               // the path with what is kept of its query string
+  string version = 12;
+  string listener = 13;
+  uint32 status = 14;
+  string reason = 15;               // why Muru made the response itself; empty for the application's
+  uint64 bytes = 16;                // body bytes sent
+  uint64 received = 17;             // body bytes received
+  optional uint32 worker = 18;      // its index within its group
+  optional uint32 thread = 19;      // the application thread of that worker that ran it, by its index among the worker's
+  bool retried = 20;
+  double queue_ms = 21;
+  double app_ms = 22;
+  double total_ms = 23;             // for a WebSocket's close, how long it was open
+  uint64 snapshot = 24;
+  repeated string redirects = 25;   // internal redirect targets, in order
+  repeated string rewrites = 26;    // the rewrite rules it went through, in order
+  string client_class = 27;
+  FinishedWebSocket websocket = 28; // set on the record of a WebSocket closing
+  string handoff = 29;              // asgi or wsgi when the worker handed it across; empty otherwise
+  string connection = 30;           // the ID of the connection it arrived on
+  uint64 connection_requests = 31;  // its position on that connection, 1 for the first
+  optional double edge_ms = 32;     // the phases, as RequestRecord has them
+  optional double connect_ms = 33;
+  optional double transit_ms = 34;
+  optional double pickup_ms = 35;
+  optional double gil_ms = 36;
+  optional double prepare_ms = 37;
+  optional double loop_ms = 38;
+  optional double handler_ms = 39;
+  optional double return_ms = 40;
+  optional double body_ms = 41;
+  optional double gil_wait_ms = 42; // what the worker measured it waiting for
+  optional uint32 gil_waits = 43;
+  optional double gc_pause_ms = 44;
+  optional double loop_held_ms = 45;
+  optional double read_ms = 46;     // the client's part: the request arriving
+  optional double send_blocked_ms = 47;  // and the client keeping the response from being sent
+  repeated string marked = 48;      // the entries of the call's mark that the request matches, as they were written
+  bool kept = 49;                   // it matches an entry of the call's keep, so it was not sampled with the others
+  optional uint32 worker_pid = 50;  // the process ID of that worker, which tells it from the one that had its index before, or has it still while it finishes its requests. The system can use a process ID again, so for an earlier request it is read with the time, the release, the group and the index. Absent when no worker served it, and for a worker that does not say
+  optional double cpu_ms = 51;      // the CPU time, user and system, its application thread used for it, from taking it until the end of the response. For a request whose worker was killed, or that ended before its response, the last its worker said, if anything. Threads and processes the application starts are not counted. Absent for a request that was on no application thread, where the CPU time of requests is not measured, and for a worker that does not say
+}
+
+// How a WebSocket ended.
+message FinishedWebSocket {
+  string by = 1;                    // which side closed first: client, application or edge
+  uint32 code = 2;                  // the close code
+  string close = 3;                 // the outcome: normal, going_away, idle_timeout, drained, abnormal, too_large, protocol_error, server_error or other
+  uint64 received = 4;              // messages from the client
+  uint64 sent = 5;                  // messages to the client
+  uint64 received_bytes = 6;
 }
 
 // What a development run keeps of one request: the
@@ -717,6 +879,8 @@ message RequestRecord {
   optional double gc_pause_ms = 48; // the garbage collections that ran while it was in flight
   optional double loop_held_ms = 49;  // ASGI: its waits for the event loop, at its start and at each wake
   optional double edge_lag_ms = 50;   // the latest the edge's own heartbeat woke while the request was served; absent when it did not wake in that time
+  optional uint32 worker_pid = 51;  // the process ID of that worker; absent when no worker served it, and for a worker that does not say
+  optional double cpu_ms = 52;      // the CPU time, user and system, its application thread used for it, from taking it until the end of the response; absent for a request that was on no application thread, where the CPU time of requests is not measured, and for a worker that does not say
 }
 
 // Evidence of a timeout or a killed worker (issue 706), as the event
@@ -882,6 +1046,7 @@ message PanelRow {
 message ListRequestsRequest {
   string app = 1;                   // only this application's; all when empty
   uint32 limit = 2;                 // requests listed, the oldest first; 0 for none
+  bool detail = 3;                  // ask the workers about the requests listed too, for a second or so at most
 }
 
 // The requests in flight: counted by worker group, since
@@ -923,6 +1088,45 @@ message InFlightRequest {
   int32 worker = 10;                // its index within its group; -1 when none has it
   uint64 started_unix_ms = 11;
   uint64 age_ms = 12;
+  string host = 13;                 // the name the request matched its virtual host with, else the host the client asked for
+  string virtual_host = 14;         // that host's name in the configuration; empty when none took the request
+  string client_class = 15;
+  string app_path = 16;             // the path the application sees, when it is not the one the client asked for; empty otherwise
+  repeated string marked = 17;      // from WatchRequests: the entries of mark it matches so far
+  string mount = 18;                // the mount, default or a named mount's name; empty for a request to an upstream or a managed server
+  string route_path = 19;           // the path of the route that took it, as configured; empty when no route did
+  string phase = 20;                // queued, waiting for head, or sending body once the response head has arrived
+  optional double queue_ms = 21;    // how long it waited for a worker, as in the access record; absent while it is queued
+  optional uint64 dispatched_unix_ms = 22;// when it was given to its worker or managed server; absent while it is queued
+  optional uint32 thread = 23;      // the application thread it is on, by its index among its worker's, as in the access record. Absent, which is not 0, while it is queued, while it is on an event loop, and until its worker has said: from its response head, or once it has been on the thread for about 200 ms
+  optional uint32 status = 24;      // the response's status; absent until its head has arrived
+  optional double app_ms = 25;      // from its dispatch until the response head arrived, as in the access record; absent until it has
+  uint64 bytes = 26;                // bytes of the response's body sent so far. Like an age it is not a change WatchRequests tells of
+  bool sent_by_edge = 27;           // the edge sends the body from a file the application handed it
+  InWorker in_worker = 28;          // from ListRequests with detail: what its worker says of it; absent when the worker did not answer or no longer has it
+  string stage = 29;                    // where in its worker it has got to, by the names of the request phases: pickup, gil, prepare, loop or handler, which says that the application has started. Its worker says once the request has had no response head for 200 ms, and with the head; empty until then
+  optional double pickup_ms = 30;       // its wait for a thread of the worker to start it, as in the access record, as are the next three. Each is absent, which is not 0, until the step is over, and for a request that does not go through it
+  optional double gil_ms = 31;          // that thread's wait for the GIL
+  optional double prepare_ms = 32;      // building the environ or scope
+  optional double loop_ms = 33;         // its wait for the event loop to first run its task
+  optional double cpu_ms = 34;          // the CPU time, user and system, its application thread had used for it at progress_at_ms: a new reading comes while it is on the thread, at 500 ms, at 1 s and every second from then. Threads and processes the application starts are not counted. Absent for a request that has been on no thread, where the CPU time of requests is not measured, and until its worker has said
+  optional double progress_at_ms = 35;  // when its worker last said how far it had got, from when the worker received it; absent until it has
+  optional uint32 worker_pid = 36;         // the process ID of that worker, which tells it from the one that had its index before, or has it still while it finishes its requests. The system can use a process ID again, so for an earlier request it is read with the time, the release, the group and the index. Absent, which is not 0, while the request is queued, when no worker has it, and for a worker that does not say
+}
+
+// What a worker says of a request it has, which it answers without the
+// interpreter, so one stuck in code that never lets go of the GIL is
+// answered for too.
+message InWorker {
+  optional uint32 thread = 1;       // as InFlightRequest.thread, and known as soon as a thread takes the request
+  optional uint64 thread_ident = 2; // that thread's Python identifier, as threading.get_ident() gives it
+  optional uint64 native_thread = 3; // and its native one, as threading.get_native_id() does
+  repeated uint64 sync_threads = 4; // the Python identifiers of the threads running synchronous code for a request on the event loop
+  string app_phase = 5;             // how far a WSGI application is: call, iteration or close; empty before the call and for an ASGI application
+  string blocked_on = 6;            // what its thread waits for in the worker: input for more of the request body, output for the client to take more of the response; empty for neither
+  bool timed_out = 7;               // the soft timeout has fired for it
+  bool exempt = 8;                  // the timeouts do not apply to it: it streams, is a WebSocket or is held by a debugger
+  bool abandoned = 9;               // the worker gave it up, and the client has been answered
 }
 
 message ListAppsRequest {}
@@ -986,6 +1190,9 @@ message AppSettings {
   optional uint64 start_timeout_ms = 26;     // how long a start may take: the host loading the application, and each worker to its first report
   map<string, SecretRef> secrets = 29;      // where the secrets the application's project names are kept on this node, by the secret's name: a store and a key, never a value (issue 1244)
   repeated string client_classes = 30;       // the application's own client classes, in the order they are tried, each a JSON object with the keys of a [[client_class]] table; a list file's path is absolute. The classes given replace the ones set
+  repeated string request_filters = 31;      // the application's own request filters, each a JSON object with the keys of a [[request_filter]] table. The filters given replace the ones set
+  repeated string warnings = 32;             // from SetAppSettings: a warning for each name of a request filter that nothing defines since the change
+  optional uint64 switch_interval_us = 33;   // how long a thread computing in Python keeps the GIL once another waits for it, in microseconds
   map<string, uint64> limits = 27;           // the operator's caps on what the application may ask for a request, by key: max_body_size in bytes, and queue_timeout, request_deadline, body_idle_timeout and response_idle_timeout in milliseconds; not a release setting, they apply to the releases that serve
 }
 
@@ -1056,7 +1263,7 @@ message SecretUse {
 // application's table names them: processes, timeouts.hard_timeout,
 // memory.soft_limit, env.NAME, or env for every variable, secrets.NAME
 // or secrets for every binding, client_class.NAME or client_class for
-// every class. A key both set and unset is refused.
+// every class, request_filter.NAME or request_filter for every filter. A key both set and unset is refused.
 message SetAppSettingsRequest {
   string app = 1;
   AppSettings set = 2;
@@ -1139,6 +1346,7 @@ message DeployRequest {
   bool wait_services = 66;                  // with wait: answer once the release's services that start automatically are running, or with an error when one is not within its readiness timeout
   string deploy_file = 69;                  // the muru.deploy.toml beside the source, as text with its paths made absolute (issue 1200): its deployment key and the application's own table, applied before the release is made; none when empty
   string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
+  optional uint64 switch_interval_us = 74;  // how long a thread computing in Python keeps the GIL once another waits for it, in microseconds; the table's, else Python's own, when absent
   string stored_source = 71;                // the digest of a source the daemon holds for the application, as StoreSource answered it, in place of source (issue 865)
   string planned_source = 72;               // PlanDeploy alone: the digest of the archive source would be packed into, for the plan of a deploy that would store it first (issue 1206); the plan is made from the directory and names the stored source's directory where the release would have it
   reserved 73;                              // was packed_from: a deploy no longer compares its directory with the serving release's (issue 1279)
@@ -1194,7 +1402,7 @@ message DeployPlan {
   string deployment = 25;           // the deployment the application would belong to (issue 1223)
   string deployment_origin = 26;    // how it was chosen, as a phrase: the file's key, automatic, or kept from the application's owner
   repeated string notes = 27;       // what else the deploy would do: the application moving out of the deployment default
-  repeated string warnings = 28;    // what the deploy would warn of: a client class a group or a rule names that nothing defines
+  repeated string warnings = 28;    // what the deploy would warn of beside lowered and source_notes: a client class a group or a rule names that nothing defines, and applied files that declare the application and do not have the release
   repeated RequestCap caps_in_force = 29; // the caps in force on what the release may ask for a request, as GetApp gives them, the node's alone for an application not yet created; given whether or not anything is lowered (issue 1255)
 }
 
@@ -1512,27 +1720,6 @@ message MaintenanceStatus {
   string host = 4;                  // the virtual host, or empty for an application
 }
 
-message OverrideAccessLogRequest {
-  string mode = 1;                  // on, errors or off; empty, with reset false, lists the changes in force
-  string app = 2;                   // one application; every application when empty
-  repeated string paths = 3;        // path patterns the change covers; every path when empty
-  uint64 duration_ms = 4;           // how long the change lasts; required with a mode
-  bool reset = 5;                   // put back the changes, those for app when one is given
-}
-
-message AccessLogOverrides {
-  repeated AccessLogOverride overrides = 1; // in force after the request, the newest last
-  uint32 reset = 2;                 // how many a reset put back
-}
-
-// A change in force.
-message AccessLogOverride {
-  string mode = 1;
-  string app = 2;                   // every application when empty
-  repeated string paths = 3;        // every path when empty
-  uint64 until_unix_ms = 4;         // when it ends
-}
-
 message GetScaleStatusRequest {
   string app = 1;
   string release = 2;               // the application's serving release when empty
@@ -1644,8 +1831,8 @@ message Release {
   string deployment = 54;           // from a deploy: the deployment the application belongs to (issue 1223)
   string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
   repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
-  repeated string deploy_warnings = 57; // from a deploy: what it warns of, a client class a group or a rule names that nothing defines
-  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"
+  repeated string deploy_warnings = 57; // from a deploy, a rollback or a promotion: what it warns of, a request filter a list names or a client class a group or a rule names that nothing defines
+  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"; then each class its worker groups and requests rules name that nothing defines, as "NAME (not defined; named by WHAT)"
   repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
   string revision_note = 60;        // set when its templates name ${app:revision} and its metadata records no commit, so the reference is empty: what says so (issue 1246)
 }
@@ -1728,14 +1915,24 @@ message ListEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
   uint32 limit = 2;                 // the first this many after it, 100 when 0
   uint32 last = 3;                  // when set, the newest this many after it instead
+  EventFilter filter = 4;           // only the events it lets through, which limit and last count
+}
+
+// Which events: those that pass every part that is set.
+message EventFilter {
+  repeated string types = 1;        // patterns the type must match one of, * matching any run of characters and ? one
+  string app = 2;                   // app: about it or a release of it; app@release: about that release
+  string level = 3;                 // info, notice, warning or error: that level or a more serious one
+  uint64 since_unix_ms = 4;         // events that happened then or later
 }
 
 message ListEventsResponse {
   repeated Event events = 1;
   // When `after` is above 0 and events after it are past retention and
   // were removed: the first and last of their sequence numbers, so the
-  // oldest event kept is the one after `past_retention_last`. Both 0
-  // otherwise.
+  // oldest event kept is the one after `past_retention_last`. The same
+  // when the filter's `since_unix_ms` is earlier than the oldest event
+  // kept and events before that one were removed. Both 0 otherwise.
   uint64 past_retention_first = 2;
   uint64 past_retention_last = 3;
 }
@@ -1747,6 +1944,7 @@ message ListEventsResponse {
 message WatchEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
   uint32 last = 2;                  // when set, the newest this many after it first, not all
+  EventFilter filter = 3;           // only the events it lets through
 }
 
 // One stream of state changes.
@@ -1757,6 +1955,25 @@ message Event {
   string subject = 4;               // app, app@release
   string level = 5;                 // info, notice, warning, error
   string message = 6;
+  EventData data = 7;               // what the message says, as fields; absent for a type that has none
+}
+
+// What an event is about, as fields. One that does not apply to the
+// event's type, or is not known, is absent.
+message EventData {
+  optional string group = 1;        // the worker's group, default when none is named
+  optional uint32 worker = 2;       // its index within the group
+  optional uint32 pid = 3;          // the process the event is about
+  optional string reason = 4;       // why, as one word
+  optional uint32 new_pid = 5;      // the process that takes its place
+  optional int32 exit_status = 6;   // the status it exited with
+  optional string signal = 7;       // the signal that ended it instead, such as SIGSEGV
+  optional uint64 uptime_ms = 8;    // how long it had run
+  optional uint64 requests = 9;     // how many requests it had served, as it last reported
+  optional uint64 rss_bytes = 10;   // its resident memory, as last measured
+  optional string waiting_for = 11; // what a replacement waits for: surge, unavailable or budget
+  optional string request_id = 12;  // the request the event is about
+  optional uint32 workers = 13;     // how many workers a restart of every worker marked
 }
 
 message ShutdownRequest {
@@ -1986,7 +2203,7 @@ message Host {
   bool canonical_redirect = 10;       // other names are redirected to the canonical name
   string max_body_size = 11;          // the host's own body limit, as configured
   map<string, string> timeouts = 12;  // the host's own request timeouts, as configured
-  string access_log = 13;             // the host's own access log choice: on, errors or off
+  string access_log = 13;             // the request filters of the host's own access_log, separated by commas; empty when it has none
   string compression = 14;            // "off" when the host turns compression off, "set" when it has other settings of its own
   string request_headers = 15;        // what the host removes from and sets on requests, as one phrase
   string response_headers = 16;       // what the host removes from, sets on and adds to responses, as one phrase
@@ -2156,6 +2373,7 @@ message LogLine {
   string app = 1;
   string release = 2;
   string line = 3;
+  uint64 skipped_bytes = 4;         // not 0 on a message that carries no line: a follower of a file fell behind what was written, and this many bytes of the file were passed over to bring it to the file's last lines
 }
 
 message RunCommandRequest {
@@ -2547,9 +2765,110 @@ message MetricsText {
   string text = 1;                  // the Prometheus text exposition
 }
 
+message GetHistoryRequest {
+  string range = 1;                 // 1h for the last hour at one second, 24h for the last day at one minute; 1h when empty
+  uint64 after_unix_s = 2;          // only the points later than this second; 0 for every point kept
+}
+
+message History {
+  string range = 1;                 // 1h or 24h, as asked for
+  uint32 step_s = 2;                // seconds between points: 1 or 60
+  repeated HistoryPoint points = 3; // the oldest first; a second or a minute in which nothing was recorded has no point
+}
+
+message WatchHistoryRequest {
+  uint64 after_unix_s = 1;          // the points of the last hour later than this second are sent first, the oldest first; 0 for new points only
+}
+
+// One second of the history, or one minute of it. Rates and means are
+// over the point's period, and the counts are as they stood at its end.
+// In a point for a minute the rates, the utilization and the edge's CPU
+// are the means of its seconds, the means per request weigh each second
+// by its requests, the percentiles are the highest of its seconds, and
+// the counts are the last second's.
+message HistoryPoint {
+  uint64 unix_s = 1;                // the second the point was recorded, or the first second of its minute, Unix time
+  double requests_per_second = 2;   // requests completed
+  double errors_per_second = 3;     // responses with a 5xx status
+  double p50_ms = 4;                // median total time of the requests completed
+  double p95_ms = 5;                // 95th percentile of their total time
+  uint64 in_flight = 6;             // requests not yet answered
+  uint64 workers = 7;               // workers listening
+  uint64 websockets = 8;            // WebSockets open
+  double mean_ms = 9;               // mean total time of the requests completed
+  HistoryPhases phases = 10;        // where that mean went
+  double gil_wait_p95_ms = 11;      // 95th percentile of the requests' waits for the GIL, where their worker measures one
+  double loop_wait_p95_ms = 12;     // 95th percentile of their waits for an event loop, over their whole length
+  double gc_pause_p95_ms = 13;      // 95th percentile of the garbage collection time while a request was in flight
+  double utilization = 14;          // the busiest group's share of its slots in use, 0 to 1
+  double edge_loop_lag_p95_ms = 15; // 95th percentile of how late the edge's heartbeat woke
+  double edge_cpu = 16;             // CPU time of the process the edge runs in per second, as a share of one core
+}
+
+// The mean time in each phase per request completed, milliseconds, in
+// the order a request goes through them. A phase only some requests go
+// through is averaged over all of them, so the phases add up to about
+// the mean total.
+message HistoryPhases {
+  double edge_ms = 1;
+  double queue_ms = 2;              // waiting for a worker, any connect included
+  double transit_ms = 3;
+  double pickup_ms = 4;
+  double gil_ms = 5;
+  double prepare_ms = 6;
+  double loop_ms = 7;
+  double handler_ms = 8;
+  double return_ms = 9;
+  double body_ms = 10;
+}
+
 message ReloadConfigRequest {}
 
 message ReloadConfigResponse {
   string message = 1;               // what was reloaded
   repeated string stale = 2;        // settings read at start that differ from what the daemon started with
+  repeated string notes = 3;        // each application's own client class that the reload replaced with the node's, or put back in force
+  repeated string warnings = 4;     // each worker group and requests rule that names a client class nothing defines since the reload, and each list that names a request filter nothing defines
+}
+
+message PlanReloadRequest {
+  repeated string client_classes = 1; // the names of the file's [[client_class]] rules
+  FileFilters filters = 2;          // what the file says of request filters; not looked at when absent
+}
+
+// What a daemon's configuration file says of request filters.
+message FileFilters {
+  repeated string filters = 1;      // each [[request_filter]] table, as TOML
+  repeated string access_log = 2;   // the [logs] table's lists
+  repeated string access_log_exclude = 3;
+}
+
+message ListRequestFiltersRequest {
+  string app = 1;                   // the filters a list for this application may name; every one defined when empty
+}
+
+message ListRequestFiltersResponse {
+  repeated RequestFilter filters = 1; // Muru's own among them
+  repeated RequestFilterList lists = 2; // what names filters: the access log's lists, and filters that name others
+}
+
+message RequestFilter {
+  string name = 1;
+  string level = 2;                 // muru, node, application or project
+  repeated string releases = 3;     // the releases whose requests it is for, each APP@RELEASE; empty for one that is for every application
+  string definition = 4;            // its keys, as they are written
+  string path = 5;                  // the path its patterns are compared with: client or application
+  repeated string used_by = 6;      // the lists and the filters that name it
+  bool circular = 7;                // it is one of a circle of names, so it matches nothing
+}
+
+message RequestFilterList {
+  string what = 1;                  // [logs] access_log, [app.shop] access_log_exclude, request filter noise
+  repeated string entries = 2;      // as they were written
+  repeated string undefined = 3;    // a warning for each name that nothing defines, whole, for each release that lacks it
+}
+
+message PlanReloadResponse {
+  repeated string notes = 1;        // as a reload's
+  repeated string warnings = 2;     // as a reload's
 }

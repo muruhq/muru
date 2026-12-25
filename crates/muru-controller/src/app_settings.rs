@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use muru_common::filters::Level;
 use muru_proto::admin::v1 as pb;
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,9 @@ pub struct AppSettings {
     /// Requests an ASGI worker's loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
+    /// The GIL switch interval, in microseconds (section 6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u64>,
@@ -97,6 +101,11 @@ pub struct AppSettings {
     /// is absolute.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_classes: Vec<muru_config::ClientClass>,
+    /// The application's request filters on this node (section 11.2),
+    /// each over its project's of the same name. No release's setting
+    /// either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_filters: Vec<muru_config::RequestFilter>,
     /// Where the secrets the application's project names are kept on
     /// this node (ADR 0123), by the secret's name: a store and a key,
     /// which every release made after takes.
@@ -129,11 +138,12 @@ pub const TIMEOUTS: [&str; 9] = [
 ];
 
 /// The keys `unset` takes besides `timeouts.KEY` and `env.NAME`.
-const SCALARS: [&str; 15] = [
+const SCALARS: [&str; 16] = [
     "processes",
     "threads",
     "sync_threads",
     "concurrency",
+    "switch_interval",
     "max_requests",
     "max_lifetime",
     "max_surge",
@@ -208,6 +218,7 @@ impl AppSettings {
             threads: message.threads,
             sync_threads: message.sync_threads,
             concurrency: message.concurrency,
+            switch_interval_us: message.switch_interval_us,
             max_requests: message.max_requests,
             max_lifetime_ms: message.max_lifetime_ms,
             max_surge: message.max_surge,
@@ -236,6 +247,14 @@ impl AppSettings {
                 .map(|text| {
                     serde_json::from_str::<muru_config::ClientClass>(text)
                         .map_err(|error| format!("client_class: {error}"))
+                })
+                .collect::<Result<_, _>>()?,
+            request_filters: message
+                .request_filters
+                .iter()
+                .map(|text| {
+                    serde_json::from_str::<muru_config::RequestFilter>(text)
+                        .map_err(|error| format!("request_filter: {error}"))
                 })
                 .collect::<Result<_, _>>()?,
             secrets: message
@@ -290,6 +309,7 @@ impl AppSettings {
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval_us,
             max_requests: self.max_requests,
             max_lifetime_ms: self.max_lifetime_ms,
             max_surge: self.max_surge,
@@ -342,7 +362,13 @@ impl AppSettings {
                 .iter()
                 .map(|class| serde_json::to_string(class).unwrap_or_default())
                 .collect(),
+            request_filters: self
+                .request_filters
+                .iter()
+                .map(|filter| serde_json::to_string(filter).unwrap_or_default())
+                .collect(),
             notice: String::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -360,6 +386,7 @@ impl AppSettings {
                 .collect(),
         )?;
 
+        muru_config::read_request_filters(&table.request_filter, Level::Application)?;
         let mut env = Vec::new();
 
         for (name, value) in &table.env {
@@ -416,6 +443,12 @@ impl AppSettings {
             threads: count(table.threads, "threads")?,
             sync_threads: count(table.sync_threads, "sync_threads")?,
             concurrency: count(table.concurrency, "concurrency")?,
+            switch_interval_us: table
+                .switch_interval
+                .as_deref()
+                .map(muru_config::parse_switch_interval)
+                .transpose()
+                .map_err(|error| format!("switch_interval: {error}"))?,
             max_requests: table.max_requests,
             max_lifetime_ms: optional_ms(&table.max_lifetime, "max_lifetime")?,
             max_surge: table.max_surge,
@@ -430,6 +463,7 @@ impl AppSettings {
             memory_check_interval_ms: optional_ms(&memory.check_interval, "memory.check_interval")?,
             services: table.service.clone(),
             client_classes: table.client_class.clone(),
+            request_filters: table.request_filter.clone(),
             secrets: table.secrets.clone(),
             limits: {
                 let caps = muru_config::check_request_caps(table.limits.as_ref())?;
@@ -463,6 +497,9 @@ impl AppSettings {
         table.threads = self.threads.map(|value| value as usize);
         table.sync_threads = self.sync_threads.map(|value| value as usize);
         table.concurrency = self.concurrency.map(|value| value as usize);
+        table.switch_interval = self
+            .switch_interval_us
+            .map(muru_config::format_switch_interval);
         table.max_requests = self.max_requests;
         table.max_lifetime = self.max_lifetime_ms.map(duration);
         table.max_surge = self.max_surge;
@@ -491,6 +528,7 @@ impl AppSettings {
         table.memory = (memory != muru_config::Memory::default()).then_some(memory);
         table.service = self.services.clone();
         table.client_class = self.client_classes.clone();
+        table.request_filter = self.request_filters.clone();
         table.secrets = self.secrets.clone();
 
         let limit = |key: &str| {
@@ -516,6 +554,7 @@ impl AppSettings {
             ("threads", self.threads.map(u64::from)),
             ("sync_threads", self.sync_threads.map(u64::from)),
             ("concurrency", self.concurrency.map(u64::from)),
+            ("switch_interval", self.switch_interval_us),
             ("max_requests", self.max_requests),
             ("max_lifetime", self.max_lifetime_ms),
             ("memory.check_interval", self.memory_check_interval_ms),
@@ -573,6 +612,7 @@ impl AppSettings {
             }
         }
 
+        muru_config::read_request_filters(&self.request_filters, Level::Application)?;
         muru_config::check_client_classes(&self.client_classes)?;
 
         for class in &self.client_classes {
@@ -626,6 +666,7 @@ impl AppSettings {
             threads: over.threads.or(self.threads),
             sync_threads: over.sync_threads.or(self.sync_threads),
             concurrency: over.concurrency.or(self.concurrency),
+            switch_interval_us: over.switch_interval_us.or(self.switch_interval_us),
             max_requests: over.max_requests.or(self.max_requests),
             max_lifetime_ms: over.max_lifetime_ms.or(self.max_lifetime_ms),
             max_surge: over.max_surge.or(self.max_surge),
@@ -657,6 +698,11 @@ impl AppSettings {
                 self.client_classes.clone()
             } else {
                 over.client_classes.clone()
+            },
+            request_filters: if over.request_filters.is_empty() {
+                self.request_filters.clone()
+            } else {
+                over.request_filters.clone()
             },
             secrets: {
                 let mut secrets = self.secrets.clone();
@@ -752,6 +798,16 @@ impl AppSettings {
             return Ok(());
         }
 
+        if key == "request_filter" {
+            self.request_filters.clear();
+            return Ok(());
+        }
+
+        if let Some(name) = key.strip_prefix("request_filter.") {
+            self.request_filters.retain(|filter| filter.name != name);
+            return Ok(());
+        }
+
         if let Some(name) = key.strip_prefix("limits.") {
             if !LIMITS.contains(&name) {
                 return Err(format!(
@@ -781,6 +837,7 @@ impl AppSettings {
             "threads" => self.threads = None,
             "sync_threads" => self.sync_threads = None,
             "concurrency" => self.concurrency = None,
+            "switch_interval" => self.switch_interval_us = None,
             "max_requests" => self.max_requests = None,
             "max_lifetime" => self.max_lifetime_ms = None,
             "max_surge" => self.max_surge = None,
@@ -796,7 +853,8 @@ impl AppSettings {
                 return Err(format!(
                     "{other} is not an application setting: {}, timeouts.KEY, limits.KEY, \
                      limits, env.NAME, env, secrets.NAME, secrets, client_class.NAME, \
-                     client_class, service.NAME or service.NAME.KEY",
+                     client_class, request_filter.NAME, request_filter, service.NAME or \
+                     service.NAME.KEY",
                     SCALARS.join(", ")
                 ));
             }
@@ -819,6 +877,11 @@ impl AppSettings {
             (
                 "concurrency",
                 self.concurrency.map(|value| value.to_string()),
+            ),
+            (
+                "switch_interval",
+                self.switch_interval_us
+                    .map(muru_config::format_switch_interval),
             ),
             (
                 "max_requests",
@@ -903,6 +966,15 @@ impl AppSettings {
             lines.push((
                 format!("client_class.{}", class.name),
                 crate::config::describe_class(class),
+            ));
+        }
+
+        for filter in &self.request_filters {
+            lines.push((
+                format!("request_filter.{}", filter.name),
+                muru_config::read_request_filter(filter, Level::Application)
+                    .map(|filter| filter.describe())
+                    .unwrap_or_default(),
             ));
         }
 
@@ -1024,6 +1096,11 @@ impl AppSettings {
 
         let timeout = |key: &str| self.timeouts_ms.get(key).copied();
 
+        fill(
+            &mut request.switch_interval_us,
+            self.switch_interval_us,
+            "switch_interval",
+        );
         fill(&mut request.max_requests, self.max_requests, "max_requests");
         fill(
             &mut request.max_lifetime_ms,
@@ -1691,9 +1768,59 @@ mod tests {
         settings.unset("client_class").unwrap();
         assert!(settings.is_empty());
 
+        // Issue 1422: so do its request filters, whose table says them
+        // again as they were written.
+
+        let message = pb::AppSettings {
+            request_filters: vec![
+                r#"{"name": "probes", "paths": ["/healthz"], "exact": true}"#.to_owned(),
+                r#"{"name": "bots", "status": "4xx", "none_of": "probes"}"#.to_owned(),
+            ],
+            ..Default::default()
+        };
+        let mut settings = AppSettings::from_message(&message).unwrap();
+        assert_eq!(
+            settings.lines(),
+            [
+                (
+                    "request_filter.probes".to_owned(),
+                    "paths = ['/healthz'], exact = true".to_owned()
+                ),
+                (
+                    "request_filter.bots".to_owned(),
+                    "status = '4xx', none_of = 'probes'".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            AppSettings::from_message(&settings.to_message()).unwrap(),
+            settings
+        );
+
+        let mut table = muru_config::App::default();
+        settings.write_table(&mut table);
+        assert_eq!(AppSettings::from_table(&table).unwrap(), settings);
+        assert_eq!(AppSettings::default().with(&settings), settings);
+        assert_eq!(settings.with(&AppSettings::default()), settings);
+
+        settings.unset("request_filter.probes").unwrap();
+        assert_eq!(keys(&settings), ["request_filter.bots"]);
+        settings.unset("request_filter").unwrap();
+        assert!(settings.is_empty());
+
         // What a table would refuse is refused here.
 
         let refused = |message: pb::AppSettings| AppSettings::from_message(&message).unwrap_err();
+        let filter = |text: &str| pb::AppSettings {
+            request_filters: vec![text.to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            refused(filter(r#"{"name": "bots", "app": "blog"}"#))
+                .contains("is for a filter of the whole node")
+        );
+        assert!(refused(filter(r#"{"name": "bots", "other": 1}"#)).starts_with("request_filter: "));
+
         let binding = |name: &str, store: &str| pb::AppSettings {
             secrets: [(
                 name.to_owned(),

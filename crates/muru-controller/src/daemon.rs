@@ -457,6 +457,13 @@ pub struct Reloaded {
     /// The settings read at start that differ from what the daemon
     /// started with, which a restart applies (issue 940).
     pub stale: Vec<String>,
+    /// What the change to the node's client classes did to the
+    /// applications (issue 1424), with the notes about its request
+    /// filters.
+    pub classes: crate::clients::NodeChange,
+    /// The request filters that something names and nothing defines, in
+    /// the file or since the reload.
+    pub filters: Vec<String>,
 }
 
 /// The flag a daemon re-executes itself with for an upgrade, followed by
@@ -572,6 +579,13 @@ pub enum Command {
         /// Answered with the edge's report.
         done: oneshot::Sender<anyhow::Result<pb::Requests>>,
     },
+    /// Watch the requests as they finish on the edge (section 11.12).
+    WatchRequests {
+        /// What the watcher asked for, already checked.
+        request: muru_proto::admin::v1::WatchRequestsRequest,
+        /// Where the batches go, until it closes.
+        batches: mpsc::Sender<muru_proto::admin::v1::RequestBatch>,
+    },
     /// Create a release and apply the blue/green strategy.
     Deploy {
         /// The application.
@@ -649,18 +663,6 @@ pub enum Command {
         id: String,
         /// Where the groups' states go.
         done: oneshot::Sender<Result<Vec<(String, ScaleStatus)>, String>>,
-    },
-    /// Section 11.2: change which requests the access log writes for a
-    /// period, put the changes back, or list those in force.
-    OverrideAccessLog {
-        /// The change asked for, checked; none to list or reset.
-        change: Option<muru_edge::access::Override>,
-        /// Put back the changes, those for this application when it is
-        /// not empty.
-        reset: Option<String>,
-        /// Answered with the changes in force after it and how many a
-        /// reset put back.
-        done: oneshot::Sender<Result<(Vec<muru_edge::access::Override>, usize), String>>,
     },
     /// Section 4.6: send the edge a snapshot, after a change to what an
     /// application's requests may have that changes no release: the
@@ -1213,6 +1215,9 @@ pub struct Handle {
     /// The runs the daemon keeps, and the detached ones it watches (issue
     /// 688).
     pub runs: crate::runs::Runs,
+    /// The history the reconciler records every second (section 10.7),
+    /// which the dashboard's charts draw and the API gives out.
+    pub history: Arc<muru_dashboard::History>,
 }
 
 /// Section 13.10: the daemon's processes as ListProcesses answers, which
@@ -2540,6 +2545,14 @@ struct Daemon {
     app_clients: HashMap<(String, String), crate::clients::ClientPolicies>,
     /// Which rate limits are refusing requests, for the events.
     enforcement: crate::clients::Enforcement,
+    /// The client classes that releases name and nothing defines (issue
+    /// 1425), and whether something may have changed them: a snapshot
+    /// was made since the last look.
+    undefined_classes: crate::clients::UndefinedWatch,
+    /// The request filters that lists name and nothing defines, as they
+    /// were when last looked at.
+    undefined_filters: crate::filters::Watch,
+    classes_due: bool,
     /// The applications in maintenance mode (section 4.12), with when
     /// each was put there.
     maintenance: HashMap<String, u64>,
@@ -2615,10 +2628,9 @@ struct Daemon {
     limits: muru_edge::Limits,
     /// Which records the access log writes, from the `[logs]` table
     /// (section 11.2), for every snapshot.
-    access_log: muru_edge::access::Filter,
-    /// Changes to it for a period, the newest last (section 11.2): kept
-    /// only in memory, so a daemon that starts again has none.
-    access_overrides: Vec<muru_edge::access::Override>,
+    access_log: muru_edge::access::Node,
+    /// The daemon file's request filters (section 11.2).
+    request_filters: Vec<muru_common::filters::Filter>,
     /// The command line's settings, laid over the file on every reload.
     overrides: crate::settings::Overrides,
     /// The settings read only at start, as this daemon started with
@@ -2944,6 +2956,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         tracing::warn!("{refusal}; the limit applies to no request for that class");
     }
 
+    // Section 11.2: a name of a request filter that nothing defines stops
+    // no start, and is said.
+
+    let filters = crate::filters::Filters::on_node(&settings.filters(), &store, &[]);
+
+    for warning in filters.warnings(&crate::filters::Filters::default(), true) {
+        tracing::warn!("{warning}");
+    }
+
     store.set_event_max_count(settings.events.max_count);
     let events = Events::new(Arc::clone(&store));
 
@@ -3023,7 +3044,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             budget: settings.budget,
             ..crate::budget::View::default()
         },
+        limits: settings.limits.clone(),
         conditions: settings.conditions.clone(),
+        filters: settings.filters(),
         services: settings.services,
         places: crate::places::shared_named(&settings.places),
         vars: settings.vars.keys().cloned().collect(),
@@ -3189,6 +3212,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         locations.run.path.join(COMMANDS_DIR),
         settings.keep_command_runs,
     );
+    let history = Arc::new(muru_dashboard::History::new());
     let handle = Handle {
         store: Arc::clone(&store),
         events: events.clone(),
@@ -3196,6 +3220,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         info: Arc::clone(&info),
         underway: underway.clone(),
         runs: runs.clone(),
+        history: Arc::clone(&history),
     };
 
     // Issue 1258: the file systems are checked against the warning
@@ -3230,8 +3255,6 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     // The dashboard and gateway (section 10.7), on an internal address,
     // with the history the reconciler records every second for its
     // charts.
-
-    let history = Arc::new(muru_dashboard::History::new());
 
     let pages = match dashboard {
         Some(address) => {
@@ -3369,6 +3392,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         clients,
         app_clients: HashMap::new(),
         enforcement: crate::clients::Enforcement::default(),
+        undefined_classes: crate::clients::UndefinedWatch::default(),
+        undefined_filters: crate::filters::Watch::default(),
+        classes_due: true,
         maintenance: HashMap::new(),
         host_maintenance: HashMap::new(),
         warm_ups: BTreeMap::new(),
@@ -3400,7 +3426,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         listener_proxies: settings.listener_proxies.clone(),
         limits: settings.limits.clone(),
         access_log: settings.access_log.clone(),
-        access_overrides: Vec::new(),
+        request_filters: settings.request_filters.clone(),
         overrides: config.overrides,
         read_at_start,
         sinks,
@@ -3717,7 +3743,6 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.prune_logs();
                 daemon.watch_renames();
                 daemon.remove_old_events();
-                daemon.expire_access_overrides().await;
 
                 let samples = match daemon.edge_samples().await {
                     Ok(samples) => Some(samples),
@@ -3740,6 +3765,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.check_detours().await;
                 daemon.check_clock();
                 daemon.watch_rate_limits(samples.as_deref());
+                daemon.watch_undefined_classes();
             }
         }
 
@@ -4532,16 +4558,6 @@ fn exec_daemon(executable: &Path, arguments: &[std::ffi::OsString]) -> std::io::
     std::process::Command::new(executable)
         .args(arguments)
         .exec()
-}
-
-/// The subject of an event about a change to the access log: its
-/// application, or the logs when it covers every one.
-fn access_subject(change: &muru_edge::access::Override) -> &str {
-    if change.app.is_empty() {
-        "logs"
-    } else {
-        &change.app
-    }
 }
 
 /// The [proxy] table as the snapshot carries it, with the defaults of
@@ -5508,6 +5524,20 @@ impl Daemon {
             return Err(refusal);
         }
 
+        // Section 11.2: what the lists of the node and of what it serves
+        // name, before the reload and after it.
+
+        let filters_were =
+            crate::filters::Filters::on_node(&self.filters_of_file(), &self.store, &[]);
+        let filters = crate::filters::Filters::on_node(&settings.filters(), &self.store, &[]);
+
+        if let Some(circle) = filters.node_circle() {
+            return Err(circle);
+        }
+
+        let filter_notes = filters.notes(&filters_were);
+        let filters = filters.warnings(&filters_were, true);
+
         check_listener_certificates(
             &settings.listener_certificates,
             &self.certs,
@@ -5565,7 +5595,22 @@ impl Daemon {
                 "[[listener]] tls",
                 settings.listener_certificates != self.listener_certificates,
             ),
-            ("[logs] access_log", settings.access_log != self.access_log),
+            (
+                "[logs] access_log",
+                settings.access_log
+                    != muru_edge::access::Node {
+                        no_request_cpu: settings.access_log.no_request_cpu,
+                        ..self.access_log.clone()
+                    },
+            ),
+            (
+                "[metrics] request_cpu",
+                settings.access_log.no_request_cpu != self.access_log.no_request_cpu,
+            ),
+            (
+                "[[request_filter]]",
+                settings.request_filters != self.request_filters,
+            ),
         ] {
             if changed {
                 report.changed(table, "the edge has it");
@@ -5583,6 +5628,7 @@ impl Daemon {
         *self.info.limits.write().expect("limits poisoned") = self.limits.clone();
         *self.info.caps_stated.write().expect("caps poisoned") = settings.caps_stated;
         self.access_log = settings.access_log;
+        self.request_filters = settings.request_filters;
         self.h2c = settings.h2c;
         self.listener_limits = settings.listener_limits;
         self.listener_proxies = settings.listener_proxies;
@@ -5593,7 +5639,25 @@ impl Daemon {
             .write()
             .expect("listener certificates poisoned") = self.listener_certificates.clone();
         self.client_rules = settings.client_rules;
+        let classes_were = self.node_class_names();
         self.clients = clients;
+
+        // Section 4.14 (issues 1424 and 1425): what that did to the
+        // applications, for the answer and the log. The warnings are in
+        // the log as the events of the releases they are about.
+
+        let taking = crate::clients::taking_requests(&self.store, &[]);
+        let mut classes =
+            crate::clients::node_change(&taking, &classes_were, &taking, &self.node_class_names());
+        classes.notes.extend(filter_notes);
+
+        for note in &classes.notes {
+            tracing::info!("{note}");
+        }
+
+        for warning in &filters {
+            tracing::warn!("{warning}");
+        }
 
         if self.file_conditions != settings.conditions {
             self.file_conditions = settings.conditions;
@@ -5616,7 +5680,9 @@ impl Daemon {
         }
 
         let mut defined = self.client_rules.defined();
+        defined.filters = self.filters_of_file();
         defined.budget = self.budget_view(self.budget_usage());
+        defined.limits = self.limits.clone();
         defined.conditions = self.file_conditions.clone();
         defined.services = settings.services;
         defined.places = crate::places::shared_named(&settings.places);
@@ -5971,7 +6037,12 @@ impl Daemon {
             &report.message(),
         );
         let stale = report.waiting();
-        report.outcome().map(|message| Reloaded { message, stale })
+        report.outcome().map(|message| Reloaded {
+            filters,
+            message,
+            stale,
+            classes,
+        })
     }
 
     /// Section 4.2: read the certificates of the applied TLS hosts and of
@@ -7313,6 +7384,51 @@ impl Daemon {
 
         if let Err(error) = self.push_snapshot().await {
             tracing::error!(%error, "pushing the snapshot with the reloaded lists failed");
+        }
+    }
+
+    /// The names of the node's client classes: the daemon's file's and
+    /// the applied files'.
+    fn node_class_names(&self) -> Vec<String> {
+        self.clients
+            .classes_message
+            .iter()
+            .map(|class| class.name.clone())
+            .collect()
+    }
+
+    /// Section 4.14 (issue 1425): a release that takes requests naming a
+    /// client class nothing defines is an event when it begins and when
+    /// it ends. Whatever can change it ends in a snapshot, and it is
+    /// looked at once the change is whole.
+    fn watch_undefined_classes(&mut self) {
+        if !std::mem::take(&mut self.classes_due) {
+            return;
+        }
+
+        let node = self.node_class_names();
+
+        for event in self.undefined_classes.observe(&self.store, &node) {
+            self.events
+                .emit(event.kind, &event.subject, event.level, &event.message);
+        }
+
+        // Section 11.2: and so is a list that names a request filter
+        // nothing defines.
+
+        let filters = crate::filters::Filters::on_node(&self.filters_of_file(), &self.store, &[]);
+
+        for event in self.undefined_filters.observe(&self.store, &filters) {
+            self.events
+                .emit(event.kind, &event.subject, event.level, &event.message);
+        }
+    }
+
+    /// What the daemon's file says of request filters.
+    fn filters_of_file(&self) -> crate::filters::File {
+        crate::filters::File {
+            filters: self.request_filters.clone(),
+            logs: self.access_log.clone(),
         }
     }
 
@@ -9358,13 +9474,6 @@ impl Daemon {
             Command::SetHostMaintenance { host, on, done } => {
                 let _ = done.send(self.set_host_maintenance(&host, on).await);
             }
-            Command::OverrideAccessLog {
-                change,
-                reset,
-                done,
-            } => {
-                let _ = done.send(self.override_access_log(change, reset).await);
-            }
             Command::Drain { app, id, done } => {
                 // Issue 699: a drain is answered once the release's stop has
                 // ended.
@@ -9462,6 +9571,9 @@ impl Daemon {
             }
             Command::Requests { app, limit, done } => {
                 let _ = done.send(self.edge.requests(&app, limit).await);
+            }
+            Command::WatchRequests { request, batches } => {
+                self.edge.watch_requests(request, batches);
             }
             Command::Dashboard { done } => {
                 let _ = done.send(self.dashboard_data().await);
@@ -9627,13 +9739,25 @@ impl Daemon {
                     |worker| format!("worker {worker}"),
                 );
 
+                // Issue 511: which worker, when one was named.
+
+                let data = worker
+                    .as_ref()
+                    .map(|worker| muru_proto::admin::v1::EventData {
+                        group: Some(worker.group.clone()),
+                        worker: Some(worker.index),
+                        ..Default::default()
+                    });
+
                 if op == "attach" {
-                    self.events.emit(
-                        "debug.attached",
-                        &format!("{app}@{id}"),
-                        "warning",
-                        &format!("a debugger session opened in {whom}"),
-                    );
+                    self.events.emit_new(&crate::store::NewEvent {
+                        kind: "debug.attached",
+                        subject: &format!("{app}@{id}"),
+                        level: "warning",
+                        message: &format!("a debugger session opened in {whom}"),
+                        data: data.as_ref(),
+                        happened_unix_ms: None,
+                    });
                 }
 
                 if matches!(op.as_str(), "profile" | "trace" | "memory" | "exec") {
@@ -9657,8 +9781,14 @@ impl Daemon {
                     };
 
                     let level = if op == "exec" { "warning" } else { "info" };
-                    self.events
-                        .emit(&format!("debug.{op}"), &subject, level, &detail);
+                    self.events.emit_new(&crate::store::NewEvent {
+                        kind: &format!("debug.{op}"),
+                        subject: &subject,
+                        level,
+                        message: &detail,
+                        data: data.as_ref(),
+                        happened_unix_ms: None,
+                    });
                 }
 
                 let control = self
@@ -10593,6 +10723,7 @@ impl Daemon {
                 .read()
                 .expect("python logging poisoned")
                 .layered(&spec.logging),
+            switch_interval_us: spec.switch_interval_us,
             max_requests: spec.max_requests,
             max_lifetime: spec.max_lifetime_ms.map(Duration::from_millis),
             max_surge: spec.swap().0,
@@ -10631,6 +10762,7 @@ impl Daemon {
                     concurrency: group.concurrency as usize,
                     timeouts: group.timeouts.resolve(&spec.timeouts),
                     memory: group.memory.clone().unwrap_or_else(|| spec.memory.clone()),
+                    switch_interval_us: group.switch_interval_us.or(spec.switch_interval_us),
                     max_requests: group.max_requests.or(spec.max_requests),
                     max_lifetime: group
                         .max_lifetime_ms
@@ -11705,12 +11837,7 @@ impl Daemon {
     /// Classes whose list cannot be read stay as the last snapshot had
     /// them.
     fn scoped_classes(&mut self) -> HashMap<(String, String), Vec<pb::ClientClass>> {
-        let node: Vec<String> = self
-            .clients
-            .classes_message
-            .iter()
-            .map(|class| class.name.clone())
-            .collect();
+        let node = self.node_class_names();
         let mut messages = HashMap::new();
         let mut read = HashMap::new();
 
@@ -11855,7 +11982,7 @@ impl Daemon {
                     .app(name)
                     .ok()
                     .filter(|app| !app.access_log.is_empty())
-                    .map(|app| app.access_log.choice().to_message());
+                    .map(|app| app.access_log.of_app().to_message());
 
                 // Section 4.6: the limits the release and its rules set
                 // on the requests it serves, and its groups' queues.
@@ -11879,7 +12006,25 @@ impl Daemon {
                     .and_then(|spec| crate::requests::messages(&spec.requests).ok())
                     .unwrap_or_default();
 
+                // Section 11.2: the request filters for its requests
+                // alone, by the level that defines them.
+
+                use muru_common::filters::Level;
+
+                let own = |filters: &[muru_config::RequestFilter], level| {
+                    muru_edge::filters::to_messages(&crate::filters::read(filters, level))
+                };
+
                 apps.push(pb::AppWorkers {
+                    request_filters: self
+                        .store
+                        .app(name)
+                        .map(|app| own(&app.settings.request_filters, Level::Application))
+                        .unwrap_or_default(),
+                    project_request_filters: spec
+                        .as_ref()
+                        .map(|spec| own(&spec.request_filters, Level::Project))
+                        .unwrap_or_default(),
                     preview_secret: secrets
                         .get(&(name.clone(), id.clone()))
                         .cloned()
@@ -12070,7 +12215,7 @@ impl Daemon {
             let limits = muru_config::check_request_caps(host.limits.as_ref())
                 .ok()
                 .and_then(|limits| request_limits_message(&limits));
-            let mut choice = AccessLogSpec::from_host(&host).choice();
+            let mut choice = AccessLogSpec::from_host(&host).of_host();
             choice.format = host
                 .access_log_format
                 .as_deref()
@@ -12260,11 +12405,11 @@ impl Daemon {
             listener_proxies: self.listener_proxies.clone(),
             limits: Some(self.limits.to_message()),
             access_log: Some(self.access_log.to_message()),
-            access_log_overrides: self
-                .access_overrides
-                .iter()
-                .map(muru_edge::access::Override::to_message)
-                .collect(),
+            request_filters: muru_edge::filters::to_messages(&crate::filters::of_node(
+                &self.request_filters,
+                &self.store,
+                &[],
+            )),
             previews: true,
             listener_certificates: self
                 .listener_pairs
@@ -12291,6 +12436,7 @@ impl Daemon {
     /// without it, and a worker that accepts a connection and never
     /// answers is not going to.
     async fn push_snapshot(&mut self) -> Result<(), String> {
+        self.classes_due = true;
         let snapshot = self.build_snapshot();
         let applied = self
             .edge
@@ -16034,88 +16180,6 @@ impl Daemon {
         Ok(self.host_maintenance.get(host).copied())
     }
 
-    /// Section 11.2: put a change to the access log in force, or put the
-    /// changes back (every one, or those for one application), and send
-    /// the edge the result; with neither, only say what is in force.
-    async fn override_access_log(
-        &mut self,
-        change: Option<muru_edge::access::Override>,
-        reset: Option<String>,
-    ) -> Result<(Vec<muru_edge::access::Override>, usize), String> {
-        self.expire_access_overrides().await;
-        let now = std::time::SystemTime::now();
-        let mut reset_count = 0;
-
-        if let Some(app) = reset {
-            let (put_back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.access_overrides)
-                .into_iter()
-                .partition(|change| app.is_empty() || change.app == app);
-            self.access_overrides = kept;
-            reset_count = put_back.len();
-
-            for change in &put_back {
-                self.events.emit(
-                    "access_log.reverted",
-                    access_subject(change),
-                    "notice",
-                    &format!("the change to write {} was put back", change.describe()),
-                );
-            }
-        }
-
-        if let Some(change) = change {
-            let left = change.until.duration_since(now).unwrap_or_default();
-            self.events.emit(
-                "access_log.changed",
-                access_subject(&change),
-                "notice",
-                &format!(
-                    "the access log writes {} for {}",
-                    change.describe(),
-                    muru_edge::access::format_lifetime(left)
-                ),
-            );
-            self.access_overrides.push(change);
-        } else if reset_count == 0 {
-            return Ok((self.access_overrides.clone(), 0));
-        }
-
-        self.push_snapshot().await?;
-        Ok((self.access_overrides.clone(), reset_count))
-    }
-
-    /// Section 11.2: drop the changes to the access log whose period has
-    /// ended, saying so, and send the edge the rest.
-    async fn expire_access_overrides(&mut self) {
-        let now = std::time::SystemTime::now();
-
-        if self
-            .access_overrides
-            .iter()
-            .all(|change| change.in_force(now))
-        {
-            return;
-        }
-
-        let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.access_overrides)
-            .into_iter()
-            .partition(|change| change.in_force(now));
-        self.access_overrides = kept;
-
-        for change in &ended {
-            self.events.emit(
-                "access_log.reverted",
-                access_subject(change),
-                "notice",
-                &format!("the change to write {} ended", change.describe()),
-            );
-        }
-
-        if let Err(error) = self.push_snapshot().await {
-            tracing::warn!(%error, "the edge did not take the access log back");
-        }
-    }
-
     /// The autoscaler's state for each group of a running release.
     fn scale_status(&self, app: &str, id: &str) -> Result<Vec<(String, ScaleStatus)>, String> {
         let now = Instant::now();
@@ -17246,6 +17310,7 @@ impl Daemon {
                 message,
                 group,
                 reason,
+                data,
                 time_unix_ms,
                 number,
                 ..
@@ -17273,6 +17338,7 @@ impl Daemon {
                             kind: &kind,
                             level,
                             message: &message,
+                            data: data.as_deref(),
                             happened_unix_ms: time_unix_ms,
                         });
 
@@ -17288,13 +17354,14 @@ impl Daemon {
                         recorded.unwrap_or(false)
                     }
                     None => {
-                        self.events.emit_at(
-                            &kind,
-                            &format!("{app}@{id}"),
+                        self.events.emit_new(&crate::store::NewEvent {
+                            kind: &kind,
+                            subject: &format!("{app}@{id}"),
                             level,
-                            &message,
-                            time_unix_ms,
-                        );
+                            message: &message,
+                            data: data.as_deref(),
+                            happened_unix_ms: time_unix_ms,
+                        });
                         true
                     }
                 };
@@ -18657,7 +18724,7 @@ fn clock_event(
 /// Section 7.3: a diagnosis as words for an event or a status line.
 /// The applications a route sends requests to: the application, or a
 /// static route's fallback.
-fn route_apps(route: &muru_config::Route) -> Vec<&str> {
+pub(crate) fn route_apps(route: &muru_config::Route) -> Vec<&str> {
     let mut apps = Vec::new();
 
     if !route.app.is_empty() {

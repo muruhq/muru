@@ -28,12 +28,12 @@ reload = true                   # the default in development mode
 reload_dirs = ["shop", "templates"]
 reload_include = ["**/*.html"]
 reload_exclude = ["**/*.py"]
-access_log = "errors"           # on (the default), errors or off
+access_log = ["errors", "slow"] # the request filters whose requests are written
 access_log_file = "errors.jsonl" # JSON lines in place of the terminal
-access_log_exclude = ["/static/*"]
-slow = "500ms"
+access_log_exclude = ["path:/static"]
 dashboard = "127.0.0.1:8082"    # or "off"
 compression = false
+request_cpu = false             # do not measure the CPU time of requests
 toolbar = true                  # the debug toolbar on HTML pages
 tracing = true                  # tracing with wrapture, for runs alone
 import_report = true            # the import report of each load, for runs alone
@@ -47,6 +47,7 @@ data_dir = "/srv/shop-dev"      # the data directory, kept between runs
 In a `muru.toml` the same keys go in a `[run]` table at the top level.
 Each key is a flag of `muructl run`, named in snake case and taking the
 same values; `compression = false` stands for `--no-compression`,
+`request_cpu = false` stands for `--no-request-cpu`,
 `--no-toolbar` turns a table's `toolbar = true` off for one run,
 `--no-tracing` turns a table's `tracing` off for one run,
 `--no-import-report` turns a table's `import_report = true` off for one run,
@@ -57,7 +58,7 @@ the table above, `muructl run` on its own is the whole command in place
 of:
 
 ```
-muructl run shop.wsgi:application --https --host shop.localhost --port 9000 --reload-include '**/*.html' --access-log errors
+muructl run shop.wsgi:application --https --host shop.localhost --port 9000 --reload-include '**/*.html' --access-log errors,slow
 ```
 
 A key belongs in the table when it describes how this checkout serves
@@ -146,9 +147,12 @@ which takes the place of the project's, a [`[places]`](#named-places)
 table, a [`[vars]`](#named-values) table,
 [`[[static]]`](static-files.md#one-machines-entries) entries, each in
 place of the project's static entry with the same path prefix or added
-to them, and [`[[client_class]]`](client-classes.md#under-muructl-run)
+to them, [`[[client_class]]`](client-classes.md#under-muructl-run)
 rules, each in place of the project's client class of the same name or
-added before them. Any other key is refused with a
+added before them, and
+[`[[request_filter]]`](request-filters.md#where-filters-are-defined)
+tables, each in place of the project's request filter of the same name or
+added to them. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the

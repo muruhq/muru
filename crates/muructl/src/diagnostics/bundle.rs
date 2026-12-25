@@ -460,30 +460,8 @@ impl<W: Write> Bundle<'_, W> {
             }
         }
 
-        // What only the running daemon knows: the changes to the access
-        // log in force, and the routing snapshot the edge routes by,
-        // which an access log record names.
-
-        let path = format!("{config}/access-log-overrides.json");
-
-        if self.asks(&path) {
-            let asked = match &mut self.installation.live {
-                Some(live) => within(live.client.override_access_log(
-                    pb::OverrideAccessLogRequest {
-                        mode: String::new(),
-                        app: String::new(),
-                        paths: Vec::new(),
-                        duration_ms: 0,
-                        reset: false,
-                    },
-                ))
-                .await
-                .map(|answer| answer.overrides),
-                None => Err(NOTHING_RUNS.to_owned()),
-            };
-
-            self.put(&path, asked)?;
-        }
+        // What only the running daemon knows: the routing snapshot the
+        // edge routes by, which an access log record names.
 
         let path = format!("{config}/routing-snapshot.json");
 
@@ -894,6 +872,7 @@ impl<W: Write> Bundle<'_, W> {
                     within(running.client.list_requests(pb::ListRequestsRequest {
                         app: self.target.app.clone(),
                         limit: LISTED,
+                        detail: false,
                     }))
                     .await
                 }
@@ -911,6 +890,7 @@ impl<W: Write> Bundle<'_, W> {
                     within(running.client.list_web_sockets(pb::ListWebSocketsRequest {
                         app: self.target.app.clone(),
                         limit: LISTED,
+                        detail: false,
                     }))
                     .await
                 }
@@ -990,14 +970,27 @@ impl<W: Write> Bundle<'_, W> {
             }
         }
 
-        // The charts' history is the dashboard's own, which the daemon's
-        // gives only to a session.
+        // The history of the window (issue 560): its seconds when the
+        // window is within the hour kept at one second, else its
+        // minutes.
 
-        self.archive.missing(
-            &format!("{figures}/history.json"),
-            "the history the dashboard's charts draw is kept in memory, and the admin socket \
-             does not offer it",
-        );
+        let path = format!("{figures}/history.json");
+
+        if self.asks(&path) {
+            let hour = self.window.until_unix_ms - self.window.since_unix_ms <= 3_600_000;
+            let request = pb::GetHistoryRequest {
+                range: if hour { "1h" } else { "24h" }.to_owned(),
+                after_unix_s: self.window.since_unix_ms.saturating_sub(1) / 1000,
+            };
+
+            let asked = match &mut self.installation.live {
+                Some(live) => within(live.client.get_history(request)).await,
+                None => Err(NOTHING_RUNS.to_owned()),
+            };
+
+            self.put(&path, asked)?;
+        }
+
         Ok(())
     }
 

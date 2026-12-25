@@ -237,11 +237,11 @@ mod tests {
         assert_eq!(generation.waited.load(Ordering::Relaxed), 3);
         assert_eq!(
             generation.idle_pauses.cumulative(),
-            "[1,2,2,2,2,2,2,2,2,2,2]"
+            "[1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2]"
         );
         assert_eq!(
             generation.busy_pauses.cumulative(),
-            "[0,0,0,0,0,1,1,1,1,1,1]"
+            "[0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1]"
         );
 
         let report = report_field();

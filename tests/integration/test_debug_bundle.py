@@ -262,7 +262,6 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
         ]
         daemon_file = found["config/daemon.toml"].decode()
         assert "[overlay_webhook]" in daemon_file and 'secret = "***"' in daemon_file
-        assert json.loads(found["config/access-log-overrides.json"]) == []
         assert json.loads(found["config/routing-snapshot.json"])["version"] >= 1
         setups = json.loads(found["config/logging-setup.json"])
         assert len(setups["shop@r1"]["workers"]) == 2
@@ -295,10 +294,6 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
             "config/routing-snapshots": (
                 "only the routing snapshot in force is kept, not those before it: the events "
                 "in changes.jsonl say what changed, and when"
-            ),
-            "figures/history.json": (
-                "the history the dashboard's charts draw is kept in memory, and the admin "
-                "socket does not offer it"
             ),
         }
 
@@ -333,6 +328,16 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
         assert [child["role"] for child in host["children"]] == ["relay", "worker", "worker"]
         assert b"muru_requests_total" in found["figures/metrics.txt"]
         assert json.loads(found["figures/scaling/shop@r1.json"])["groups"][0]["group"] == "default"
+
+        # The history of the window, its seconds for a window within the
+        # hour, each value of a point under its name.
+
+        history = json.loads(found["figures/history.json"])
+        assert (history["range"], history["step_s"]) == ("1h", 1), history
+
+        for point in history["points"]:
+            assert point["unix_s"] > 0 and point["workers"] == 2, point
+            assert "requests_per_second" in point and "handler_ms" in point["phases"], point
 
         # The machine, what the release's environment holds, and what its
         # workers have loaded, with the release's variables masked as
@@ -478,10 +483,10 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
     missing = {part["path"]: part["why"] for part in manifest["parts"] if not part["collected"]}
 
     for path in (
-        "config/access-log-overrides.json",
         "config/routing-snapshot.json",
         "live",
         "figures/metrics.txt",
+        "figures/history.json",
     ):
         assert missing[path] == "nothing is running to ask", path
 
@@ -635,6 +640,7 @@ def test_bundle_of_a_development_run_and_of_a_serve(tmp_path: Path) -> None:
         assert "host/plain-wsgi@r1/inspect.json" in found
         assert found["host/plain-wsgi@r1/packages.txt"]
         assert b"muru_requests_total" in found["figures/metrics.txt"]
+        assert json.loads(found["figures/history.json"])["range"] == "1h"
         assert not any(path.startswith("figures/scaling/") for path in found)
 
         # A run has no state store: its settings are what deployment show
@@ -666,6 +672,7 @@ def test_bundle_of_a_development_run_and_of_a_serve(tmp_path: Path) -> None:
             "logs/access.log",
             "live/plain-wsgi@r1/stacks-3.json",
             "figures/metrics.txt",
+            "figures/history.json",
         ):
             assert re.search(
                 rf"^  {re.escape(path)} +asked for when the bundle is made$", listed, re.M

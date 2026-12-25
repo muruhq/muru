@@ -263,7 +263,7 @@ environment variable:
 ```toml
 [tool.muru.serve]
 processes = 4
-access_log_exclude = ["/static/*"]
+access_log_exclude = ["path:/static"]
 ```
 
 ```
@@ -296,7 +296,7 @@ threads = 4                             # default
 
 [serve]
 listen = "0.0.0.0:8080"                 # default
-access_log_exclude = ["/static/*"]      # [tool.muru.serve] in /app/pyproject.toml
+access_log_exclude = ["path:/static"]   # [tool.muru.serve] in /app/pyproject.toml
 ...
 
 # The interpreter is Python 3.13.2 (cp313) at /app/.venv/bin/python (from the image's /app/.venv).
@@ -335,7 +335,7 @@ processes = 4                           # [serve] in /etc/shop/serve.toml
 ```
 
 The `[run]` table is `muructl run`'s and is not read here, so a setting
-both commands have, such as `access_log` or `slow`, is set again under
+both commands have, such as `access_log` or `timestamps`, is set again under
 `[serve]`.
 
 ### A clean environment
@@ -466,6 +466,7 @@ The file is read only when the flag or the variable names it, over
 | `[places]`, `[vars]` | Where the project's [named places](places.md) are and what its [named values](environment.md#named-values) are, by name, over `[tool.muru.serve.places]` and `[tool.muru.serve.vars]`. A place may be an absolute path |
 | `[[static]]` | Static entries with every key of [`[[tool.muru.static]]`](static-files.md), each in place of the project's entry with the same path prefix, or added. A `dir` may be an absolute path |
 | `[[client_class]]` | [Client classes](client-classes.md#under-muructl-serve), tried before the project's own, each in place of a class of the same name below it. Those of the serve file come before those of `muru.serve.toml`. A list file is taken from the directory of the file that names it and read again when it changes |
+| `[[request_filter]]` | [Request filters](request-filters.md#where-filters-are-defined), which `access_log` and `access_log_exclude` can name. One of the serve file takes the place of one of its name in `muru.serve.toml` |
 | `[[instrumentation]]` | [Instrumentation modules](instrumentation.md), which come before the project's |
 | `tracing`, `lazy_imports`, `import_report` | Each in place of the project's |
 
@@ -506,8 +507,8 @@ caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIM
 | `--processes N` | 1 | worker processes in the default group; see [container limits](#container-limits) |
 | `--threads N` | 4 | threads per WSGI worker |
 | `--python PATH` | as above | the interpreter; no key in the serve table |
-| `--access-log WHAT` | `on` | `on`, `errors` (4xx and 5xx responses and requests slower than `--slow`) or `off` |
-| `--access-log-exclude PATTERN` | | paths left out of the access log, repeatable |
+| `--access-log FILTERS` | `all` | which requests the access log writes, as a list of [request filters](request-filters.md) such as `errors,slow`, or `none` |
+| `--access-log-exclude FILTERS` | | the request filters whose requests it leaves out, such as `path:/healthz`, repeatable |
 | `--access-log-query WHAT` | `keep` | what the access log keeps of each [query string](logging.md#the-query-string): `keep`, `mask` or `drop` |
 | `--log-format FORMAT` | `text` | `text`, or `json` for a log collector |
 | `--timestamps` | off | the full UTC time in front of every line |
@@ -524,8 +525,8 @@ caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIM
 `--interface`, `--factory`, `--sync-threads`, `--concurrency`,
 `--preload`, `--hooks`, `--max-requests`,
 `--max-lifetime`, `--max-surge`, `--max-unavailable`, `--memory`, the
-connection limits, `--static` and `--no-compression` work as they do
-for [`muructl run`](run-settings.md).
+connection limits, `--static`, `--no-compression` and
+`--no-request-cpu` work as they do for [`muructl run`](run-settings.md).
 
 ## The application's name
 

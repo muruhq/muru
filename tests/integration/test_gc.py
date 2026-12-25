@@ -195,5 +195,5 @@ def test_the_callback_reports_what_it_timed() -> None:
     assert entry["collections"] == before.get(generation(), 0) + 1
     assert entry["ns"] > 0
     assert entry["busy"] == 0, "nothing is served in a test process"
-    assert len(entry["idle_hist"]) == 11 and entry["idle_hist"][-1] >= 1
+    assert len(entry["idle_hist"]) == 16 and entry["idle_hist"][-1] >= 1
     assert sys.version_info >= (3, 11)

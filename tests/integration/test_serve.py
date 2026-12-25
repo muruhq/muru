@@ -91,7 +91,14 @@ def start(
     """Start muructl serve; `short` starts it as `muructl serve` alone, as a
     container's command line does, with every setting in its variable,
     `wrap` runs its command line through another, which execs it, and
-    `cwd` is the directory it is started in."""
+    `cwd` is the directory it is started in, the test's own when none is
+    given.
+
+    A command that names no instance reaches a serve of the project of
+    its directory, or one started from there, wherever the serve's run
+    directory is. So a serve is not of the fixtures' directory, nor
+    started from the checkout, where another run of the tests at the same
+    time would find it (issue 1430)."""
 
     muructl = support.muructl_path()
     if muructl is None:
@@ -107,7 +114,7 @@ def start(
     # The test's own flags stand in for these defaults.
 
     defaults = {
-        "--chdir": str(support.FIXTURES),
+        "--chdir": str(support.fixtures_copy()),
         "--listen": f"127.0.0.1:{port}",
         "--admin-listen": f"127.0.0.1:{admin_port}",
         "--run-dir": str(run_dir),
@@ -141,7 +148,7 @@ def start(
         stderr=subprocess.PIPE,
         text=True,
         env=variables,
-        cwd=cwd,
+        cwd=cwd or tmp_path,
     )
     serve = Serve(process, port, admin_port, run_dir)
 
@@ -482,13 +489,15 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     config = project / "muru.toml"
     config.write_text(
         "entrypoint = 'plain_wsgi:application'\nsync_threads = 2\n"
-        "\n[serve]\naccess_log = 'errors'\nthreads = 3\nslow = '2s'\ntimeout = ['hard=30s']\n"
+        "\n[serve]\naccess_log = 'errors'\nthreads = 3\nmax_connections = 90\n"
+        "timeout = ['hard=30s']\n"
         "\n[[serve.static]]\npath = '/docs/'\ndir = 'docs'\n"
         "\n[run]\nport = 9\n"
     )
     mounted = tmp_path / "mounted.toml"
     mounted.write_text(
-        "import_report = false\n\n[serve]\nslow = '3s'\nmin_ready = 1\ntimeout = ['start=20s']\n"
+        "import_report = false\n\n[serve]\nmax_connections = 80\nmin_ready = 1\n"
+        "timeout = ['start=20s']\n"
         "\n[serve.limits]\nmax_body_size = '50MB'\nrequest_deadline = '90s'\n"
         f"\n[[static]]\npath = '/assets/'\ndir = '{tmp_path}'\n"
     )
@@ -520,7 +529,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     assert source("threads") == "MURU_SERVE_THREADS"
     assert source("processes") == "command line"
     assert source("access_log") == f"[serve] in {config}"
-    assert source("slow") == f"[serve] in {mounted}"
+    assert source("max_connections") == f"[serve] in {mounted}"
     assert source("min_ready") == f"[serve] in {mounted}"
     assert source("timeout") == (
         f"[serve] in {config}, [serve] in {mounted}, [serve.limits] in {mounted}"
@@ -550,7 +559,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
         f"request_deadline 90s ([serve.limits] in {mounted})"
     ) in output, output
 
-    config.write_text(config.read_text().replace("slow = '2s'", "max_body_size = '1MB'"))
+    config.write_text(config.read_text().replace("max_connections = 90", "max_body_size = '1MB'"))
     refused = subprocess.run(
         [str(support.muructl_path()), "serve", "--chdir", str(project), "--print-config"],
         capture_output=True,
@@ -588,7 +597,7 @@ def test_the_file_config_names_is_read_over_the_projects_settings(tmp_path: Path
         "\n[[tool.muru.static]]\npath = '/kept'\ndir = 'public'\n"
         "\n[tool.muru.commands.where]\n"
         "run = ['python', '-c', 'import os; print(os.environ[\"WHERE\"])']\n"
-        "\n[tool.muru.serve]\naccess_log = 'off'\n"
+        "\n[tool.muru.serve]\naccess_log = 'none'\n"
     )
     mounted = tmp_path / "mounted"
     mounted.mkdir()

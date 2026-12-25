@@ -250,9 +250,9 @@ fn other_tables_note(tables: &[String], source: Option<&std::path::Path>) -> Vec
 }
 
 /// The keys of the run table a detour does not use, and never refuses
-/// (section 13.12): its listener, its certificate, its hosts and its
-/// compression, which the daemon's edge has instead.
-pub const NOT_USED_BY_A_DETOUR: [&str; 8] = [
+/// (section 13.12): its listener, its certificate, its hosts, its
+/// compression and what is measured, which the daemon's edge has instead.
+pub const NOT_USED_BY_A_DETOUR: [&str; 9] = [
     "port",
     "https",
     "https_only",
@@ -261,6 +261,7 @@ pub const NOT_USED_BY_A_DETOUR: [&str; 8] = [
     "tls_key",
     "hosts",
     "compression",
+    "request_cpu",
 ];
 
 /// `muructl detour run --print-config`: the run's settings as `muructl
@@ -488,6 +489,14 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         ));
     }
 
+    if let Some(us) = resolved.switch_interval_us {
+        top.push(Row::new(
+            "switch_interval",
+            muru_config::format_switch_interval(us),
+            app(args.switch_interval.is_some(), "switch_interval"),
+        ));
+    }
+
     if let Some(lifetime) = resolved.max_lifetime {
         top.push(Row::new(
             "max_lifetime",
@@ -648,7 +657,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
 
     rows.push(Row::new(
         "access_log",
-        &serving.access_log,
+        muru_config::FilterNames::from(serving.access_log.clone()),
         run(args.access_log.is_some(), "access_log"),
     ));
 
@@ -674,12 +683,6 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         run(args.access_log_query.is_some(), "access_log_query"),
     ));
 
-    rows.push(Row::new(
-        "slow",
-        muru_config::format_duration(serving.slow),
-        run(args.slow.is_some(), "slow"),
-    ));
-
     if let Some(dashboard) = &serving.dashboard {
         rows.push(Row::new(
             "dashboard",
@@ -692,6 +695,11 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         "compression",
         serving.compression,
         run(args.no_compression, "compression"),
+    ));
+    rows.push(Row::new(
+        "request_cpu",
+        serving.request_cpu,
+        run(args.no_request_cpu, "request_cpu"),
     ));
     rows.push(Row::new(
         "toolbar",
@@ -736,6 +744,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     trailer.extend(request_notes(resolved));
     trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(resolved.filters.notes(&resolved.serving));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, false));
     trailer.extend(place_notes(resolved));
@@ -1154,6 +1163,14 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
         top.push(Row::new("max_requests", requests, app("max_requests")));
     }
 
+    if let Some(us) = resolved.switch_interval_us {
+        top.push(Row::new(
+            "switch_interval",
+            muru_config::format_switch_interval(us),
+            app("switch_interval"),
+        ));
+    }
+
     if let Some(lifetime) = resolved.max_lifetime {
         top.push(Row::new(
             "max_lifetime",
@@ -1198,6 +1215,7 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
     trailer.extend(request_notes(resolved));
     trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(resolved.filters.notes(&resolved.serving));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, true));
     trailer.extend(place_notes(resolved));

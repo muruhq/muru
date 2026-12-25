@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use muru_proto::edge::v1 as pb;
 
-use crate::access::{ClientTimes, Phases, Record, Waits};
+use crate::access::{AccessLog, ClientTimes, Phases, Record, Waits};
 use crate::routing::Routing;
 
 /// One sample: a metric name, its labels in order, and its value.
@@ -196,6 +196,12 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_request_cpu_seconds",
+        kind: Kind::Histogram,
+        help: "The CPU time, user and system, each finished request used on its application thread until the end of its response, with buckets from 1 microsecond.",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_request_wait_seconds",
         kind: Kind::Histogram,
         help: "How long each request a worker served waited in all: for a worker (queue), for a thread, for the GIL and for the event loop, with buckets from 1 microsecond.",
@@ -307,6 +313,18 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_queue_depth",
         kind: Kind::Gauge,
         help: "Requests waiting for a worker slot.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_queue_waiting_seconds_total",
+        kind: Kind::Counter,
+        help: "Time requests have spent waiting for a worker slot, added up over the requests as it passes, by the side they wait for: threads, or the event loop.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_request_oldest_seconds",
+        kind: Kind::Gauge,
+        help: "The age of the oldest request in flight, by state: queued for a worker slot, or running. An open WebSocket is not among them. 0 when there is none.",
         modes: Modes::All,
     },
     Family {
@@ -427,6 +445,18 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_worker_cpu_seconds_total",
         kind: Kind::Counter,
         help: "CPU time a worker has used, user and system, as it last reported.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_worker_threads_held_seconds_total",
+        kind: Kind::Counter,
+        help: "Time requests have held a worker's application threads, added up over the threads as it passes, as it last reported.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_worker_request_cpu_seconds_total",
+        kind: Kind::Counter,
+        help: "CPU time requests have used on a worker's application threads, user and system, as it last reported.",
         modes: Modes::All,
     },
     Family {
@@ -706,7 +736,7 @@ pub const LIVE_WORKER_SLOTS: &str = "live_worker_slots";
 
 /// The histogram buckets in seconds, each with the `le` label it is
 /// written with; the +Inf bucket is implied.
-const BUCKETS: [(f64, &str); 13] = [
+const BUCKETS: [(f64, &str); 17] = [
     (0.001, "0.001"),
     (0.0025, "0.0025"),
     (0.005, "0.005"),
@@ -720,12 +750,15 @@ const BUCKETS: [(f64, &str); 13] = [
     (2.5, "2.5"),
     (5.0, "5"),
     (10.0, "10"),
+    (30.0, "30"),
+    (60.0, "60"),
+    (120.0, "120"),
+    (300.0, "300"),
 ];
 
-/// The buckets of the histograms of a request's phases, in seconds, with
-/// their `le` labels: those of `BUCKETS` with six below a millisecond
-/// before them, since the time the edge and the link take of a request
-/// is tens of microseconds.
+/// The buckets of the histograms of the client's part of a request and of
+/// opening a connection, in seconds, with their `le` labels: those of
+/// `BUCKETS` to 10 seconds, with six below a millisecond before them.
 const FINE_BUCKETS: [(f64, &str); 19] = [
     (0.00001, "0.00001"),
     (0.000025, "0.000025"),
@@ -748,8 +781,8 @@ const FINE_BUCKETS: [(f64, &str); 19] = [
     (10.0, "10"),
 ];
 
-/// The buckets of the histograms of a request's phases and of what it
-/// waited for, in seconds, with their `le` labels: those of
+/// The buckets of the histograms of what a request waited for where its
+/// worker measures a wait, in seconds, with their `le` labels: those of
 /// `FINE_BUCKETS` with two below them, since most requests of a worker
 /// that is not held up wait a few microseconds or none, and a bucket
 /// from 10 microseconds would say nothing of them.
@@ -775,6 +808,38 @@ const FINEST_BUCKETS: [(f64, &str); 21] = [
     (2.5, "2.5"),
     (5.0, "5"),
     (10.0, "10"),
+];
+
+/// The buckets of the histograms of a request's phases, of all it waited
+/// and of its CPU time: those of `FINEST_BUCKETS`, and above them those of
+/// `BUCKETS`, since any of the three may take minutes and the phases are
+/// to agree with the request's duration (issue 1455).
+const PHASE_BUCKETS: [(f64, &str); 25] = [
+    (0.000001, "0.000001"),
+    (0.000005, "0.000005"),
+    (0.00001, "0.00001"),
+    (0.000025, "0.000025"),
+    (0.00005, "0.00005"),
+    (0.0001, "0.0001"),
+    (0.00025, "0.00025"),
+    (0.0005, "0.0005"),
+    (0.001, "0.001"),
+    (0.0025, "0.0025"),
+    (0.005, "0.005"),
+    (0.01, "0.01"),
+    (0.025, "0.025"),
+    (0.05, "0.05"),
+    (0.1, "0.1"),
+    (0.25, "0.25"),
+    (0.5, "0.5"),
+    (1.0, "1"),
+    (2.5, "2.5"),
+    (5.0, "5"),
+    (10.0, "10"),
+    (30.0, "30"),
+    (60.0, "60"),
+    (120.0, "120"),
+    (300.0, "300"),
 ];
 
 /// The largest bound of the request duration histograms, in seconds:
@@ -951,7 +1016,7 @@ struct PhaseTimes([Histogram; Phases::NAMES.len()]);
 
 impl Default for PhaseTimes {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| Histogram::with(&FINEST_BUCKETS)))
+        Self(std::array::from_fn(|_| Histogram::with(&PHASE_BUCKETS)))
     }
 }
 
@@ -967,8 +1032,8 @@ struct Waited {
 impl Default for Waited {
     fn default() -> Self {
         Self {
-            queue: Histogram::with(&FINEST_BUCKETS),
-            all: Histogram::with(&FINEST_BUCKETS),
+            queue: Histogram::with(&PHASE_BUCKETS),
+            all: Histogram::with(&PHASE_BUCKETS),
         }
     }
 }
@@ -1054,6 +1119,9 @@ struct Inner {
     phases: BTreeMap<DurationKey, PhaseTimes>,
     /// What the requests waited for, by group.
     waits: BTreeMap<DurationKey, WaitTimes>,
+    /// The CPU time the requests used on application threads, by group;
+    /// a group none of whose requests was on one has none.
+    cpu: BTreeMap<DurationKey, Histogram>,
     /// What the requests a worker served waited before it and in all,
     /// by group.
     waited: BTreeMap<DurationKey, Waited>,
@@ -1219,6 +1287,14 @@ impl Metrics {
                 .entry(by_group.clone())
                 .or_default()
                 .observe(&record.waits);
+        }
+
+        if let Some(cpu) = record.cpu {
+            inner
+                .cpu
+                .entry(by_group.clone())
+                .or_insert_with(|| Histogram::with(&PHASE_BUCKETS))
+                .observe(cpu);
         }
 
         if record.client_times != ClientTimes::default() {
@@ -1401,6 +1477,10 @@ impl Metrics {
                     histogram.samples(name, &key.labels(), &mut samples);
                 }
             }
+        }
+
+        for (key, histogram) in &inner.cpu {
+            histogram.samples("muru_request_cpu_seconds", &key.labels(), &mut samples);
         }
 
         for (key, waited) in &inner.waited {
@@ -1603,21 +1683,23 @@ pub fn module_samples(
 /// bounds (section 7.3), as the samples of a Prometheus histogram:
 /// `counts` holds the count at or below each bound and then the count of
 /// all, and `sum_us` the sum of the observations in microseconds. Counts
-/// of another shape, or without an observation, give no samples.
+/// over the earlier bounds are given with those; of any other shape, or
+/// without an observation, they give no samples.
 pub fn signal_histogram(
     name: &str,
     labels: &[(&str, &str)],
     counts: &[u64],
     sum_us: u64,
 ) -> Vec<Sample> {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
     let mut samples = Vec::new();
 
-    let Some(&total) = counts.last() else {
+    let (Some(&total), Some(bounds)) =
+        (counts.last(), muru_proto::worker::v1::signal_bounds(counts))
+    else {
         return samples;
     };
 
-    if counts.len() != bounds.len() + 1 || total == 0 {
+    if total == 0 {
         return samples;
     }
 
@@ -1802,6 +1884,224 @@ impl Connects {
     }
 }
 
+/// The time requests have waited for a slot of one group's workers, by
+/// the side they waited for, added up over the requests as it passes.
+#[derive(Debug, Default)]
+pub struct QueueTally {
+    sides: Mutex<BTreeMap<&'static str, Queue>>,
+}
+
+/// The requests that wait for one side now, and what all have waited
+/// until `since`.
+#[derive(Debug, Default)]
+struct Queue {
+    waited: Duration,
+    waiting: u32,
+    since: Option<Instant>,
+}
+
+impl Queue {
+    /// What the requests have waited by `now`, those that wait still
+    /// included.
+    fn by(&self, now: Instant) -> Duration {
+        let since = self.since.unwrap_or(now);
+        self.waited + now.saturating_duration_since(since) * self.waiting
+    }
+
+    /// As many requests as `waiting` wait from `now` on.
+    fn change(&mut self, now: Instant, waiting: u32) {
+        self.waited = self.by(now);
+        self.since = Some(now);
+        self.waiting = waiting;
+    }
+}
+
+impl QueueTally {
+    fn sides(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, Queue>> {
+        self.sides.lock().expect("queue poisoned")
+    }
+
+    /// The group's workers have this side, so it has a series though no
+    /// request has waited for it.
+    pub fn has(&self, side: &'static str) {
+        self.sides().entry(side).or_default();
+    }
+
+    /// The side a request for a group with no workers waits for, which
+    /// is known when those it had before had one side. Empty otherwise.
+    pub fn only_side(&self) -> &'static str {
+        let sides = self.sides();
+        let mut known = sides.keys().filter(|side| !side.is_empty());
+
+        match (known.next(), known.next()) {
+            (Some(side), None) => side,
+            _ => "",
+        }
+    }
+
+    /// A request waits for the side from now until what is returned is
+    /// dropped.
+    pub fn wait(self: &Arc<Self>, side: &'static str) -> Queued {
+        let now = Instant::now();
+        let mut sides = self.sides();
+        let queue = sides.entry(side).or_default();
+        queue.change(now, queue.waiting + 1);
+
+        Queued {
+            tally: Arc::clone(self),
+            side,
+        }
+    }
+
+    /// How many requests wait for the side now, and how long all that
+    /// have waited for it did.
+    #[cfg(test)]
+    pub fn counted(&self, side: &'static str) -> (u32, Duration) {
+        self.sides()
+            .get(side)
+            .map(|queue| (queue.waiting, queue.by(Instant::now())))
+            .unwrap_or_default()
+    }
+
+    /// `muru_queue_waiting_seconds_total` for each side.
+    fn samples(&self, labels: &[(String, String)], into: &mut Vec<Sample>) {
+        let now = Instant::now();
+
+        for (side, queue) in self.sides().iter() {
+            let mut with_side = labels.to_vec();
+            with_side.push(("side".to_owned(), (*side).to_owned()));
+            into.push(Sample {
+                name: "muru_queue_waiting_seconds_total".to_owned(),
+                labels: with_side,
+                value: queue.by(now).as_secs_f64(),
+            });
+        }
+    }
+}
+
+/// A request's wait for a slot, counted in its group's tally until this
+/// is dropped.
+#[derive(Debug)]
+pub struct Queued {
+    tally: Arc<QueueTally>,
+    side: &'static str,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let mut sides = self.tally.sides();
+
+        if let Some(queue) = sides.get_mut(self.side) {
+            queue.change(now, queue.waiting.saturating_sub(1));
+        }
+    }
+}
+
+/// Section 11.1: the waits for a slot, by group, kept here for the
+/// reason `CONNECTS` is.
+pub static QUEUES: Queues = Queues {
+    groups: Mutex::new(BTreeMap::new()),
+};
+
+/// Each group's tally of the waits for a slot of its workers.
+pub struct Queues {
+    groups: Mutex<BTreeMap<GroupKey, Arc<QueueTally>>>,
+}
+
+impl Queues {
+    /// The tally of a group, made the first time it is asked for.
+    pub fn tally(&self, app: &str, release: &str, group: &str) -> Arc<QueueTally> {
+        let key = (app.to_owned(), release.to_owned(), group.to_owned());
+        Arc::clone(
+            self.groups
+                .lock()
+                .expect("queues poisoned")
+                .entry(key)
+                .or_default(),
+        )
+    }
+
+    /// `muru_queue_waiting_seconds_total` for every group there has
+    /// been.
+    fn samples(&self) -> Vec<Sample> {
+        let groups = self.groups.lock().expect("queues poisoned");
+        let mut samples = Vec::new();
+
+        for ((app, release, group), tally) in groups.iter() {
+            let labels = [
+                ("app".to_owned(), app.clone()),
+                ("release".to_owned(), release.clone()),
+                ("group".to_owned(), group.clone()),
+            ];
+            tally.samples(&labels, &mut samples);
+        }
+
+        samples
+    }
+}
+
+/// Where the pool of a group counts what it does (section 11.1); nowhere
+/// for a pool that is no named group's.
+#[derive(Debug, Clone, Default)]
+pub struct GroupTallies {
+    /// The connections it opens to its workers.
+    pub connects: Option<Arc<ConnectTally>>,
+    /// The waits for a slot of them.
+    pub queue: Option<Arc<QueueTally>>,
+}
+
+impl GroupTallies {
+    /// Those of a group, which live as long as the edge.
+    pub fn of(app: &str, release: &str, group: &str) -> Self {
+        Self {
+            connects: Some(CONNECTS.tally(app, release, group)),
+            queue: Some(QUEUES.tally(app, release, group)),
+        }
+    }
+}
+
+/// `muru_request_oldest_seconds` for each group of the routing, and for
+/// each other that has a request in flight, as a release does that no
+/// longer takes new ones.
+fn oldest_samples(log: &AccessLog, routing: &Routing) -> Vec<Sample> {
+    let mut oldest = log.oldest();
+
+    for pools in routing.app_pools() {
+        let (app, release) = pools.labels();
+
+        let groups = if pools.server().is_some() {
+            vec![crate::upstream::GROUP.to_owned()]
+        } else {
+            pools.pools().into_iter().map(|(group, _)| group).collect()
+        };
+
+        for group in groups {
+            oldest
+                .entry((app.to_owned(), release.to_owned(), group))
+                .or_default();
+        }
+    }
+
+    oldest
+        .iter()
+        .flat_map(|((app, release, group), oldest)| {
+            [("queued", oldest.queued), ("running", oldest.running)].map(|(state, age)| {
+                Sample::new(
+                    "muru_request_oldest_seconds",
+                    &[
+                        ("app", app.as_str()),
+                        ("release", release.as_str()),
+                        ("group", group.as_str()),
+                        ("state", state),
+                    ],
+                    age.as_secs_f64(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// How many seconds of samples `muru_capacity_utilization` averages.
 const UTILIZATION_WINDOW: usize = 30;
 
@@ -1909,6 +2209,7 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     let mut samples = UTILIZATION.samples();
     samples.extend(crate::health::HEALTH.samples());
     samples.extend(CONNECTS.samples());
+    samples.extend(QUEUES.samples());
 
     for pools in routing.app_pools() {
         let (app, release) = pools.labels();
@@ -2021,12 +2322,13 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
 /// run's metrics, its one-second loop and its dashboard's history all
 /// take the set from here, so none of them leaves a part out.
 pub fn edge_samples(
-    metrics: &Metrics,
+    log: &AccessLog,
     routing: &Routing,
     connections: &crate::ConnectionCounts,
 ) -> Vec<Sample> {
-    let mut samples = metrics.samples();
+    let mut samples = log.metrics().samples();
     samples.extend(pool_samples(routing));
+    samples.extend(oldest_samples(log, routing));
     samples.extend(connections.samples());
     samples
 }
@@ -2047,8 +2349,8 @@ pub fn exported(mode: Mode, samples: impl IntoIterator<Item = Sample>) -> Vec<Sa
 }
 
 /// Fold samples from several sources into one set: counters and gauges
-/// with the same name and labels are summed, and the snapshot version
-/// is the highest reported.
+/// with the same name and labels are summed, and of the snapshot version
+/// and the age of the oldest request it is the highest reported.
 pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
     let mut folded: Vec<Sample> = Vec::new();
 
@@ -2057,7 +2359,12 @@ pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
             .iter_mut()
             .find(|seen| seen.name == sample.name && seen.labels == sample.labels)
         {
-            Some(seen) if sample.name == "muru_snapshot_version" => {
+            Some(seen)
+                if matches!(
+                    sample.name.as_str(),
+                    "muru_snapshot_version" | "muru_request_oldest_seconds"
+                ) =>
+            {
                 seen.value = seen.value.max(sample.value);
             }
             Some(seen) => seen.value += sample.value,
@@ -2333,7 +2640,7 @@ mod tests {
         // Three observations: one within 0.1 ms, one within 5 ms and one
         // beyond every bound, summing to 60.00305 s.
 
-        let counts = [1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3];
+        let counts = [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3];
         let labels = [("app", "shop"), ("worker", "0")];
         let samples = signal_histogram("muru_gil_wait_seconds", &labels, &counts, 60_003_050);
         let text = render(&samples);
@@ -2367,9 +2674,22 @@ mod tests {
             "{text}"
         );
 
+        assert!(text.contains("le=\"0.0025\"} 1\n"), "{text}");
+        assert!(text.contains("le=\"0.005\"} 2\n"), "{text}");
+
+        // A worker on an earlier runtime library counts over fewer
+        // bounds, which are the ones named, and none it did not count.
+
+        let earlier = [1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3];
+        let samples = signal_histogram("muru_gil_wait_seconds", &labels, &earlier, 60_003_050);
+        let text = render(&samples);
+        assert!(text.contains("le=\"0.005\"} 2\n"), "{text}");
+        assert!(text.contains("le=\"+Inf\"} 3\n"), "{text}");
+        assert!(!text.contains("le=\"0.0025\""), "{text}");
+
         // Nothing observed, or counts of another shape, give nothing.
 
-        assert!(signal_histogram("muru_loop_lag_seconds", &labels, &[0; 11], 0).is_empty());
+        assert!(signal_histogram("muru_loop_lag_seconds", &labels, &[0; 16], 0).is_empty());
         assert!(signal_histogram("muru_loop_lag_seconds", &labels, &[1, 2], 7).is_empty());
     }
 
@@ -2382,13 +2702,16 @@ mod tests {
             release: "r1".to_owned(),
             host: "shop.example.com".to_owned(),
             virtual_host: "shop".to_owned(),
+            names: None,
             referer: None,
             user_agent: None,
             group: "default".to_owned(),
             mount: "default".to_owned(),
+            route: "/".into(),
             snapshot: 3,
             method: "GET".to_owned(),
             target: "/".to_owned(),
+            app_path: None,
             version: "HTTP/1.1".to_owned(),
             listener: "127.0.0.1:8080".to_owned(),
             status,
@@ -2396,12 +2719,15 @@ mod tests {
             bytes: 10,
             received: 0,
             worker,
+            worker_pid: None,
+            thread: None,
             retried: false,
             queue: Duration::from_millis(1),
             application: Duration::from_millis(total_ms / 2),
             total: Duration::from_millis(total_ms),
             phases: Default::default(),
             waits: Default::default(),
+            cpu: None,
             client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
@@ -2592,6 +2918,117 @@ mod tests {
         // No request of the group waited for an event loop.
 
         assert!(!text.contains("muru_request_loop_held_seconds_"), "{text}");
+    }
+
+    /// Issue 1455: a request of minutes is told from one of 12 seconds, and
+    /// its handler's phase agrees with its duration.
+    #[test]
+    fn a_request_of_more_than_ten_seconds_has_a_bucket_of_its_own() {
+        let metrics = Metrics::default();
+        let mut slow = record(200, "", Some(0), 45_000);
+        slow.phases.handler = Some(Duration::from_secs(45));
+        metrics.observe(&slow);
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for (family, phase) in [
+            ("muru_request_duration_seconds", "total"),
+            ("muru_request_phase_seconds", "handler"),
+        ] {
+            for (le, count) in [("10", 0), ("30", 0), ("60", 1), ("300", 1)] {
+                let line =
+                    format!("{family}_bucket{{{labels},phase=\"{phase}\",le=\"{le}\"}} {count}\n");
+                assert!(text.contains(&line), "{line} not in {text}");
+            }
+        }
+
+        // The two sets above 10 seconds are the same.
+
+        assert_eq!(PHASE_BUCKETS[8..], BUCKETS);
+    }
+
+    /// Issue 1454: the total grows while requests wait, by as many
+    /// seconds a second as there are of them.
+    #[test]
+    fn the_time_waited_adds_up_over_the_requests_as_it_passes() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut queue = Queue::default();
+        assert_eq!(queue.by(at(5)), Duration::ZERO);
+
+        // One waits from 10 s to 14 s, and another from 12 s to 20 s.
+
+        queue.change(at(10), 1);
+        assert_eq!(queue.by(at(11)), Duration::from_secs(1));
+        queue.change(at(12), 2);
+        assert_eq!(queue.by(at(13)), Duration::from_secs(4));
+        queue.change(at(14), 1);
+        queue.change(at(20), 0);
+        assert_eq!(queue.by(at(100)), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn a_wait_is_counted_for_its_side_until_it_is_dropped() {
+        let tally = Arc::new(QueueTally::default());
+        assert_eq!(tally.only_side(), "");
+        tally.has("threads");
+        assert_eq!(tally.only_side(), "threads");
+
+        let first = tally.wait("loop");
+        let second = tally.wait("loop");
+        assert_eq!(tally.sides()["loop"].waiting, 2);
+        drop(first);
+        assert_eq!(tally.sides()["loop"].waiting, 1);
+        drop(second);
+        assert_eq!(tally.sides()["loop"].waiting, 0);
+        assert_eq!(tally.sides()["threads"].waiting, 0);
+
+        // With two sides there is no saying which a group with no workers
+        // is to run a request on.
+
+        assert_eq!(tally.only_side(), "");
+        let mut samples = Vec::new();
+        tally.samples(&[], &mut samples);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[1].value, 0.0);
+    }
+
+    #[test]
+    fn the_oldest_request_is_the_highest_reported_and_not_the_sum() {
+        let oldest = |seconds| {
+            Sample::new(
+                "muru_request_oldest_seconds",
+                &[("state", "running")],
+                seconds,
+            )
+        };
+        let folded = aggregate([oldest(3.0), oldest(8.0), oldest(1.0)]);
+        assert_eq!(folded, [oldest(8.0)]);
+    }
+
+    /// Issue 1453: only a request that was on an application thread has a
+    /// CPU time, and a group with none of them no series.
+    #[test]
+    fn the_cpu_time_of_a_request_is_observed_where_it_has_one() {
+        let metrics = Metrics::default();
+        metrics.observe(&record(200, "", Some(0), 20));
+        assert!(!render(&metrics.samples()).contains("muru_request_cpu_seconds_"));
+
+        let mut used = record(200, "", Some(0), 20);
+        used.cpu = Some(Duration::from_millis(3));
+        metrics.observe(&used);
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for line in [
+            format!("muru_request_cpu_seconds_bucket{{{labels},le=\"0.0025\"}} 0\n"),
+            format!("muru_request_cpu_seconds_bucket{{{labels},le=\"0.005\"}} 1\n"),
+            format!("muru_request_cpu_seconds_count{{{labels}}} 1\n"),
+        ] {
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
     }
 
     /// What a request waited in all: for a worker, for a thread, and

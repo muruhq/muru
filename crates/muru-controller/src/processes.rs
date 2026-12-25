@@ -1692,8 +1692,11 @@ fn signals(
     figures: &mut Figures,
     now: Instant,
 ) {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
     let as_buckets = |counts: &[u64]| -> BTreeMap<u64, (f64, f64)> {
+        let Some(bounds) = muru_proto::worker::v1::signal_bounds(counts) else {
+            return BTreeMap::new();
+        };
+
         counts
             .iter()
             .enumerate()
@@ -2396,6 +2399,37 @@ mod tests {
         live.observe(&[], &report(5));
         assert_eq!(group(&live), lag);
         assert_eq!(live.figures().signals[&41].1, lag);
+    }
+
+    #[test]
+    fn a_worker_on_an_earlier_library_is_read_by_the_bounds_it_counts_over() {
+        // Twenty waits of 5 to 10 ms, counted over the bounds before
+        // issue 1406 and over those since.
+
+        let earlier = vec![0, 0, 0, 0, 20, 20, 20, 20, 20, 20, 20];
+        let current = vec![0, 0, 0, 0, 0, 0, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20];
+
+        for counts in [earlier, current] {
+            let live = Live::default();
+            let report = |gil_wait: Vec<u64>| {
+                vec![(
+                    "shop".to_owned(),
+                    "r1".to_owned(),
+                    vec![WorkerStatus {
+                        pid: 41,
+                        group: "default".to_owned(),
+                        gil_enabled: true,
+                        gil_wait,
+                        ..WorkerStatus::default()
+                    }],
+                )]
+            };
+
+            live.observe(&[], &report(vec![0; counts.len()]));
+            live.observe(&[], &report(counts));
+            let gil = live.figures().signals[&41].0;
+            assert!(gil.is_some_and(|ms| ms > 5.0 && ms <= 10.0), "{gil:?}");
+        }
     }
 
     #[test]

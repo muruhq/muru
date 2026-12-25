@@ -38,6 +38,7 @@ mod pstats;
 mod release_metadata;
 mod render;
 mod run_admin;
+mod run_filters;
 mod run_services;
 mod run_tunnel;
 mod secret_bindings;
@@ -66,6 +67,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::watch::Watch;
+use muru_common::filters::{Listed, PathOf, Reach};
 use muru_controller::host::{HostProcess, HostSpec};
 use muru_controller::logs::Logs;
 
@@ -386,6 +388,25 @@ enum Command {
         )]
         lines: u32,
 
+        /// Only events whose type matches this pattern, such as
+        /// worker.*, where * stands for any run of characters and ? for
+        /// one; may be given more than once.
+        #[arg(long = "type", value_name = "PATTERN")]
+        types: Vec<String>,
+
+        /// Only events about this application or a release of it, or
+        /// with app@release about that release.
+        #[arg(long, value_name = "APP[@RELEASE]")]
+        app: Option<String>,
+
+        /// Only events of this level or a more serious one.
+        #[arg(long, value_name = "LEVEL", value_parser = muru_controller::events::LEVELS)]
+        level: Option<String>,
+
+        /// Only events no older than this, such as 30m or 2d.
+        #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
+        since: Option<Duration>,
+
         #[command(flatten)]
         socket: admin::SocketArgs,
 
@@ -412,6 +433,11 @@ enum Command {
     /// Show the requests in flight now: how many by worker group, queued
     /// or running, or each one
     Requests(admin::RequestsArgs),
+
+    /// Show the request filters that are defined, which the access log's
+    /// lists and muructl requests --follow choose requests by: what each
+    /// matches, where it is defined and what names it.
+    Filters(admin::FiltersArgs),
 
     /// Serve muructl's operations to a coding agent over the Model Context
     /// Protocol, and keep the skill a project carries for the agent.
@@ -546,10 +572,18 @@ struct ServeStaticArgs {
     #[arg(long)]
     no_compression: bool,
 
-    /// Which requests the access log writes: on (the default), errors
-    /// (4xx and 5xx responses and requests slower than a second) or off.
-    #[arg(long, value_name = "WHAT", default_value = "on")]
-    access_log: String,
+    /// Which requests the access log writes, as a list of request
+    /// filters separated by commas: errors, http-errors,
+    /// http-errors:STATUS (4xx, 5xx or one such as 404),
+    /// websocket-errors, slow (a second or more), slow:DURATION or
+    /// path:PATTERN, or all (the default) or none alone.
+    #[arg(
+        long,
+        value_name = "FILTERS",
+        value_delimiter = ',',
+        default_value = "all"
+    )]
+    access_log: Vec<String>,
 
     /// Write the access log to this file, as JSON lines, in place of the
     /// terminal; a relative path is taken from the directory the command
@@ -582,9 +616,12 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         muru_edge::compression::Compression::default()
     };
     let access_log = access_log_config(
-        &args.access_log,
+        &admin::chosen("--access-log", &args.access_log)?,
+        &[],
+        ProjectLists::default(),
         args.access_log_file.as_deref(),
-        muru_edge::access::Filter::default(),
+        muru_edge::access::Query::Keep,
+        true,
     )?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .context("installing the SIGINT handler")?;
@@ -719,6 +756,12 @@ struct RunArgs {
     #[arg(long, value_name = "N")]
     concurrency: Option<usize>,
 
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms (default Python's own, 5ms). A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    switch_interval: Option<u64>,
+
     /// Import the application in the host before forking: auto preloads
     /// when the import is fork-safe and imports per worker otherwise, true
     /// fails instead, false imports in each worker (default auto).
@@ -730,19 +773,26 @@ struct RunArgs {
     #[arg(long)]
     hooks: Option<String>,
 
-    /// Which requests the access log writes: on (the default), errors
-    /// (4xx and 5xx responses and requests slower than --slow) or off.
-    #[arg(long, value_name = "WHAT")]
-    access_log: Option<String>,
+    /// Which requests the access log writes, as a list of request
+    /// filters separated by commas: errors, http-errors,
+    /// http-errors:STATUS (4xx, 5xx or one such as 404),
+    /// websocket-errors, slow (a second or more), slow:DURATION or
+    /// path:PATTERN, or all (the default) or none alone.
+    #[arg(long, value_name = "FILTERS", value_delimiter = ',')]
+    access_log: Option<Vec<String>>,
 
     /// Write the access log to this file, as JSON lines, in place of the
     /// terminal; a relative path is the project's.
     #[arg(long, value_name = "PATH")]
     access_log_file: Option<PathBuf>,
 
-    /// Hide requests whose path matches the pattern from the access log
-    /// (`*` matches anything, `?` one character). Repeatable.
-    #[arg(long = "access-log-exclude", value_name = "PATTERN")]
+    /// Leave the requests that match these request filters out of the
+    /// access log, for example path:/healthz. Repeatable.
+    #[arg(
+        long = "access-log-exclude",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
     access_log_exclude: Vec<String>,
 
     /// What the access log keeps of each request's query string: keep (the
@@ -750,11 +800,6 @@ struct RunArgs {
     /// ***) or drop (the path alone).
     #[arg(long, value_name = "WHAT")]
     access_log_query: Option<String>,
-
-    /// Requests at least this slow count as errors for --access-log errors,
-    /// for example 500ms or 2s (default 1s).
-    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
-    slow: Option<Duration>,
 
     /// The largest request body the application may ask for, for
     /// example 1GB or 512KB (KB, MB and GB are powers of 1024): a cap,
@@ -849,6 +894,12 @@ struct RunArgs {
     /// clients that accept br, zstd or gzip otherwise.
     #[arg(long)]
     no_compression: bool,
+
+    /// Do not measure the CPU time of each request on an application
+    /// thread, for the metrics, the access log and the records of
+    /// requests.
+    #[arg(long)]
+    no_request_cpu: bool,
 
     /// Insert the debug toolbar into the application's HTML pages: a
     /// badge for the request that produced each page, opening to its
@@ -997,6 +1048,11 @@ struct RunArgs {
     /// each, for the status (section 4.6, issue 1262).
     #[arg(skip)]
     cap_sources: CapSources,
+
+    /// Set by `muructl serve` likewise: which entries of the access
+    /// log's lists are the project's own (section 11.2).
+    #[arg(skip)]
+    project_lists: ProjectLists,
 
     /// One process and one thread, serving without forking, for debuggers.
     /// Implies --processes 1 --threads 1.
@@ -1616,6 +1672,9 @@ fn main() -> anyhow::Result<()> {
                 },
         } => exit_with(runtime, admin::daemon_status(socket, files, output.json)),
         Command::Daemon {
+            command: admin::DaemonCommand::Config { command },
+        } => exit_with(runtime, daemon_config::run(command)),
+        Command::Daemon {
             command: admin::DaemonCommand::Reset(args),
         } => exit_with(runtime, async move { daemon_reset::reset(*args) }),
         Command::Daemon { command } => runtime.block_on(async move {
@@ -1644,7 +1703,9 @@ fn main() -> anyhow::Result<()> {
                 admin::DaemonCommand::Status { .. } => {
                     unreachable!("daemon status is matched on its own")
                 }
-                admin::DaemonCommand::Config { command } => daemon_config::run(command).await,
+                admin::DaemonCommand::Config { .. } => {
+                    unreachable!("daemon config is matched on its own")
+                }
                 admin::DaemonCommand::Reset(_) => {
                     unreachable!("daemon reset is matched on its own")
                 }
@@ -1939,9 +2000,23 @@ fn main() -> anyhow::Result<()> {
             follow,
             after,
             lines,
+            types,
+            app,
+            level,
+            since,
             socket,
             output,
-        } => runtime.block_on(admin::events(follow, after, lines, socket, output.json)),
+        } => {
+            let filter = admin::event_filter(types, app, level, since);
+            runtime.block_on(admin::events(
+                follow,
+                after,
+                lines,
+                filter,
+                socket,
+                output.json,
+            ))
+        }
         Command::Logs(args) => runtime.block_on(async move {
             match args.command.clone() {
                 Some(admin::LogsCommand::Reopen {
@@ -1961,6 +2036,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Websockets(args) => runtime.block_on(admin::websockets(args)),
         Command::Requests(args) => runtime.block_on(admin::requests(args)),
+        Command::Filters(args) => runtime.block_on(admin::filters(args)),
         Command::Mcp { command } => runtime.block_on(mcp::run(command)),
         Command::Proto { command } => proto::run(command),
         Command::Exec(args) => exit_with(runtime, admin::exec(args)),
@@ -2743,36 +2819,84 @@ fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
     limits
 }
 
-/// The access log a development run's `--access-log` and
-/// `--access-log-file` name: which requests are written (on, errors or
-/// off), to the terminal or as JSON lines to the file, with the rest of
-/// the filter as given.
+/// Which entries of the access log's lists the project's own table has,
+/// which name the project's request filters and Muru's alone (section
+/// 11.2). The others are of whoever runs the application, and name
+/// filters of every level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ProjectLists {
+    /// The list of the requests to write is the project's.
+    pub include: bool,
+    /// How many of the entries to leave out are, the first ones.
+    pub exclude: usize,
+}
+
+impl ProjectLists {
+    /// The two lists with what each entry may name. A `path:` entry of
+    /// either is compared with the path the application sees.
+    fn listed(self, include: &[String], exclude: &[String]) -> [Vec<Listed>; 2] {
+        let entries = |texts: &[String], project: bool| {
+            let reach = if project {
+                Reach::Project
+            } else {
+                Reach::Every
+            };
+            muru_edge::access::listed(texts, reach, PathOf::Application)
+        };
+        let (own, others) = exclude.split_at(self.exclude.min(exclude.len()));
+
+        [
+            entries(include, self.include),
+            [entries(own, true), entries(others, false)].concat(),
+        ]
+    }
+}
+
+/// The access log of a server of one application: the request filters
+/// that say which requests are written and which are left out, `project`
+/// saying which entries are the project's, to the terminal or as JSON
+/// lines to the file.
 fn access_log_config(
-    access_log: &str,
+    include: &[String],
+    exclude: &[String],
+    project: ProjectLists,
     file: Option<&Path>,
-    filter: muru_edge::access::Filter,
+    query: muru_edge::access::Query,
+    request_cpu: bool,
 ) -> anyhow::Result<muru_edge::access::Config> {
-    use muru_edge::access::{Config, Destination, Filter, Mode};
+    use muru_edge::access::{Config, Destination, Node};
 
-    let mode = match access_log {
-        "on" => Mode::On,
-        "errors" => Mode::Errors,
-        "off" => {
-            return Ok(Config {
-                destination: Destination::Off,
-                filter,
-            });
-        }
-        other => anyhow::bail!("--access-log {other:?} is not on, errors or off"),
+    // A table's lists were checked when it was read, so what is wrong here
+    // was given as an option.
+
+    muru_config::check_access_log(Some(include), exclude).map_err(|error| {
+        anyhow::anyhow!(
+            "--{}",
+            error
+                .replacen("access_log_exclude", "access-log-exclude", 1)
+                .replacen("access_log", "access-log", 1)
+        )
+    })?;
+
+    let [listed_include, listed_exclude] = project.listed(include, exclude);
+
+    // A log that is to write nothing opens no file.
+
+    let destination = match file {
+        _ if include == ["none"] => Destination::Off,
+        Some(path) => Destination::File(path.to_path_buf()),
+        None => Destination::Terminal,
     };
-
-    let destination = file.map_or(Destination::Terminal, |path| {
-        Destination::File(path.to_path_buf())
-    });
 
     Ok(Config {
         destination,
-        filter: Filter { mode, ..filter },
+        node: Node {
+            include: listed_include,
+            exclude: listed_exclude,
+            query,
+            no_request_cpu: !request_cpu,
+            ..Node::default()
+        },
     })
 }
 
@@ -2798,18 +2922,22 @@ struct Serving {
     reload_dirs: Vec<PathBuf>,
     reload_include: Vec<String>,
     reload_exclude: Vec<String>,
-    /// on, errors or off.
-    access_log: String,
+    /// The request filters whose requests the access log writes.
+    access_log: Vec<String>,
     /// The file the access log goes to in place of the terminal,
     /// relative to the project.
     access_log_file: Option<PathBuf>,
+    /// The request filters whose requests it leaves out.
     access_log_exclude: Vec<String>,
+    /// Which entries of the two lists are the project's.
+    project_lists: ProjectLists,
     /// What the access log keeps of the query string.
     access_log_query: muru_edge::access::Query,
-    slow: Duration,
     /// The dashboard's address, off, or none for the default.
     dashboard: Option<String>,
     compression: bool,
+    /// Whether the CPU time of requests is measured.
+    request_cpu: bool,
     /// Whether the edge inserts the toolbar into HTML pages, in
     /// development mode only.
     toolbar: bool,
@@ -2884,11 +3012,10 @@ impl Serving {
             settings.reload.unwrap_or(true)
         };
 
-        let slow = match (args.slow, &settings.slow) {
-            (Some(slow), _) => slow,
-            (None, Some(text)) => muru_config::parse_duration(text)
-                .map_err(|error| anyhow::anyhow!("[run] slow: {error}"))?,
-            (None, None) => Duration::from_secs(1),
+        let access_log = match (&args.access_log, &settings.access_log) {
+            (Some(given), _) => admin::chosen("--access-log", given)?,
+            (None, Some(names)) => names.list().to_vec(),
+            (None, None) => vec!["all".to_owned()],
         };
 
         let query = args
@@ -2953,23 +3080,23 @@ impl Serving {
                 .collect(),
             reload_include: strings(&settings.reload_include, &args.reload_include),
             reload_exclude: strings(&settings.reload_exclude, &args.reload_exclude),
-            access_log: args
-                .access_log
-                .clone()
-                .or_else(|| settings.access_log.clone())
-                .unwrap_or_else(|| "on".to_owned()),
+            access_log,
             access_log_file: args
                 .access_log_file
                 .clone()
                 .or_else(|| settings.access_log_file.as_deref().map(PathBuf::from)),
-            access_log_exclude: strings(&settings.access_log_exclude, &args.access_log_exclude),
+            access_log_exclude: strings(
+                &settings.access_log_exclude,
+                &admin::entries(&args.access_log_exclude),
+            ),
+            project_lists: args.project_lists,
             access_log_query,
-            slow,
             dashboard: args
                 .dashboard
                 .clone()
                 .or_else(|| settings.dashboard.clone()),
             compression: !args.no_compression && settings.compression != Some(false),
+            request_cpu: !args.no_request_cpu && settings.request_cpu != Some(false),
             toolbar: !args.public
                 && !args.no_toolbar
                 && (args.toolbar || settings.toolbar == Some(true)),
@@ -3063,6 +3190,8 @@ struct Resolved {
     mounts: std::collections::BTreeMap<String, muru_config::Mount>,
     /// Logging defaults from the table (section 11.4).
     logging: Option<muru_config::Logging>,
+    /// The GIL switch interval, in microseconds (section 6.4).
+    switch_interval_us: Option<u64>,
     /// Requests a worker serves before it is replaced (section 7.7).
     max_requests: Option<u64>,
     /// How long a worker lives before it is replaced (section 7.7).
@@ -3099,6 +3228,8 @@ struct Resolved {
     /// every level's laid over the ones below, with what was replaced
     /// and where each class that stands was written.
     classes: muru_controller::clients::Layered,
+    /// Section 11.2: the request filters of every level.
+    filters: run_filters::Levels,
     /// What the project's secrets are bound to (issue 1185), and the
     /// line a start says of each.
     secrets: Arc<secret_bindings::Bindings>,
@@ -3406,6 +3537,13 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             by: muru_config::LOCAL_FILE.to_owned(),
         });
 
+    // Section 11.2: and the request filters of this machine's runs.
+
+    let local_filters = local_file
+        .as_ref()
+        .map(|(_, file)| file.request_filter.clone())
+        .unwrap_or_default();
+
     // Issue 1185: what this machine's file binds the project's secrets
     // to, with the directory a relative file is taken from.
 
@@ -3545,6 +3683,18 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     let layers = print_config::Layers::new(&table, &run_table, &local_run);
     let mut serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
     serving.start.serve = serve.is_some();
+
+    // Section 11.2: a run's own table is the lowest layer of the access
+    // log's lists. Serve has said the same of its layers.
+
+    if serve.is_none() {
+        serving.project_lists = ProjectLists {
+            include: args.access_log.is_none()
+                && local_run.access_log.is_none()
+                && run_table.access_log.is_some(),
+            exclude: run_table.access_log_exclude.len(),
+        };
+    }
 
     // Section 13.1: the run's .env file, named explicitly, over what the
     // project's table declares. The file is read once, as the run starts.
@@ -3739,6 +3889,13 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     muru_controller::clients::ClientPolicies::scoped(classes.classes.clone())
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
+    // Section 11.2: the request filters, by the same levels.
+
+    let filters = match serve {
+        Some(mode) => run_filters::Levels::of_serve(&mode.filters, &table.request_filter)?,
+        None => run_filters::Levels::of_run(&local_filters, &table.request_filter)?,
+    };
+
     // Issues 849 and 850: the places the application is given, and what
     // it serves checked against them, as a deploy checks a release.
 
@@ -3905,6 +4062,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         sendfile_header: table.sendfile_header,
         statics,
         classes,
+        filters,
         instrumentation_from_local: over,
         error_pages: table.error_pages,
         error_override: table.error_override,
@@ -3919,6 +4077,14 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
                 Some(logging)
             }
             None => None,
+        },
+        switch_interval_us: match (args.switch_interval, &table.switch_interval) {
+            (Some(us), _) => Some(us),
+            (None, Some(text)) => Some(
+                muru_config::parse_switch_interval(text)
+                    .map_err(|error| anyhow::anyhow!("[tool.muru] switch_interval: {error}"))?,
+            ),
+            (None, None) => None,
         },
         max_requests,
         max_lifetime: match (args.max_lifetime, &table.max_lifetime) {
@@ -5208,6 +5374,14 @@ fn host_spec(
                 concurrency: group.concurrency.unwrap_or(resolved.concurrency),
                 timeouts: group_timeouts(name, group.timeouts.as_ref(), &timeouts)?,
                 memory: group_memory(name, group.memory.as_ref(), &memory)?,
+                switch_interval_us: match &group.switch_interval {
+                    Some(text) => {
+                        Some(muru_config::parse_switch_interval(text).map_err(|error| {
+                            anyhow::anyhow!("[tool.muru.groups.{name}] switch_interval: {error}")
+                        })?)
+                    }
+                    None => resolved.switch_interval_us,
+                },
                 max_requests: match group.max_requests {
                     Some(0) => {
                         anyhow::bail!("[tool.muru.groups.{name}] max_requests must be at least 1")
@@ -5300,6 +5474,7 @@ fn host_spec(
             .as_ref()
             .and_then(|logging| logging.python.clone())
             .unwrap_or_default(),
+        switch_interval_us: resolved.switch_interval_us,
         max_requests: resolved.max_requests,
         max_lifetime: resolved.max_lifetime,
         max_surge: resolved.max_surge,
@@ -5729,8 +5904,9 @@ async fn run_with(
     }
 
     let mut class_lines = class_report(&resolved);
+    let mut filter_lines = resolved.filters.report(&resolved.serving);
 
-    for line in &class_lines {
+    for line in class_lines.iter().chain(&filter_lines) {
         muru_common::muru_println!("{line}");
     }
 
@@ -5792,13 +5968,11 @@ async fn run_with(
         .map(|file| resolved.project.join(file));
     let access_log = access_log_config(
         &resolved.serving.access_log,
+        &resolved.serving.access_log_exclude,
+        resolved.serving.project_lists,
         access_log_file.as_deref(),
-        muru_edge::access::Filter {
-            slow: resolved.serving.slow,
-            exclude: resolved.serving.access_log_exclude.clone(),
-            query: resolved.serving.access_log_query,
-            ..muru_edge::access::Filter::default()
-        },
+        resolved.serving.access_log_query,
+        resolved.serving.request_cpu,
     )?;
     let timeouts = worker_timeouts(&args.timeouts, resolved.timeouts.as_ref())?;
     let requests_budget = timeouts.shutdown + timeouts.websocket_drain_grace;
@@ -6626,6 +6800,16 @@ async fn run_with(
 
     let written = edge.access_log();
 
+    // Section 11.2: the log's lists and the readers of requests find the
+    // filters every level defines, which a release brings with it.
+
+    let filters = Arc::new(run_filters::InForce::new(
+        edge.access_log(),
+        &label,
+        &resolved.serving,
+    ));
+    filters.put("r1", &resolved.filters);
+
     // Section 11.3: SIGUSR1 opens the access log file again by name, as
     // the edge process does, after something has renamed it; without a
     // file it does nothing, rather than end the run.
@@ -6973,6 +7157,8 @@ async fn run_with(
         let _ = run_processes.diagnosing.set(Arc::clone(diagnosing));
     }
 
+    let history = Arc::new(muru_dashboard::History::new());
+
     {
         let processes = Arc::clone(&run_processes);
         let pools = edge.pools();
@@ -6983,16 +7169,34 @@ async fn run_with(
         let host_link = Arc::clone(&host_link);
         let run_events = Arc::clone(&run_events);
         let subject = format!("{label}@r1");
+        let history = Arc::clone(&history);
 
         tokio::spawn(async move {
+            let mut sampler = muru_dashboard::Sampler::default();
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
 
             loop {
                 ticks.tick().await;
                 let routing = pools.current();
-                let samples =
-                    muru_edge::metrics::edge_samples(access_log.metrics(), &routing, &connections);
+                let samples = muru_edge::metrics::edge_samples(&access_log, &routing, &connections);
                 processes.observe(&samples);
+
+                // Section 10.7: a point of history a second, from the
+                // same samples with the workers' CPU counted in the
+                // utilization, whether or not a dashboard draws it
+                // (issue 560).
+
+                let mut counted = samples.clone();
+                processes.count_cores(&mut counted);
+                let workers = routing.default_pool().workers().len() as u64;
+                let reading = muru_controller::dashboard::reading(&counted, workers);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs());
+
+                if let Some(point) = sampler.observe(now, reading) {
+                    history.record(point);
+                }
 
                 // Section 13.9: the groups' policies, from the same
                 // samples, with no scale-out while the guard acts.
@@ -7070,6 +7274,7 @@ async fn run_with(
                 processes: Arc::clone(&run_processes),
                 recorder: recorder.clone(),
                 tunnel: tunnel_view.clone(),
+                history: Arc::clone(&history),
             },
         )
         .await
@@ -7202,6 +7407,7 @@ async fn run_with(
             pools: edge.pools(),
             connections: edge.connections(),
             access_log: edge.access_log(),
+            filters: Arc::clone(&filters),
             logs: logs.clone(),
             host: Arc::clone(&host_link),
             served: Arc::clone(&served),
@@ -7210,6 +7416,7 @@ async fn run_with(
             settings: Arc::clone(&settings),
             processes: Arc::clone(&run_processes),
             recorder: recorder.clone(),
+            history: Arc::clone(&history),
             imports: Arc::clone(&import_reports),
             services: Arc::clone(&services),
             places: resolved.places.clone(),
@@ -7549,7 +7756,7 @@ async fn run_with(
                             }
                         }
                     }
-                    muru_controller::host::HostMessage::Event { kind, level, message, group, reason, evidence, time_unix_ms, number } => {
+                    muru_controller::host::HostMessage::Event { kind, level, message, group, reason, data, evidence, time_unix_ms, number } => {
                         // Issue 982: the host is told the event is
                         // recorded, and one it sends again, to a
                         // connection made again before it heard so, is
@@ -7575,7 +7782,7 @@ async fn run_with(
 
                         let release = format!("r{}", current.release);
                         run_admin::count_worker_event(&label, &release, &kind, &group, &reason);
-                        run_events.record_at(&kind, &format!("{label}@{release}"), &level, &message, time_unix_ms);
+                        run_events.record_at(&kind, &format!("{label}@{release}"), &level, &message, data.map(|data| *data), time_unix_ms);
 
                         if let (Some(mut evidence), Some(recorder)) = (evidence, &recorder) {
                             if KILLS.contains(&kind.as_str()) {
@@ -7924,6 +8131,19 @@ async fn run_with(
 
                     class_lines = now;
 
+                    // Section 11.2: and the request filters, which take
+                    // effect with the release.
+
+                    let now = resolved.filters.report(&resolved.serving);
+
+                    if now != filter_lines {
+                        for line in &now {
+                            muru_common::muru_println!("{line}");
+                        }
+                    }
+
+                    filter_lines = now;
+
                     // Section 4.6: what a cap lowers is said again when a
                     // reload changes it.
 
@@ -8055,7 +8275,10 @@ async fn run_with(
                                 .map(|pools| pools.with_classes(Arc::clone(&client_classes)));
 
                                 match connected {
-                                    Ok(connected) => pools.replace(connected),
+                                    Ok(connected) => {
+                                        filters.put(&format!("r{release}"), &resolved.filters);
+                                        pools.replace(connected);
+                                    }
                                     Err(error) => {
                                         muru_common::muru_println!("release r{release} failed to start: {error:#}; release r{} keeps serving", current.release);
                                         next.stop(stop_budget).await;
@@ -8495,14 +8718,33 @@ mod tests {
                 app: "shop".to_owned(),
                 release: "r1".to_owned(),
                 group: group.to_owned(),
+                host: "127.0.0.1".to_owned(),
+                virtual_host: String::new(),
+                client_class: "default".to_owned(),
                 method: "GET".to_owned(),
                 target: "/".to_owned(),
+                app_path: None,
                 started: std::time::SystemTime::now(),
                 age: std::time::Duration::ZERO,
                 running: worker.is_some(),
                 kind: "wsgi".to_owned(),
                 worker,
+                worker_pid: worker.map(|_| 4321),
                 side: muru_edge::access::Side::Threads,
+                mount: "default".to_owned(),
+                route: "/".to_owned(),
+                phase: "waiting for head",
+                queue: None,
+                dispatched: None,
+                thread: None,
+                status: None,
+                application: None,
+                bytes: 0,
+                sent_by_edge: false,
+                stage: "",
+                steps: muru_edge::access::Steps::default(),
+                cpu: None,
+                said_at: None,
             };
         let requests = [
             live("A", "default", Some(1)),

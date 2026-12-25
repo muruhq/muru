@@ -2771,38 +2771,6 @@ pub enum LoggingCommand {
         #[command(flatten)]
         output: JsonArgs,
     },
-    /// Change which requests the access log writes, for a period, or list
-    /// the changes in force.
-    Access {
-        /// on, errors or off; left out, the changes in force are listed.
-        #[arg(value_name = "MODE", requires = "duration")]
-        mode: Option<String>,
-
-        /// One application's requests, instead of every application's.
-        #[arg(long, value_name = "APP")]
-        app: Option<String>,
-
-        /// Only requests whose path matches (`*` matches anything, `?` one
-        /// character), written even where the configuration leaves them
-        /// out. Repeatable.
-        #[arg(long = "path", value_name = "PATTERN")]
-        paths: Vec<String>,
-
-        /// How long the change lasts, for example 10m; it then reverts on
-        /// its own.
-        #[arg(long = "for", value_name = "DURATION", value_parser = muru_config::parse_duration)]
-        duration: Option<Duration>,
-
-        /// Put the changes back: every one, or those for --app.
-        #[arg(long, conflicts_with_all = ["mode", "paths", "duration"])]
-        reset: bool,
-
-        #[command(flatten)]
-        socket: SocketArgs,
-
-        #[command(flatten)]
-        output: JsonArgs,
-    },
 }
 
 /// Ask a release's workers something and print what came back.
@@ -3325,7 +3293,7 @@ fn print_memory(response: &pb::DebugResponse) {
                     idle.iter().zip(&busy).map(|(a, b)| a + b).collect()
                 })
                 .unwrap_or_default();
-            let p95 = signal_p95_ms(&pauses).map_or("-".to_owned(), |ms| {
+            let p95 = muru_controller::scaling::p95_ms(&pauses).map_or("-".to_owned(), |ms| {
                 muru_controller::scaling::describe_p95(
                     ms,
                     muru_controller::scaling::SIGNAL_LARGEST_MS,
@@ -3406,8 +3374,7 @@ fn print_exec(response: &pb::DebugResponse) {
     }
 }
 
-/// Change logger levels in a release's workers, or which requests the
-/// access log writes.
+/// Change logger levels in a release's workers.
 pub async fn logging(command: LoggingCommand) -> anyhow::Result<()> {
     let (target, mut levels, duration, reset, worker, socket, output) = match command {
         LoggingCommand::Level {
@@ -3419,26 +3386,6 @@ pub async fn logging(command: LoggingCommand) -> anyhow::Result<()> {
             socket,
             output,
         } => (target, levels, duration, reset, worker, socket, output),
-        LoggingCommand::Access {
-            mode,
-            app,
-            paths,
-            duration,
-            reset,
-            socket,
-            output,
-        } => {
-            return access_log(AccessChange {
-                mode,
-                app,
-                paths,
-                duration,
-                reset,
-                socket,
-                json: output.json,
-            })
-            .await;
-        }
     };
 
     // With the target left out, the first NAME=LEVEL arrives in its place.
@@ -3606,77 +3553,6 @@ pub async fn logging(command: LoggingCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What `muructl logging access` asks for.
-struct AccessChange {
-    mode: Option<String>,
-    app: Option<String>,
-    paths: Vec<String>,
-    duration: Option<Duration>,
-    reset: bool,
-    socket: SocketArgs,
-    json: bool,
-}
-
-/// Change which requests the access log writes for a period, put the
-/// changes back, or list those in force (section 11.2).
-async fn access_log(change: AccessChange) -> anyhow::Result<()> {
-    let mut client = client::connect(&change.socket.endpoint()?).await?;
-    let answer = client
-        .override_access_log(pb::OverrideAccessLogRequest {
-            mode: change.mode.clone().unwrap_or_default(),
-            app: change.app.clone().unwrap_or_default(),
-            paths: change.paths.clone(),
-            duration_ms: change.duration.map_or(0, |duration| {
-                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-            }),
-            reset: change.reset,
-        })
-        .await
-        .map_err(explain)?
-        .into_inner();
-
-    if change.json {
-        return print_answer(&answer);
-    }
-
-    if change.reset {
-        println!(
-            "muru: put back {} change{} to the access log",
-            answer.reset,
-            if answer.reset == 1 { "" } else { "s" }
-        );
-    } else if let (Some(added), Some(duration)) = (answer.overrides.last(), change.duration)
-        && change.mode.is_some()
-    {
-        println!(
-            "muru: the access log writes {} for {}, then goes back on its own",
-            muru_edge::access::Override::from_admin_message(added).describe(),
-            muru_edge::access::format_lifetime(duration)
-        );
-    }
-
-    if answer.overrides.is_empty() {
-        println!("muru: the access log writes what the configuration says");
-        return Ok(());
-    }
-
-    // The newest decides where two cover a request, so it comes first.
-
-    println!("muru: changes in force, the newest first:");
-    let now = now_unix_ms();
-
-    for listed in answer.overrides.iter().rev() {
-        let left = Duration::from_millis(listed.until_unix_ms.saturating_sub(now));
-        println!(
-            "  {}, {} more",
-            muru_edge::access::Override::from_admin_message(listed).describe(),
-            muru_edge::access::format_lifetime(left)
-        );
-    }
-
-    Ok(())
-}
-
 /// Send one debug request for a target: an application, or app@release.
 async fn ask(
     socket: &SocketArgs,
@@ -3722,26 +3598,6 @@ async fn ask(
 }
 
 /// A worker's answer as JSON, when it answered.
-/// The 95th percentile of a worker's cumulative histogram over the
-/// signal bounds, in milliseconds: the bound holding 95 percent of the
-/// observations, infinity past the last, or none without any.
-fn signal_p95_ms(counts: &[u64]) -> Option<f64> {
-    let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
-    let total = *counts.last()?;
-
-    if total == 0 || counts.len() != bounds.len() + 1 {
-        return None;
-    }
-
-    let target = total as f64 * 0.95;
-    let index = counts.iter().position(|count| *count as f64 >= target)?;
-    Some(
-        bounds
-            .get(index)
-            .map_or(f64::INFINITY, |bound| *bound as f64 / 1000.0),
-    )
-}
-
 fn parse_result(answer: &pb::WorkerDebug) -> Option<serde_json::Value> {
     if !answer.ok {
         return None;
@@ -4231,6 +4087,20 @@ fn print_inspect(response: &pb::DebugResponse) {
             .collect();
         println!("  threads: {}", threads.join(", "));
 
+        // Section 6.4: the interval in force, whoever set it.
+
+        if let Some(us) = settings["switch_interval_us"].as_u64() {
+            println!(
+                "  switch interval: {}{}",
+                muru_config::format_switch_interval(us),
+                if settings["gil_enabled"].as_bool() == Some(false) {
+                    ", which does nothing without a GIL"
+                } else {
+                    ""
+                }
+            );
+        }
+
         if let Some(count) = result["descriptors"]["count"].as_u64() {
             println!("  {count} open descriptors");
         }
@@ -4392,6 +4262,12 @@ pub struct WebSocketsArgs {
     #[arg(long)]
     pub list: bool,
 
+    /// With --list, ask the workers about their WebSockets too: the
+    /// threads that run synchronous code for each. A worker that does
+    /// not answer within a second leaves its columns empty.
+    #[arg(long, requires = "list")]
+    pub detail: bool,
+
     /// How many to list with --list.
     #[arg(long, default_value = "100", value_name = "COUNT")]
     pub limit: u32,
@@ -4411,6 +4287,7 @@ pub async fn websockets(args: WebSocketsArgs) -> anyhow::Result<()> {
         .list_web_sockets(pb::ListWebSocketsRequest {
             app: args.app.unwrap_or_default(),
             limit: if args.list { args.limit } else { 0 },
+            detail: args.detail,
         })
         .await
         .map_err(explain)?
@@ -4438,31 +4315,7 @@ pub async fn websockets(args: WebSocketsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!(
-        "{:<20} {:<9} {:<16} {:<32} {:<16} {:>8} {:>8} {:<6} REQUEST-ID",
-        "OPENED", "FOR", "RELEASE", "PATH", "CLIENT", "RECEIVED", "SENT", "WORKER"
-    );
-
-    for socket in &list.sockets {
-        println!(
-            "{:<20} {:<9} {:<16} {:<32} {:<16} {:>8} {:>8} {:<6} {}",
-            format_time(socket.opened_unix_ms),
-            muru_dashboard::uptime(std::time::Duration::from_millis(
-                now_unix_ms().saturating_sub(socket.opened_unix_ms)
-            )),
-            format!("{}@{}", socket.app, socket.release),
-            socket.path,
-            socket.client,
-            socket.received,
-            socket.sent,
-            if socket.worker < 0 {
-                "-".to_owned()
-            } else {
-                socket.worker.to_string()
-            },
-            socket.request_id
-        );
-    }
+    crate::instances::print_table(&websocket_rows(&list.sockets, args.detail));
 
     if list.open as usize > list.sockets.len() {
         println!(
@@ -4473,6 +4326,192 @@ pub async fn websockets(args: WebSocketsArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// A value of a listing, `-` when there is none.
+fn value_or_dash(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
+}
+
+/// A worker's index as the edge gives it, negative for none.
+fn worker_or_dash(worker: i32) -> String {
+    value_or_dash((worker >= 0).then_some(worker))
+}
+
+/// The threads that run synchronous code for a request or a WebSocket,
+/// as their Python identifiers.
+fn sync_threads(said: Option<&pb::InWorker>) -> String {
+    let threads: Vec<String> = said
+        .iter()
+        .flat_map(|said| &said.sync_threads)
+        .map(u64::to_string)
+        .collect();
+    value_or_dash((!threads.is_empty()).then(|| threads.join(",")))
+}
+
+/// The table `muructl websockets --list` prints, its header first.
+fn websocket_rows(sockets: &[pb::OpenWebSocket], detail: bool) -> Vec<Vec<String>> {
+    let ago = |ms: Option<u64>| value_or_dash(ms.map(muru_dashboard::inspect::age));
+    let mut header = vec![
+        "OPENED",
+        "FOR",
+        "RELEASE",
+        "ROUTE",
+        "PATH",
+        "CLIENT",
+        "RECEIVED",
+        "LAST-RECEIVED",
+        "SENT",
+        "LAST-SENT",
+        "WORKER",
+    ];
+
+    if detail {
+        header.push("SYNC-THREADS");
+    }
+
+    header.push("REQUEST-ID");
+
+    let mut rows = vec![header.into_iter().map(str::to_owned).collect()];
+
+    for socket in sockets {
+        let mut row = vec![
+            format_time(socket.opened_unix_ms),
+            muru_dashboard::uptime(std::time::Duration::from_millis(
+                now_unix_ms().saturating_sub(socket.opened_unix_ms),
+            )),
+            format!("{}@{}", socket.app, socket.release),
+            value_or_dash(Some(&socket.route_path).filter(|path| !path.is_empty())),
+            socket.path.clone(),
+            socket.client.clone(),
+            socket.received.to_string(),
+            ago(socket.received_ago_ms),
+            socket.sent.to_string(),
+            ago(socket.sent_ago_ms),
+            worker_or_dash(socket.worker),
+        ];
+
+        if detail {
+            row.push(sync_threads(socket.in_worker.as_ref()));
+        }
+
+        row.push(socket.request_id.clone());
+        rows.push(row);
+    }
+
+    rows
+}
+
+/// The table `muructl requests --list` prints, its header first. The
+/// mount and the client class have a column when a request has one that
+/// is not the default.
+fn request_rows(requests: &[pb::InFlightRequest], detail: bool) -> Vec<Vec<String>> {
+    let named = |value: &str| !value.is_empty() && value != "default";
+    let mounts = requests.iter().any(|request| named(&request.mount));
+    let classes = requests.iter().any(|request| named(&request.client_class));
+    let text = |value: &str| value_or_dash(Some(value).filter(|value| !value.is_empty()));
+    let millis = |ms: Option<f64>| {
+        value_or_dash(ms.map(|ms| {
+            muru_edge::access::format_duration(Duration::from_secs_f64(ms.max(0.0) / 1000.0))
+        }))
+    };
+
+    let mut header = vec![
+        "AGE", "PHASE", "STAGE", "KIND", "WORKER", "PID", "THREAD", "QUEUED", "CPU", "STATUS",
+        "HEAD", "BYTES",
+    ];
+
+    if detail {
+        header.extend([
+            "PICKUP",
+            "GIL",
+            "PREPARE",
+            "LOOP",
+            "NATIVE",
+            "APPLICATION",
+            "BLOCKED",
+            "SYNC-THREADS",
+            "TIMEOUT",
+        ]);
+    }
+
+    header.push("ROUTE");
+
+    if mounts {
+        header.push("MOUNT");
+    }
+
+    if classes {
+        header.push("CLASS");
+    }
+
+    header.extend(["REQUEST", "CLIENT", "REQUEST-ID"]);
+
+    let mut rows = vec![header.into_iter().map(str::to_owned).collect()];
+
+    for request in requests {
+        let said = request.in_worker.as_ref();
+        let responding = request.status.is_some();
+        let mut row = vec![
+            muru_dashboard::inspect::age(request.age_ms),
+            match request.phase.as_str() {
+                "waiting for head" => "waiting",
+                "sending body" if request.sent_by_edge => "sending-file",
+                "sending body" => "sending",
+                other => other,
+            }
+            .to_owned(),
+            text(&request.stage),
+            request.kind.clone(),
+            worker_or_dash(request.worker),
+            value_or_dash(request.worker_pid),
+            value_or_dash(request.thread.or_else(|| said.and_then(|said| said.thread))),
+            millis(request.queue_ms),
+            millis(request.cpu_ms),
+            value_or_dash(request.status),
+            millis(request.app_ms),
+            value_or_dash(responding.then(|| muru_edge::access::format_bytes(request.bytes))),
+        ];
+
+        if detail {
+            row.extend([
+                millis(request.pickup_ms),
+                millis(request.gil_ms),
+                millis(request.prepare_ms),
+                millis(request.loop_ms),
+                value_or_dash(said.and_then(|said| said.native_thread)),
+                text(said.map_or("", |said| &said.app_phase)),
+                text(said.map_or("", |said| &said.blocked_on)),
+                sync_threads(said),
+                match said {
+                    Some(said) if said.abandoned => "abandoned",
+                    Some(said) if said.timed_out => "timed-out",
+                    Some(said) if said.exempt => "exempt",
+                    _ => "-",
+                }
+                .to_owned(),
+            ]);
+        }
+
+        row.push(text(&request.route_path));
+
+        if mounts {
+            row.push(text(&request.mount));
+        }
+
+        if classes {
+            row.push(text(&request.client_class));
+        }
+
+        row.extend([
+            format!("{} {}", request.method, request.target),
+            request.client.clone(),
+            request.request_id.clone(),
+        ]);
+        rows.push(row);
+    }
+
+    rows
 }
 
 /// Print a development run's record of one request (section 11.7).
@@ -4664,9 +4703,130 @@ pub struct RequestsArgs {
     #[arg(long)]
     pub list: bool,
 
+    /// With --list, ask the workers about their requests too: the
+    /// native ID of each one's thread, how far its application is, what
+    /// its thread waits for, the threads that run synchronous code for
+    /// it, and what the timeouts have made of it. A worker that does not
+    /// answer within a second leaves its columns empty.
+    #[arg(long, requires = "list")]
+    pub detail: bool,
+
     /// How many to list with --list.
     #[arg(long, default_value = "100", value_name = "COUNT")]
     pub limit: u32,
+
+    /// Print each request as it finishes, until interrupted, instead
+    /// of those in flight.
+    #[arg(long, conflicts_with = "list")]
+    pub follow: bool,
+
+    /// With --follow, only the requests of this release.
+    #[arg(long, requires = "follow", value_name = "RELEASE")]
+    pub release: Option<String>,
+
+    /// With --follow, only the requests of this worker group.
+    #[arg(long, requires = "follow", value_name = "GROUP")]
+    pub group: Option<String>,
+
+    /// With --follow, only the requests of this virtual host.
+    #[arg(long, requires = "follow", value_name = "NAME")]
+    pub virtual_host: Option<String>,
+
+    /// With --follow, print one request of every this many.
+    #[arg(long, requires = "follow", value_name = "COUNT")]
+    pub one_in: Option<u32>,
+
+    /// With --follow, print about this many requests a second at most.
+    #[arg(long, requires = "follow", value_name = "COUNT")]
+    pub max_per_second: Option<u32>,
+
+    /// With --follow, what to print of a query string, on top of what
+    /// the access log's setting keeps: mask or drop.
+    #[arg(long, requires = "follow", value_name = "MODE")]
+    pub query: Option<String>,
+
+    /// With --follow, only the requests that match at least one of
+    /// these request filters: a filter's name,
+    /// http-errors:STATUS (4xx, 5xx or one such as 404), slow:DURATION or
+    /// path:PATTERN, or all or none alone.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub any_of: Option<Vec<String>>,
+
+    /// With --follow, only the requests that match every one of these
+    /// request filters.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub all_of: Option<Vec<String>>,
+
+    /// With --follow, only the requests that match none of these
+    /// request filters.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub none_of: Option<Vec<String>>,
+
+    /// With --follow, say of each request which of these request filters
+    /// it matches. It leaves out no request.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub mark: Option<Vec<String>>,
+
+    /// With --follow and --one-in or --max-per-second, print every
+    /// request that matches one of these request filters, and only a
+    /// sample of the others. It chooses nothing by itself: a request has
+    /// to pass the other options too.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "FILTERS",
+        value_delimiter = ','
+    )]
+    pub keep: Option<Vec<String>>,
+
+    /// With --keep, print about this many of those requests a second at
+    /// most. --max-per-second then holds for the others alone.
+    #[arg(long, requires = "keep", value_name = "COUNT")]
+    pub keep_per_second: Option<u32>,
+
+    /// With --follow, refuse to start when a list names a request
+    /// filter that is not defined, instead of warning of it.
+    #[arg(long, requires = "follow")]
+    pub strict: bool,
+
+    /// With --follow, how long the command runs before it ends by
+    /// itself, such as 15s or 10m. It changes nothing on the server.
+    #[arg(
+        long = "for",
+        requires = "follow",
+        value_name = "DURATION",
+        value_parser = muru_config::parse_duration
+    )]
+    pub run_for: Option<Duration>,
+
+    /// With --follow, end by itself after printing this many requests.
+    #[arg(
+        long,
+        requires = "follow",
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub count: Option<u64>,
 
     #[command(flatten)]
     pub socket: SocketArgs,
@@ -4675,15 +4835,327 @@ pub struct RequestsArgs {
     pub output: JsonArgs,
 }
 
+/// A finished request as `muructl requests --follow` prints it.
+fn finished_line(request: &pb::FinishedRequest) -> String {
+    let (date, hours, minutes, seconds, millis) = muru_edge::access::civil(
+        std::time::UNIX_EPOCH + Duration::from_millis(request.started_unix_ms),
+    );
+
+    let release = if request.app.is_empty() {
+        "-".to_owned()
+    } else {
+        format!("{}@{}", request.app, request.release)
+    };
+
+    let mut line = format!(
+        "{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z {} {} {} {:.1}ms {release}",
+        request.status, request.method, request.target, request.total_ms,
+    );
+
+    if let Some(worker) = request.worker {
+        line += &format!(" worker={worker}");
+    }
+
+    if let Some(pid) = request.worker_pid {
+        line += &format!(" pid={pid}");
+    }
+
+    if let Some(end) = &request.websocket {
+        line += &format!(" websocket={}:{}", end.by, end.code);
+    }
+
+    if !request.marked.is_empty() {
+        line += &format!(" marked={}", request.marked.join(","));
+    }
+
+    if request.kept {
+        line += " kept";
+    }
+
+    line
+}
+
+/// The entries of a list of request filters given as an option, none
+/// when it was given with nothing in it.
+pub fn entries(given: &[String]) -> Vec<String> {
+    if given.iter().all(String::is_empty) {
+        return Vec::new();
+    }
+
+    given.to_vec()
+}
+
+/// What `muructl filters` shows.
+#[derive(Args)]
+pub struct FiltersArgs {
+    /// Only the filters that a list for this application may name: its
+    /// own, its project's, the node's and Muru's.
+    pub app: Option<String>,
+
+    /// Show what names the filters, each with the ones it names, instead
+    /// of the filters.
+    #[arg(long)]
+    pub used: bool,
+
+    #[command(flatten)]
+    pub socket: SocketArgs,
+
+    #[command(flatten)]
+    pub output: JsonArgs,
+}
+
+/// Show the request filters that are defined, or with `--used` what
+/// names them. A name that nothing defines is said on standard error.
+pub async fn filters(args: FiltersArgs) -> anyhow::Result<()> {
+    let mut client = client::connect(&args.socket.endpoint()?).await?;
+    let answer = client
+        .list_request_filters(pb::ListRequestFiltersRequest {
+            app: args.app.unwrap_or_default(),
+        })
+        .await
+        .map_err(explain)?
+        .into_inner();
+
+    if args.output.json {
+        return print_answer(&answer);
+    }
+
+    let cells = |texts: &[&str]| texts.iter().map(|&text| text.to_owned()).collect();
+
+    if args.used {
+        if answer.lists.is_empty() {
+            println!("nothing names a request filter");
+            return Ok(());
+        }
+
+        let mut rows: Vec<Vec<String>> = vec![cells(&["WHAT", "FILTERS"])];
+
+        for list in &answer.lists {
+            rows.push(vec![list.what.clone(), list.entries.join(", ")]);
+        }
+
+        crate::instances::print_table(&rows);
+    } else {
+        let mut rows: Vec<Vec<String>> = vec![cells(&[
+            "NAME", "LEVEL", "FOR", "PATH", "MATCHES", "USED BY",
+        ])];
+
+        for filter in &answer.filters {
+            let or_dash = |text: String| {
+                if text.is_empty() {
+                    "-".to_owned()
+                } else {
+                    text
+                }
+            };
+
+            rows.push(vec![
+                filter.name.clone(),
+                filter.level.clone(),
+                if filter.releases.is_empty() {
+                    "every application".to_owned()
+                } else {
+                    filter.releases.join(", ")
+                },
+                filter.path.clone(),
+                if filter.circular {
+                    format!("{} (nothing: a circle of names)", filter.definition)
+                } else {
+                    filter.definition.clone()
+                },
+                or_dash(filter.used_by.join("; ")),
+            ]);
+        }
+
+        crate::instances::print_table(&rows);
+    }
+
+    let undefined: std::collections::BTreeSet<&String> = answer
+        .lists
+        .iter()
+        .flat_map(|list| &list.undefined)
+        .collect();
+
+    for warning in undefined {
+        eprintln!("muru: warning: {warning}");
+    }
+
+    Ok(())
+}
+
+/// The entries of an option that says which requests to take. With
+/// nothing in it, it is refused: it reads as every request, and was
+/// likely meant as none.
+pub fn chosen(option: &str, given: &[String]) -> anyhow::Result<Vec<String>> {
+    let entries = entries(given);
+
+    if entries.is_empty() {
+        anyhow::bail!(
+            "{option} has no request filter in it; all is every request and none is no request"
+        );
+    }
+
+    Ok(entries)
+}
+
+/// The batch that comes next, or none once `until` has passed. The
+/// batch a period ends in is still waited for, which is sent at most a
+/// quarter of a second later.
+async fn next_batch(
+    batches: &mut tonic::Streaming<pb::RequestBatch>,
+    until: Option<tokio::time::Instant>,
+) -> anyhow::Result<Option<pb::RequestBatch>> {
+    let Some(until) = until else {
+        return batches.message().await.map_err(explain);
+    };
+
+    if tokio::time::Instant::now() >= until {
+        return Ok(None);
+    }
+
+    let latest = until + 2 * muru_edge::finished::INTERVAL;
+
+    match tokio::time::timeout_at(latest, batches.message()).await {
+        Ok(batch) => batch.map_err(explain),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Print the requests as they finish (section 11.12), until the stream
+/// ends, `--for` or `--count` is reached, or the command is interrupted.
+/// What the stream passed over, what sampling left out and which filters
+/// are not defined is said on standard error.
+async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
+    let any_of = args.any_of.map(|list| chosen("--any-of", &list));
+    let any_of = any_of.transpose()?.unwrap_or_default();
+    let all_of = args.all_of.map(|list| chosen("--all-of", &list));
+    let all_of = all_of.transpose()?.unwrap_or_default();
+    let keep = entries(&args.keep.unwrap_or_default());
+    let mut keep_unknown = !keep.is_empty();
+    let mut client = client::connect(&args.socket.endpoint()?).await?;
+    let mut batches = client
+        .watch_requests(pb::WatchRequestsRequest {
+            app: args.app.unwrap_or_default(),
+            release: args.release.unwrap_or_default(),
+            group: args.group.unwrap_or_default(),
+            virtual_host: args.virtual_host.unwrap_or_default(),
+            one_in: args.one_in.unwrap_or_default(),
+            max_per_second: args.max_per_second.unwrap_or_default(),
+            query: args.query.unwrap_or_default(),
+            any_of,
+            all_of,
+            none_of: entries(&args.none_of.unwrap_or_default()),
+            mark: entries(&args.mark.unwrap_or_default()),
+            keep,
+            keep_per_second: args.keep_per_second.unwrap_or_default(),
+            strict: args.strict,
+            ..Default::default()
+        })
+        .await
+        .map_err(explain)?
+        .into_inner();
+
+    let until = args
+        .run_for
+        .and_then(|period| tokio::time::Instant::now().checked_add(period));
+    let mut left = args.count;
+    let mut warned = std::collections::BTreeSet::new();
+
+    while let Some(batch) = next_batch(&mut batches, until).await? {
+        // Every batch has the entries that are not defined, and each is
+        // warned of once, by the name of the option it was given in.
+
+        for entry in &batch.unresolved {
+            if warned.insert((
+                entry.list.clone(),
+                entry.entry.clone(),
+                entry.release.clone(),
+            )) {
+                let option = format!("--{}", entry.list.replace('_', "-"));
+
+                let said = match entry.message.strip_prefix(&entry.list) {
+                    Some(rest) => format!("{option}{rest}"),
+                    None => entry.message.clone(),
+                };
+
+                eprintln!("muru: warning: {said}");
+            }
+        }
+
+        // Every batch has the count, unless what answers does not know
+        // the option, which is then said once.
+
+        if std::mem::take(&mut keep_unknown) && batch.keep_matched.is_none() {
+            eprintln!(
+                "muru: warning: the version of Muru that answers does not know --keep, so all \
+                 requests are sampled alike"
+            );
+        }
+
+        if batch.missed > 0 {
+            eprintln!(
+                "muructl: {} requests were passed over: the stream fell behind",
+                batch.missed
+            );
+        }
+
+        for request in &batch.requests {
+            if args.output.json {
+                println!("{}", serde_json::to_string(request)?);
+            } else {
+                println!("{}", finished_line(request));
+            }
+
+            if let Some(left) = &mut left {
+                *left -= 1;
+
+                if *left == 0 {
+                    return Ok(());
+                }
+            }
+        }
+
+        let shown = batch.requests.len() as u64;
+
+        if batch.matched > shown && !args.output.json {
+            // Sampling leaves out requests that --mark would have shown
+            // something of, so what it counted among them all is said.
+
+            let counts: String = batch
+                .marked
+                .iter()
+                .map(|count| format!(", {} {}", count.entry, count.requests))
+                .collect();
+
+            let kept = batch.keep_matched.map_or_else(String::new, |matched| {
+                let shown = batch.requests.iter().filter(|request| request.kept).count();
+                format!(", {shown} of the {matched} that match --keep")
+            });
+
+            eprintln!(
+                "muructl: {shown} of {} requests shown{counts}{kept}",
+                batch.matched
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Show the requests in flight now (section 11.7): counted by worker
 /// group, queued for a slot, holding a thread or on an event loop, with
 /// the oldest of each; or listed.
 pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
+    if args.follow {
+        return follow_requests(args).await;
+    }
+
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let list = client
         .list_requests(pb::ListRequestsRequest {
             app: args.app.unwrap_or_default(),
             limit: if args.list { args.limit } else { 0 },
+            detail: args.detail,
         })
         .await
         .map_err(explain)?
@@ -4768,27 +5240,7 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!(
-        "{:<8} {:<8} {:<15} {:<7} {:<40} {:<16} REQUEST-ID",
-        "AGE", "STATE", "KIND", "WORKER", "REQUEST", "CLIENT"
-    );
-
-    for request in &list.requests {
-        println!(
-            "{:<8} {:<8} {:<15} {:<7} {:<40} {:<16} {}",
-            muru_dashboard::inspect::age(request.age_ms),
-            request.state,
-            request.kind,
-            if request.worker < 0 {
-                "-".to_owned()
-            } else {
-                request.worker.to_string()
-            },
-            format!("{} {}", request.method, request.target),
-            request.client,
-            request.request_id
-        );
-    }
+    crate::instances::print_table(&request_rows(&list.requests, args.detail));
 
     if list.requests.len() < list.in_flight as usize {
         println!(
@@ -4901,6 +5353,17 @@ pub async fn daemon_reload(socket: SocketArgs, json: bool) -> anyhow::Result<()>
     }
 
     println!("muru: {}", response.message);
+
+    // Section 4.14: what it did to the applications' client classes.
+
+    for warning in &response.warnings {
+        eprintln!("muru: warning: {warning}");
+    }
+
+    for note in &response.notes {
+        eprintln!("muru: note: {note}");
+    }
+
     Ok(())
 }
 
@@ -5342,6 +5805,12 @@ pub struct ReleaseArgs {
     #[arg(long, value_name = "N")]
     pub(crate) concurrency: Option<u32>,
 
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms. A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    pub(crate) switch_interval: Option<u64>,
+
     /// The preload mode: auto, true or false.
     #[arg(long, value_name = "MODE")]
     pub(crate) preload: Option<muru_config::Preload>,
@@ -5588,6 +6057,11 @@ pub struct DeployArgs {
     /// vars would have, and change nothing.
     #[arg(long)]
     dry_run: bool,
+
+    /// With --dry-run, exit with 1 when the plan has any warning, as
+    /// when the deploy would be refused. Notes do not count.
+    #[arg(long)]
+    strict: bool,
 
     /// Record KEY=VALUE with the release, such as
     /// description=TEXT or url=URL; repeatable. Over what is filled from
@@ -6938,6 +7412,7 @@ impl ReleaseArgs {
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval,
             preload: self
                 .preload
                 .map(|value| value.as_str().to_owned())
@@ -7019,6 +7494,8 @@ impl ReleaseArgs {
 
 /// Deploy a release, or with --dry-run report what deploying it would do.
 pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
+    check_strict(args.strict, args.dry_run, "deploy")?;
+
     let source = args.source();
     let source = source
         .canonicalize()
@@ -7171,7 +7648,11 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
             print_deploy_plan(&plan);
         }
 
-        return Ok(i32::from(!plan.refusals.is_empty()));
+        return Ok(strict_code(
+            args.strict,
+            deploy_plan_warnings(&plan).count(),
+            i32::from(!plan.refusals.is_empty()),
+        ));
     }
 
     // The daemon is given the snapshot, which it holds already when the
@@ -7222,9 +7703,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
     // The deployment the application belongs to and how it was chosen,
     // with what the deploy did or warns of beside it.
 
-    for warning in &release.deploy_warnings {
-        eprintln!("muru: warning: {warning}");
-    }
+    print_warnings(&release);
 
     for note in &release.deploy_notes {
         eprintln!("muru: note: {note}");
@@ -7331,6 +7810,17 @@ pub(crate) fn metadata_in_order(
         .collect()
 }
 
+/// What a deploy's plan warns of, which is what the deploy would: the
+/// daemon's own warnings, what a snapshot leaves out that the release
+/// names, and each limit it asks for that a cap would lower (section
+/// 4.6).
+fn deploy_plan_warnings(plan: &pb::DeployPlan) -> impl Iterator<Item = &String> {
+    plan.warnings
+        .iter()
+        .chain(&plan.source_notes)
+        .chain(&plan.lowered)
+}
+
 /// A deploy's plan as people read it: the release, each setting with
 /// the layer it would come from, and what happens around it.
 fn print_deploy_plan(plan: &pb::DeployPlan) {
@@ -7344,7 +7834,7 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
         return;
     }
 
-    for warning in &plan.warnings {
+    for warning in deploy_plan_warnings(plan) {
         eprintln!("muru: warning: {warning}");
     }
 
@@ -7401,10 +7891,6 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
             planned.digest
         );
         println!("    the release would run from {}", planned.path);
-
-        for note in &plan.source_notes {
-            println!("    {note}");
-        }
     }
 
     for (key, value) in metadata_in_order(&plan.metadata) {
@@ -7489,12 +7975,6 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
     // Issue 1054: the release's places and vars beside its variables.
 
     for line in named_lines(&plan.places, &plan.vars, &plan.named_error) {
-        println!("  {line}");
-    }
-
-    // Section 4.6: each limit the release asks for that a cap lowers.
-
-    for line in &plan.lowered {
         println!("  {line}");
     }
 
@@ -8611,6 +9091,7 @@ pub async fn rollout(command: RolloutCommand) -> anyhow::Result<()> {
                 "muru: release {}@{} is {} and serving",
                 release.app, release.id, release.state
             );
+            print_warnings(&release);
             Ok(())
         }
         RolloutCommand::Status {
@@ -8845,9 +9326,9 @@ pub enum AppCommand {
     Set(Box<AppSetArgs>),
 
     /// Remove release settings from the application, by key: processes,
-    /// threads, sync_threads, concurrency, max_requests, max_lifetime,
-    /// max_surge, max_unavailable, keep_releases, timeouts.KEY, memory.KEY, env.NAME,
-    /// or env for every variable.
+    /// threads, sync_threads, concurrency, switch_interval, max_requests,
+    /// max_lifetime, max_surge, max_unavailable, keep_releases,
+    /// timeouts.KEY, memory.KEY, env.NAME, or env for every variable.
     Unset(Box<AppUnsetArgs>),
 
     /// Show the release settings the application gives its releases.
@@ -8885,6 +9366,12 @@ pub struct AppSetArgs {
     /// Requests an ASGI worker's event loop takes at once.
     #[arg(long, value_name = "N")]
     concurrency: Option<u32>,
+
+    /// How long a thread computing in Python keeps the GIL once another
+    /// waits for it, for example 2ms. A
+    /// value the application's own code sets holds over it.
+    #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_switch_interval)]
+    switch_interval: Option<u64>,
 
     /// Replace a worker after this many requests, with jitter.
     #[arg(long, value_name = "N")]
@@ -9025,10 +9512,13 @@ impl AppSetArgs {
                 })
                 .collect(),
             client_classes: Vec::new(),
+            request_filters: Vec::new(),
+            warnings: Vec::new(),
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
             concurrency: self.concurrency,
+            switch_interval_us: self.switch_interval,
             max_requests: self.max_requests,
             max_lifetime_ms: self
                 .max_lifetime
@@ -9317,6 +9807,10 @@ fn report_app_settings(app: &str, settings: &pb::AppSettings, json: bool) -> any
 
     if !settings.limits.is_empty() {
         println!("muru: {app}'s limits cap what its releases ask, those serving now included");
+    }
+
+    for warning in &settings.warnings {
+        eprintln!("muru: warning: {warning}");
     }
 
     if !settings.notice.is_empty() {
@@ -11997,6 +12491,14 @@ pub async fn release_wait(
     Ok(())
 }
 
+/// What a deploy, a rollback or a promotion warns of about the release
+/// it moved the traffic to.
+fn print_warnings(release: &pb::Release) {
+    for warning in &release.deploy_warnings {
+        eprintln!("muru: warning: {warning}");
+    }
+}
+
 /// Roll an application back to its previous release.
 pub async fn rollback(app: String, socket: SocketArgs, json: bool) -> anyhow::Result<()> {
     let mut client = client::connect(&socket.endpoint()?).await?;
@@ -12014,6 +12516,7 @@ pub async fn rollback(app: String, socket: SocketArgs, json: bool) -> anyhow::Re
         "muru: rolled back to {}@{} ({})",
         release.app, release.id, release.state
     );
+    print_warnings(&release);
     Ok(())
 }
 
@@ -12057,6 +12560,11 @@ pub struct ApplyArgs {
     /// Report what would change and change nothing.
     #[arg(long)]
     dry_run: bool,
+
+    /// With --dry-run, exit with 1 when the plan has any warning, as for
+    /// an error, whether or not changes are planned. Notes do not count.
+    #[arg(long)]
+    strict: bool,
 
     /// Also remove what the files do not contain, of the deployments
     /// they belong to. The deployment default is reached only with
@@ -12108,8 +12616,10 @@ pub struct ApplyArgs {
 
 /// Apply declarative configuration. The exit code is 0 when nothing
 /// changed or everything applied, 2 for a dry run with changes planned
-/// and 1 for errors.
+/// and 1 for errors, and with --strict for a dry run with a warning.
 pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
+    check_strict(args.strict, args.dry_run, "apply")?;
+
     let Loaded {
         documents,
         files,
@@ -12161,7 +12671,11 @@ pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
         }
     }
 
-    Ok(exit_code(&report, args.dry_run))
+    Ok(strict_code(
+        args.strict,
+        report.warnings.len(),
+        exit_code(&report, args.dry_run),
+    ))
 }
 
 /// The configuration subcommands.
@@ -13063,6 +13577,40 @@ fn exit_code(report: &pb::ConfigReport, planning: bool) -> i32 {
     0
 }
 
+/// Refuse `--strict` on a deploy or an apply that is not a dry run (issue
+/// 1423), before anything is asked of the daemon: it goes ahead and
+/// warns, and a script that gave the flag would take it to have stopped.
+/// Not left to clap, whose exit code of 2 a script reads as changes
+/// planned.
+fn check_strict(strict: bool, dry_run: bool, command: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !strict || dry_run,
+        "--strict is for a dry run: give it with --dry-run. muructl {command} without --dry-run \
+         goes ahead and warns"
+    );
+    Ok(())
+}
+
+/// The exit code of a dry run or a check whose code is `code` without
+/// `--strict` (section 10.4, issue 1423): with it any warning makes it 1.
+/// When `--strict` alone is why, a line on standard error says so, as the
+/// last one, so that a warning can be told from a refusal.
+pub(crate) fn strict_code(strict: bool, warnings: usize, code: i32) -> i32 {
+    if !strict || warnings == 0 || code == 1 {
+        return code;
+    }
+
+    eprintln!(
+        "muru: --strict: {}",
+        if warnings == 1 {
+            "1 warning is treated as an error".to_owned()
+        } else {
+            format!("{warnings} warnings are treated as errors")
+        }
+    );
+    1
+}
+
 /// The time now, as Unix milliseconds.
 pub(crate) fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -13101,12 +13649,30 @@ fn warn_past_retention(answer: &pb::ListEventsResponse) {
     }
 }
 
-/// Show or follow the events: the newest `lines` of them, or with
-/// `after` the first `lines` after that sequence number.
+/// The filter the options of `muructl events` ask for.
+pub fn event_filter(
+    types: Vec<String>,
+    app: Option<String>,
+    level: Option<String>,
+    since: Option<std::time::Duration>,
+) -> pb::EventFilter {
+    pb::EventFilter {
+        types,
+        app: app.unwrap_or_default(),
+        level: level.unwrap_or_default(),
+        since_unix_ms: since.map_or(0, |since| {
+            now_unix_ms().saturating_sub(since.as_millis() as u64)
+        }),
+    }
+}
+
+/// Show or follow the events a filter lets through: the newest `lines`
+/// of them, or with `after` the first `lines` after that sequence number.
 pub async fn events(
     follow: bool,
     after: Option<u64>,
     lines: u32,
+    filter: pb::EventFilter,
     socket: SocketArgs,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -13118,11 +13684,13 @@ pub async fn events(
                 after,
                 limit: lines,
                 last: 0,
+                filter: Some(filter),
             },
             None => pb::ListEventsRequest {
                 after: 0,
                 limit: 0,
                 last: lines,
+                filter: Some(filter),
             },
         };
 
@@ -13154,16 +13722,18 @@ pub async fn events(
 
     match after {
         None => {
-            backlog = client
+            let page = client
                 .list_events(pb::ListEventsRequest {
                     after: 0,
                     limit: 0,
                     last: lines,
+                    filter: Some(filter.clone()),
                 })
                 .await
                 .map_err(explain)?
-                .into_inner()
-                .events;
+                .into_inner();
+            warn_past_retention(&page);
+            backlog = page.events;
         }
         Some(after) => loop {
             let cursor = backlog
@@ -13174,6 +13744,7 @@ pub async fn events(
                     after: cursor,
                     limit: 1000,
                     last: 0,
+                    filter: Some(filter.clone()),
                 })
                 .await
                 .map_err(explain)?
@@ -13204,7 +13775,11 @@ pub async fn events(
     }
 
     let mut stream = client
-        .watch_events(pb::WatchEventsRequest { after, last: 0 })
+        .watch_events(pb::WatchEventsRequest {
+            after,
+            last: 0,
+            filter: Some(filter),
+        })
         .await
         .map_err(explain)?
         .into_inner();
@@ -13643,8 +14218,16 @@ pub async fn command_logs(args: CommandLogsArgs) -> anyhow::Result<()> {
     while let Some(line) = lines.next().await {
         let line = line.map_err(explain)?;
 
+        if line.skipped_bytes > 0 {
+            eprintln!(
+                "{}",
+                muru_controller::logs::skipped_notice(line.skipped_bytes)
+            );
+            continue;
+        }
+
         if args.json {
-            println!("{}", serde_json::to_string(&line)?);
+            println!("{}", log_line_json(&line));
             continue;
         }
 
@@ -14540,6 +15123,24 @@ impl LogsListArgs {
     }
 }
 
+/// A log line as `--json` prints it: its application, release and
+/// text, in that order.
+fn log_line_json(line: &pb::LogLine) -> String {
+    #[derive(serde::Serialize)]
+    struct Shown<'a> {
+        app: &'a str,
+        release: &'a str,
+        line: &'a str,
+    }
+
+    serde_json::to_string(&Shown {
+        app: &line.app,
+        release: &line.release,
+        line: &line.line,
+    })
+    .unwrap_or_default()
+}
+
 /// The lines `muructl logs` prints, from the daemon or from a file.
 type LogLines = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = anyhow::Result<pb::LogLine>>>>;
 
@@ -14561,6 +15162,18 @@ pub async fn logs(args: LogsArgs) -> anyhow::Result<()> {
     while let Some(line) = lines.next().await {
         let line = line?;
 
+        // Issue 1413: a follower that fell behind what was written was
+        // moved to the file's last lines, which is said beside the
+        // lines and not among them.
+
+        if line.skipped_bytes > 0 {
+            eprintln!(
+                "{}",
+                muru_controller::logs::skipped_notice(line.skipped_bytes)
+            );
+            continue;
+        }
+
         if let Some(names) = &named {
             let of_host = serde_json::from_str::<serde_json::Value>(&line.line)
                 .ok()
@@ -14577,7 +15190,7 @@ pub async fn logs(args: LogsArgs) -> anyhow::Result<()> {
 
         match (args.access, args.json) {
             (true, false) => println!("{}", format_access_line(&line.line, !args.no_timestamps)),
-            (false, true) => println!("{}", serde_json::to_string(&line)?),
+            (false, true) => println!("{}", log_line_json(&line)),
             (true, true) => println!("{}", line.line),
             (false, false) if args.no_timestamps => {
                 println!("{}", muru_common::log::split_time(&line.line).1);
@@ -14770,13 +15383,7 @@ fn file_log_lines(
     }
 
     let lines = muru_controller::logs::tail(path, args.lines as usize, args.follow);
-    let stream = lines.map(move |line| {
-        Ok(pb::LogLine {
-            app: app.clone(),
-            release: release.clone(),
-            line,
-        })
-    });
+    let stream = lines.map(move |line| Ok(line.into_message(&app, &release)));
 
     Ok((Box::pin(stream), named))
 }
@@ -14814,12 +15421,7 @@ async fn own_log_lines(args: &LogsArgs) -> anyhow::Result<LogLines> {
 
             let lines = muru_controller::logs::tail(path, args.lines as usize, args.follow);
 
-            Ok(Box::pin(lines.map(|line| {
-                Ok(pb::LogLine {
-                    line,
-                    ..pb::LogLine::default()
-                })
-            })))
+            Ok(Box::pin(lines.map(|line| Ok(line.into_message("", "")))))
         }
     }
 }
@@ -17300,6 +17902,7 @@ tls = { ca = "ca.pem" }
             subject: "shop@r1".to_owned(),
             level: "info".to_owned(),
             message: "a message".to_owned(),
+            data: None,
         };
         let lines = super::events_table(&[
             event(9, "release.ready"),
@@ -17480,6 +18083,53 @@ up 1 1700000000000
         assert_eq!(samples[0]["labels"]["path"], "a\"b\\c\nd");
         assert_eq!(samples[0]["labels"]["x"], "1");
         assert_eq!(samples[0]["value"], "NaN");
+    }
+
+    #[test]
+    fn strict_makes_a_warning_1_and_changes_no_other_exit_code() {
+        // The code without --strict, whether there are warnings, and the
+        // code with it (issue 1423).
+
+        for (code, warnings, strict) in [
+            (0, 0, 0),
+            (0, 1, 1),
+            (1, 0, 1),
+            (1, 2, 1),
+            (2, 0, 2),
+            (2, 2, 1),
+        ] {
+            assert_eq!(super::strict_code(true, warnings, code), strict);
+            assert_eq!(super::strict_code(false, warnings, code), code);
+        }
+
+        assert!(super::check_strict(true, true, "apply").is_ok());
+        assert!(super::check_strict(false, false, "apply").is_ok());
+        let refused = super::check_strict(true, false, "apply").unwrap_err();
+        assert!(
+            refused.to_string().contains("give it with --dry-run"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_deploys_plan_warns_of_all_the_deploy_would_and_not_of_its_notes() {
+        let plan = super::pb::DeployPlan {
+            warnings: vec!["a class nothing defines".to_owned()],
+            source_notes: vec!["a place left out of the snapshot".to_owned()],
+            lowered: vec!["a limit a cap lowers".to_owned()],
+            notes: vec!["the application moves".to_owned()],
+            ..Default::default()
+        };
+        let warnings: Vec<&String> = super::deploy_plan_warnings(&plan).collect();
+
+        assert_eq!(
+            warnings,
+            [
+                "a class nothing defines",
+                "a place left out of the snapshot",
+                "a limit a cap lowers"
+            ]
+        );
     }
 
     #[test]

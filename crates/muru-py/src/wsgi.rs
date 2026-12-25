@@ -27,7 +27,8 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
 use crate::handoff::{Handoff, WsgiToAsgi};
-use crate::pool::{Interrupt, Shared};
+use crate::pool::{Interrupt, Shared, Wait};
+use crate::timing::AppPhase;
 
 /// SERVER_SOFTWARE: Muru's name and version, the version in the form
 /// PyPI gives it (0.1.0a10 for Cargo's 0.1.0-alpha.10), so it matches
@@ -119,6 +120,9 @@ pub enum Outgoing {
         /// Held now, rather than let go.
         held: bool,
     },
+    /// How far the request has got (section 5.5, issue 1451): the edge is
+    /// told with a PROGRESS frame, unless its response has ended.
+    Progress(Box<pb::Progress>),
     /// The request is over: the application returned and its iterable was
     /// closed. Sent explicitly, because the `start_response` object that
     /// also holds a sender can outlive the request when a framework keeps
@@ -144,7 +148,7 @@ impl Sink {
             Err(TrySendError::Full(item)) => {
                 let tx = &self.tx;
                 let interrupt = &self.interrupt;
-                py.detach(|| match interrupt.block_on(tx.send(item)) {
+                py.detach(|| match interrupt.block_on(Wait::Output, tx.send(item)) {
                     Some(sent) => sent.is_ok(),
                     None => true,
                 })
@@ -161,6 +165,9 @@ struct HeadState {
     /// The request was handed to the event loop, so whatever the WSGI
     /// code goes on to produce is ignored (section 6.14).
     handed_off: bool,
+    /// How much of the body is still to come, once the head has been
+    /// sent with a Content-Length.
+    body_left: Option<u64>,
 }
 
 /// The `start_response` callable handed to the application, which also
@@ -178,6 +185,9 @@ pub struct StartResponse {
     trace: Option<Arc<crate::record::Trace>>,
     /// Where the request's time goes before its head (section 5.3).
     timing: Option<Arc<crate::timing::Timing>>,
+    /// How its mount answers a path hint, which ends the response with
+    /// its head (section 4.9).
+    hints: Option<Arc<crate::sendfile::Hints>>,
 }
 
 impl StartResponse {
@@ -185,9 +195,11 @@ impl StartResponse {
         tx: mpsc::Sender<Outgoing>,
         shared: Arc<Shared>,
         request: u64,
+        mount: &str,
         interrupt: Arc<Interrupt>,
     ) -> Self {
         let (trace, timing) = shared.request_marks(request);
+        let hints = shared.sendfile.get(mount).cloned();
 
         Self {
             state: Mutex::new(HeadState {
@@ -195,10 +207,12 @@ impl StartResponse {
                 headers: Vec::new(),
                 sent: false,
                 handed_off: false,
+                body_left: None,
             }),
             sink: Sink { tx, interrupt },
             trace,
             timing,
+            hints,
             shared,
             request,
         }
@@ -232,6 +246,8 @@ impl StartResponse {
         })?;
         state.sent = true;
         let headers = std::mem::take(&mut state.headers);
+        let length = content_length(&headers);
+        state.body_left = length;
         drop(state);
         let flush = flush_policy(&headers);
 
@@ -247,6 +263,18 @@ impl StartResponse {
 
         if let Some(timing) = &self.timing {
             timing.head();
+        }
+
+        // Section 4.9: the file of a path hint takes the place of the
+        // body, so the response ends here as an empty one does.
+
+        if length == Some(0)
+            || self
+                .hints
+                .as_ref()
+                .is_some_and(|hints| hints.hinted(&headers))
+        {
+            self.response_ends();
         }
 
         if self.sink.send(
@@ -271,6 +299,10 @@ impl StartResponse {
 
         self.ensure_head_sent(py)?;
 
+        if self.is_last(data.len()) {
+            self.response_ends();
+        }
+
         if self.sink.send(py, Outgoing::Body(data)) {
             Ok(())
         } else {
@@ -287,11 +319,32 @@ impl StartResponse {
             return None;
         }
 
-        state
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(b"content-length"))
-            .and_then(|(_, value)| std::str::from_utf8(value).ok()?.trim().parse().ok())
+        content_length(&state.headers)
+    }
+
+    /// Whether a piece of the body of this length is the last the
+    /// Content-Length has room for.
+    fn is_last(&self, length: usize) -> bool {
+        let mut state = self.state.lock().expect("head state poisoned");
+
+        let Some(left) = state.body_left.filter(|left| *left > 0) else {
+            return false;
+        };
+
+        let left = left.saturating_sub(length as u64);
+        state.body_left = Some(left);
+        left == 0
+    }
+
+    /// What is sent next ends the response, and the link says with it
+    /// what CPU time the request has used (section 5.3, issue 1453): read
+    /// here, by the thread that has used it. Code that runs for the
+    /// request after this, such as the response's `close()`, is in the
+    /// worker's total and not in the request's.
+    fn response_ends(&self) {
+        if let Some(timing) = &self.timing {
+            timing.cpu_read(crate::cpu::this_thread);
+        }
     }
 
     /// Hand the whole body to the edge as a range of a file (section 5.7).
@@ -303,6 +356,7 @@ impl StartResponse {
         length: u64,
     ) -> PyResult<()> {
         self.ensure_head_sent(py)?;
+        self.response_ends();
 
         if self.sink.send(
             py,
@@ -331,6 +385,7 @@ impl StartResponse {
     /// error if no output had reached it yet, and truncates the response
     /// otherwise.
     fn abort(&self, py: Python<'_>, message: &str, reason: &str, detail: String) {
+        self.response_ends();
         self.sink.send(
             py,
             Outgoing::Abort {
@@ -417,6 +472,14 @@ impl StartResponse {
 
         self.send_body(py, bytes_from_py(data))
     }
+}
+
+/// The length a response's Content-Length header gives.
+fn content_length(headers: &[(Vec<u8>, Vec<u8>)]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(b"content-length"))
+        .and_then(|(_, value)| std::str::from_utf8(value).ok()?.trim().parse().ok())
 }
 
 /// Check and latin-1 encode the headers given to start_response.
@@ -643,7 +706,7 @@ impl InputState {
         {
             let interrupt = &self.interrupt;
             py.detach(|| {
-                let _ = interrupt.block_on(tx.send(item));
+                let _ = interrupt.block_on(Wait::Output, tx.send(item));
             });
         }
 
@@ -652,7 +715,7 @@ impl InputState {
             Err(TryRecvError::Empty) => {
                 let rx = &mut self.rx;
                 let interrupt = &self.interrupt;
-                py.detach(|| interrupt.block_on(rx.recv()).flatten())
+                py.detach(|| interrupt.block_on(Wait::Input, rx.recv()).flatten())
             }
             Err(TryRecvError::Disconnected) => None,
         };
@@ -1148,13 +1211,26 @@ pub fn run(
     let announce = head.expect_continue.then(|| tx.clone());
     let finished = tx.clone();
     let bridge_tx = tx.clone();
-    let started = StartResponse::new(tx, Arc::clone(shared), request, Arc::clone(&interrupt));
+    let started = StartResponse::new(
+        tx,
+        Arc::clone(shared),
+        request,
+        &head.mount,
+        Arc::clone(&interrupt),
+    );
     let pickup = crate::pool::take_pickup();
 
     // Section 5.3: the thread took the job, then waited for the GIL.
 
     if let (Some(timing), Some(pickup)) = (&started.timing, pickup) {
         timing.picked_up(pickup.ready_mono_ns, pickup.waited);
+    }
+
+    // Issue 1408: the application thread the request runs on, for its
+    // access record.
+
+    if let (Some(timing), Some(thread)) = (&started.timing, crate::pool::thread_index()) {
+        timing.ran_on(thread);
     }
 
     if let Some(trace) = &started.trace {
@@ -1198,6 +1274,11 @@ pub fn run(
     // the response.
 
     if handed_off {
+        // What the thread did for it after the handoff is the request's
+        // too.
+
+        start_response.get().response_ends();
+
         if let Err(error) = &result {
             report(
                 py,
@@ -1259,6 +1340,13 @@ pub fn run(
         } else if !broken_pipe {
             start_response.abort(py, &message, reason, describe(py, &error));
         }
+    }
+
+    // Nothing of the application runs after this, so the reading is the
+    // thread's for the whole job too.
+
+    if let Some(timing) = &start_response.get().timing {
+        crate::pool::job_used(timing.cpu_read(crate::cpu::this_thread));
     }
 
     let sink = Sink {
@@ -1337,6 +1425,7 @@ fn run_app<'py>(
 
     if let Some(timing) = &start_response.get().timing {
         timing.called();
+        timing.enter(AppPhase::Call);
     }
 
     let result = app.bind(py).call1((environ, start_response))?;
@@ -1363,6 +1452,16 @@ fn run_app<'py>(
 
     let cancelled = handoff.cancelled.as_ref();
 
+    // Section 11.7: how far the application is, for a request in flight
+    // that is looked at.
+
+    let enter = |phase| {
+        if let Some(timing) = &start_response.get().timing {
+            timing.enter(phase);
+        }
+    };
+    enter(AppPhase::Iteration);
+
     // Section 6.5: a file the edge can send itself goes by descriptor;
     // anything else is iterated.
 
@@ -1375,11 +1474,14 @@ fn run_app<'py>(
     // An error from close() is reported but does not fail a response that
     // has been fully produced.
 
-    if let Ok(close) = result.getattr(intern!(py, "close"))
-        && let Err(error) = close.call0()
-    {
-        report(py, &error, "the response's close() raised an exception");
+    if let Ok(close) = result.getattr(intern!(py, "close")) {
+        enter(AppPhase::Close);
+
+        if let Err(error) = close.call0() {
+            report(py, &error, "the response's close() raised an exception");
+        }
     }
+
     outcome
 }
 

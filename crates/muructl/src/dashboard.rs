@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use muru_dashboard::{Data, History, MetricsSource, RequestRow, Sampler, Source, Summary, Worker};
+use muru_dashboard::{Data, History, MetricsSource, RequestRow, Source, Summary, Worker};
 use muru_edge::Pools;
 use muru_edge::access::{AccessLog, RING_CAPACITY, Record, format_bytes, format_duration};
 
@@ -60,6 +60,8 @@ pub struct Inputs {
     pub recorder: Option<Arc<muru_edge::recorder::Recorder>>,
     /// The run's tunnel, when it has one (section 13.17).
     pub tunnel: Option<crate::run_tunnel::Shared>,
+    /// The history the run records every second.
+    pub history: Arc<History>,
 }
 
 /// Bind the dashboard's address, which must be on loopback.
@@ -98,40 +100,15 @@ pub async fn start(
         })
     });
 
-    // Section 10.7: a point of history a second for the charts, from
-    // the same counters the metrics show.
+    // Section 10.7: the charts draw the history the run records every
+    // second, from the same counters the metrics show.
 
-    let history = Arc::new(History::new());
-    let recorder = Arc::clone(&history);
+    let history = Arc::clone(&inputs.history);
     let debug = crate::run_admin::debug_source(
         Arc::clone(&inputs.host),
         inputs.label.clone(),
         Arc::clone(&inputs.release),
     );
-    let sampled_pools = Arc::clone(&inputs.pools);
-    let sampled_log = Arc::clone(&inputs.access_log);
-    let sampled_connections = inputs.connections.clone();
-    let sampled_processes = Arc::clone(&inputs.processes);
-    tokio::spawn(async move {
-        let mut sampler = Sampler::default();
-        let mut ticks = tokio::time::interval(Duration::from_secs(1));
-
-        loop {
-            ticks.tick().await;
-            let routing = sampled_pools.current();
-            let samples =
-                sampled_processes.edge_samples(&sampled_log, &routing, &sampled_connections);
-            let workers = routing.default_pool().workers().len() as u64;
-            let reading = muru_controller::dashboard::reading(&samples, workers);
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs());
-
-            if let Some(point) = sampler.observe(now, reading) {
-                recorder.record(point);
-            }
-        }
-    });
     let run_processes = Arc::clone(&inputs.processes);
     let processes: muru_dashboard::ProcessesSource = Arc::new(move || {
         let run_processes = Arc::clone(&run_processes);

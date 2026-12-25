@@ -466,6 +466,54 @@ mod tests {
         assert_eq!(Counters::default().p95_ms(), None);
     }
 
+    /// Issue 1455: a gate of 45 seconds passes a release whose requests
+    /// take 20, and fails one whose requests take a minute and a half.
+    #[test]
+    fn a_percentile_above_ten_seconds_is_a_figure() {
+        let within = |bound: &str| {
+            let samples: Vec<Sample> = ["10", "30", "60", "120", "300", "+Inf"]
+                .iter()
+                .map(|le| {
+                    let limit: f64 = le.parse().unwrap_or(f64::INFINITY);
+
+                    let count = if limit >= bound.parse().unwrap() {
+                        200.0
+                    } else {
+                        0.0
+                    };
+                    sample(
+                        "muru_request_duration_seconds_bucket",
+                        &[
+                            ("app", "shop"),
+                            ("release", "r2"),
+                            ("phase", "total"),
+                            ("le", le),
+                        ],
+                        count,
+                    )
+                })
+                .collect();
+            Counters {
+                total: 200.0,
+                ..Counters::from_samples(&samples, "shop", "r2")
+            }
+        };
+        let gates = RolloutGates {
+            max_p95_ms: Some(45_000),
+            ..gates()
+        };
+
+        assert_eq!(within("30").p95_ms(), Some(30_000.0));
+        assert_eq!(
+            judge(&within("30"), &Counters::default(), &gates),
+            Verdict::Pass
+        );
+        assert_eq!(
+            judge(&within("120"), &Counters::default(), &gates),
+            Verdict::Fail("p95 120000 ms over the limit of 45000 ms (baseline none)".to_owned())
+        );
+    }
+
     #[test]
     fn gates_judge_against_limits_and_the_baseline() {
         let good = counters(100.0, 0.0, 100.0);

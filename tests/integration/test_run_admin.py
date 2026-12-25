@@ -7,6 +7,7 @@ without a flag, and the commands that manage the daemon's state say so."""
 from __future__ import annotations
 
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -267,31 +268,6 @@ def test_the_commands_reach_a_development_run(runtime: Path) -> None:
         assert "workers of plain-wsgi@r1 marked to be replaced" in rolling, rolling
         assert "the restart of plain-wsgi@r1 has finished" in rolling, rolling
         assert server.wait_for_log(": restart.finished: the ")
-
-        # A change to what the access log writes goes into the run's edge
-        # at once and is printed as the daemon records it.
-
-        quiet = muructl(
-            runtime,
-            "logging",
-            "access",
-            "off",
-            "--path",
-            "/quiet",
-            "--for",
-            "1m",
-            cwd=support.FIXTURES,
-        ).stdout
-        assert "the access log writes no request to /quiet for 1m00s" in quiet, quiet
-        assert "  no request to /quiet, " in quiet, quiet
-        assert server.wait_for_log("muru: access_log.changed: the access log writes no request")
-        server.get("/quiet")
-        server.get("/marker")
-        assert server.wait_for_log(" GET /marker ")
-        assert " GET /quiet " not in server.log()
-        reset = muructl(runtime, "logging", "access", "--reset", cwd=support.FIXTURES).stdout
-        assert "put back 1 change to the access log" in reset, reset
-        assert "writes what the configuration says" in reset
 
         # What manages the daemon's state says it needs the daemon.
 
@@ -972,16 +948,18 @@ def application(environ, start_response):
     elif environ["PATH_INFO"] == "/slow":
         time.sleep(float(environ["QUERY_STRING"]))
     elif environ["PATH_INFO"] == "/stream":
-        return stream(environ, start_response)
+        return stream(environ, start_response, lambda wait: breakpoint(timeout=wait))
+    elif environ["PATH_INFO"] == "/stuck":
+        return stream(environ, start_response, time.sleep)
 
     start_response("200 OK", [("Content-Type", "text/plain")])
     return [f"value={value}".encode()]
 
 
-def stream(environ, start_response):
+def stream(environ, start_response, pause):
     start_response("200 OK", [("Content-Type", "text/plain"), ("X-Accel-Buffering", "no")])
     yield b"first,"
-    breakpoint(timeout=float(environ["QUERY_STRING"]))
+    pause(float(environ["QUERY_STRING"]))
     yield b"second"
 """
 
@@ -1048,6 +1026,17 @@ def test_a_request_held_at_a_breakpoint_outlasts_its_deadline(
 
         streamed = server.get("/stream?4")
         assert (streamed.status, streamed.body) == (200, b"first,second"), streamed
+
+        # One that is stuck there with nothing holding it is ended by that
+        # timeout, though its worker says every second that the request is
+        # on its thread still (issue 1451).
+
+        began = time.monotonic()
+
+        with pytest.raises((OSError, http.client.HTTPException)):
+            server.get("/stuck?6")
+
+        assert 1.5 < time.monotonic() - began < 4
     finally:
         server.stop()
 

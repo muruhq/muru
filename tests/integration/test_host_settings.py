@@ -178,8 +178,8 @@ canonical_redirect = true
 
 [host.quiet]
 names = ["quiet.test"]
-access_log = "errors"
-access_log_exclude = ["/missing-and-left-out"]
+access_log = "http-errors"
+access_log_exclude = ["path:/missing-and-left-out"]
 
 [[route]]
 host = "shop"

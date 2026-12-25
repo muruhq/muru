@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::asgi::{self, Channel};
-use crate::pool::{Interrupt, Pool, Shared};
+use crate::pool::{Interrupt, Pool, Shared, Wait};
 use crate::wsgi::{Input, Outgoing, Sink, StartResponse};
 
 /// One WSGI request's link to its handoff: the channel, once the request
@@ -141,7 +141,7 @@ impl WsgiToAsgi {
             Err(TrySendError::Full(item)) => {
                 let tx = &self.tx;
                 let interrupt = &self.interrupt;
-                py.detach(|| match interrupt.block_on(tx.send(item)) {
+                py.detach(|| match interrupt.block_on(Wait::Output, tx.send(item)) {
                     Some(sent) => sent.is_ok(),
                     None => false,
                 })
@@ -424,11 +424,15 @@ impl AsgiToWsgi {
         // Section 5.3: the stretches before the application are those of
         // the ASGI side, where the request started.
 
-        if let Some(timing) = self.shared.request_timing(request) {
+        let timing = self.shared.request_timing(request);
+
+        if let Some(timing) = &timing {
             timing.hand_off();
         }
 
-        let job: crate::pool::Job = Box::new(move |py| {
+        let reads_cpu = timing.is_some_and(|timing| timing.reads_cpu());
+        let served_by = Arc::clone(&shared);
+        let job = crate::pool::Job::serving(served_by, request, reads_cpu, move |py| {
             crate::signals::HANDOFF_WAIT.record(handed.elapsed());
             let sink = Sink {
                 tx: tx.clone(),
@@ -449,14 +453,15 @@ impl AsgiToWsgi {
                     },
                 );
                 sink.send(py, Outgoing::Finished);
+                shared.request_off_thread(request);
                 return;
             }
 
             if !sink.send(py, Outgoing::Handoff { to_loop: false }) {
+                shared.request_off_thread(request);
                 return;
             }
 
-            shared.request_on_this_thread(request);
             let offer = Handoff {
                 enabled: false,
                 slot: Arc::new(Slot::default()),
@@ -478,6 +483,11 @@ impl AsgiToWsgi {
             crate::wsgi::run(
                 py, &shared, request, &app, head, &uploads, body, tx, &offer, interrupt,
             );
+
+            // The link's task finishes the request, once its response has
+            // gone, and the thread may have another by then.
+
+            shared.request_off_thread(request);
 
             // SAFETY: as above; this is the exit paired with the enter.
 
