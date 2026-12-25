@@ -736,7 +736,7 @@ pub const LIVE_WORKER_SLOTS: &str = "live_worker_slots";
 
 /// The histogram buckets in seconds, each with the `le` label it is
 /// written with; the +Inf bucket is implied.
-const BUCKETS: [(f64, &str); 13] = [
+const BUCKETS: [(f64, &str); 17] = [
     (0.001, "0.001"),
     (0.0025, "0.0025"),
     (0.005, "0.005"),
@@ -750,12 +750,15 @@ const BUCKETS: [(f64, &str); 13] = [
     (2.5, "2.5"),
     (5.0, "5"),
     (10.0, "10"),
+    (30.0, "30"),
+    (60.0, "60"),
+    (120.0, "120"),
+    (300.0, "300"),
 ];
 
-/// The buckets of the histograms of a request's phases, in seconds, with
-/// their `le` labels: those of `BUCKETS` with six below a millisecond
-/// before them, since the time the edge and the link take of a request
-/// is tens of microseconds.
+/// The buckets of the histograms of the client's part of a request and of
+/// opening a connection, in seconds, with their `le` labels: those of
+/// `BUCKETS` to 10 seconds, with six below a millisecond before them.
 const FINE_BUCKETS: [(f64, &str); 19] = [
     (0.00001, "0.00001"),
     (0.000025, "0.000025"),
@@ -778,8 +781,8 @@ const FINE_BUCKETS: [(f64, &str); 19] = [
     (10.0, "10"),
 ];
 
-/// The buckets of the histograms of a request's phases and of what it
-/// waited for, in seconds, with their `le` labels: those of
+/// The buckets of the histograms of what a request waited for where its
+/// worker measures a wait, in seconds, with their `le` labels: those of
 /// `FINE_BUCKETS` with two below them, since most requests of a worker
 /// that is not held up wait a few microseconds or none, and a bucket
 /// from 10 microseconds would say nothing of them.
@@ -805,6 +808,38 @@ const FINEST_BUCKETS: [(f64, &str); 21] = [
     (2.5, "2.5"),
     (5.0, "5"),
     (10.0, "10"),
+];
+
+/// The buckets of the histograms of a request's phases, of all it waited
+/// and of its CPU time: those of `FINEST_BUCKETS`, and above them those of
+/// `BUCKETS`, since any of the three may take minutes and the phases are
+/// to agree with the request's duration (issue 1455).
+const PHASE_BUCKETS: [(f64, &str); 25] = [
+    (0.000001, "0.000001"),
+    (0.000005, "0.000005"),
+    (0.00001, "0.00001"),
+    (0.000025, "0.000025"),
+    (0.00005, "0.00005"),
+    (0.0001, "0.0001"),
+    (0.00025, "0.00025"),
+    (0.0005, "0.0005"),
+    (0.001, "0.001"),
+    (0.0025, "0.0025"),
+    (0.005, "0.005"),
+    (0.01, "0.01"),
+    (0.025, "0.025"),
+    (0.05, "0.05"),
+    (0.1, "0.1"),
+    (0.25, "0.25"),
+    (0.5, "0.5"),
+    (1.0, "1"),
+    (2.5, "2.5"),
+    (5.0, "5"),
+    (10.0, "10"),
+    (30.0, "30"),
+    (60.0, "60"),
+    (120.0, "120"),
+    (300.0, "300"),
 ];
 
 /// The largest bound of the request duration histograms, in seconds:
@@ -981,7 +1016,7 @@ struct PhaseTimes([Histogram; Phases::NAMES.len()]);
 
 impl Default for PhaseTimes {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| Histogram::with(&FINEST_BUCKETS)))
+        Self(std::array::from_fn(|_| Histogram::with(&PHASE_BUCKETS)))
     }
 }
 
@@ -997,8 +1032,8 @@ struct Waited {
 impl Default for Waited {
     fn default() -> Self {
         Self {
-            queue: Histogram::with(&FINEST_BUCKETS),
-            all: Histogram::with(&FINEST_BUCKETS),
+            queue: Histogram::with(&PHASE_BUCKETS),
+            all: Histogram::with(&PHASE_BUCKETS),
         }
     }
 }
@@ -1258,7 +1293,7 @@ impl Metrics {
             inner
                 .cpu
                 .entry(by_group.clone())
-                .or_insert_with(|| Histogram::with(&FINEST_BUCKETS))
+                .or_insert_with(|| Histogram::with(&PHASE_BUCKETS))
                 .observe(cpu);
         }
 
@@ -2883,6 +2918,34 @@ mod tests {
         // No request of the group waited for an event loop.
 
         assert!(!text.contains("muru_request_loop_held_seconds_"), "{text}");
+    }
+
+    /// Issue 1455: a request of minutes is told from one of 12 seconds, and
+    /// its handler's phase agrees with its duration.
+    #[test]
+    fn a_request_of_more_than_ten_seconds_has_a_bucket_of_its_own() {
+        let metrics = Metrics::default();
+        let mut slow = record(200, "", Some(0), 45_000);
+        slow.phases.handler = Some(Duration::from_secs(45));
+        metrics.observe(&slow);
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for (family, phase) in [
+            ("muru_request_duration_seconds", "total"),
+            ("muru_request_phase_seconds", "handler"),
+        ] {
+            for (le, count) in [("10", 0), ("30", 0), ("60", 1), ("300", 1)] {
+                let line =
+                    format!("{family}_bucket{{{labels},phase=\"{phase}\",le=\"{le}\"}} {count}\n");
+                assert!(text.contains(&line), "{line} not in {text}");
+            }
+        }
+
+        // The two sets above 10 seconds are the same.
+
+        assert_eq!(PHASE_BUCKETS[8..], BUCKETS);
     }
 
     /// Issue 1454: the total grows while requests wait, by as many

@@ -41,13 +41,13 @@ Names start with `muru_`. Where they apply, labels name the application
 | Metric | Kind | Labels | Holds |
 | --- | --- | --- | --- |
 | `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
-| `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served |
-| `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 10 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
-| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker hands it to Python: a sign of contention, not the time lost to it; in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
-| `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in the same buckets |
-| `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in the same buckets; absent for WSGI |
-| `muru_request_cpu_seconds` | histogram | app, release, group | the [CPU time](#the-cpu-time-of-requests), user and system, each finished request used on its application thread until the end of its response, in the same buckets; absent for a group none of whose requests ran on a thread |
-| `muru_request_wait_seconds` | histogram | app, release, group | how long each request a worker served [waited in all](#all-of-a-requests-waiting): for a worker, for a thread, for the GIL and for the event loop, in the same buckets |
+| `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served, in buckets from 1 ms to 300 s |
+| `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 300 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
+| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker hands it to Python: a sign of contention, not the time lost to it; in buckets from 1 µs to 10 s; absent for workers without a GIL |
+| `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in buckets from 1 µs to 10 s |
+| `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in buckets from 1 µs to 10 s; absent for WSGI |
+| `muru_request_cpu_seconds` | histogram | app, release, group | the [CPU time](#the-cpu-time-of-requests), user and system, each finished request used on its application thread until the end of its response, in buckets from 1 µs to 300 s; absent for a group none of whose requests ran on a thread |
+| `muru_request_wait_seconds` | histogram | app, release, group | how long each request a worker served [waited in all](#all-of-a-requests-waiting): for a worker, for a thread, for the GIL and for the event loop, in buckets from 1 µs to 300 s |
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
 | `muru_request_read_seconds` | histogram | app, release, group | how long each request took to arrive: from its first byte on the connection to its head being read, with the time receiving an [upload](uploads.md), in buckets from 10 µs to 10 s; see [the client's part](#the-clients-part) |
 | `muru_response_send_blocked_seconds` | histogram | app, release, group | how long, over each response sent in more than one piece, the next piece waited for the client to take the one before, in the buckets of `muru_request_read_seconds` |
@@ -633,9 +633,12 @@ open WebSocket, counted in its own gauge, and its lifetime goes into
 never stretch the request percentiles or the [rollout](rollouts.md)
 gates.
 
-The buckets of `muru_request_duration_seconds` run from 1ms to 10s, and
-those of `muru_request_phase_seconds` from 1µs to 10s. Counters start from zero when
-an edge process starts, so a daemon restart keeps them and an edge
-replacement resets them, which `rate()` takes in its stride. A release
-that has drained and stopped keeps its counters for as long as the edge
-runs.
+The buckets of `muru_request_duration_seconds` run from 1 ms to 300 s,
+and those of `muru_request_phase_seconds` from 1 µs to 300 s. Above 10
+seconds both have 30, 60, 120 and 300, so a percentile of an application
+whose requests take a minute falls between 30 and 60 seconds, and a
+request of more than five minutes is counted only in `+Inf`. Counters
+start from zero when an edge process starts, so a daemon restart keeps
+them and an edge replacement resets them, which `rate()` takes in its
+stride. A release that has drained and stopped keeps its counters for as
+long as the edge runs.

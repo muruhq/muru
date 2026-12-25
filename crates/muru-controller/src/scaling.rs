@@ -3859,7 +3859,7 @@ mod tests {
         assert_eq!(describe_p95(2500.0, QUEUE_LARGEST_MS), "under 2.5 s");
         assert_eq!(describe_p95(0.5, SIGNAL_LARGEST_MS), "under 0.5 ms");
         assert_eq!(describe_p95(f64::INFINITY, SIGNAL_LARGEST_MS), "over 5 s");
-        assert_eq!(describe_p95(f64::INFINITY, QUEUE_LARGEST_MS), "over 10 s");
+        assert_eq!(describe_p95(f64::INFINITY, QUEUE_LARGEST_MS), "over 300 s");
 
         // Past the last of the signal bounds is infinity, which the
         // diagnosis still counts as over every threshold.
