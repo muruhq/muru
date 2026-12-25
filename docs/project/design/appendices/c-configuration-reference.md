@@ -19,7 +19,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[tools]` | daemon file | uv path and version constraints, its configuration file, interpreter downloads and install directory, offline mode and the wheel directory (section 8.4) |
 | `[[edge.pool]]`, `[[listener]]` | daemon file | listeners, protocols, processes, threads |
 | `[proxy]` | daemon or listener | trusted proxies and header types |
-| `[metrics]` | daemon file | the internal address `/metrics` is served on (`listen`), none by default |
+| `[metrics]` | daemon file | the internal address `/metrics` is served on (`listen`), none by default, and whether the CPU time of requests is measured (`request_cpu`), true by default |
 | `[dashboard]` | daemon file | the loopback address the dashboard and JSON gateway are served on (`listen`), none by default |
 | `[overlay_webhook]` | daemon file | the address of the overlays' signed webhook (`listen`) and its key (`secret` or `secret_file`), none by default |
 | `[limits]` | global, host, application, route | the caps on a request's limits and timeouts, and the node's connection limits |

@@ -2393,6 +2393,9 @@ file again, checks it whole, and applies what changed:
 
 - the dashboard's `actions` switch, `[dashboard] actions`;
 
+- whether the [CPU time of requests](metrics.md#the-cpu-time-of-requests)
+  is measured, `[metrics] request_cpu`;
+
 - `[daemon] pass_env`, for releases started from then on;
 
 - the machine-wide [named places](places.md#under-the-daemon),
@@ -2401,8 +2404,8 @@ file again, checks it whole, and applies what changed:
 - the machine-wide [named values](environment.md#named-values),
   `[vars]`, for processes started from then on.
 
-The rest of the file is read when the daemon starts: the `[metrics]`
-table, the `[dashboard]` table's `listen` address, the
+The rest of the file is read when the daemon starts: the `listen`
+addresses of the `[metrics]` and `[dashboard]` tables, the
 `[overlay_webhook]` table and the `[daemon]` table's `user` and
 `detours`. A change to
 those takes effect when the daemon is restarted, as [the next

@@ -11,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import os
+import signal
 import socket
 import struct
 import threading
@@ -22,6 +24,7 @@ from typing import Any
 import pytest
 from support import server as support
 from test_history import exported
+from test_metrics import run_metrics
 from test_request_stream import Following, InFlight, wait_for
 from test_run_admin import muructl
 
@@ -54,10 +57,10 @@ def application(environ, start_response):
     elif path == "/read":
         environ["wsgi.input"].read()
     elif path == "/compute":
-        until = time.thread_time() + wait
-
-        while time.thread_time() < until:
-            pass
+        compute(wait)
+    elif path == "/closing":
+        start_response("200 OK", [*HEADERS, ("Content-Length", "6")])
+        return Closing(wait)
     elif path == "/stream":
         start_response("200 OK", HEADERS)
         return streamed(wait)
@@ -69,6 +72,26 @@ def application(environ, start_response):
 
     start_response("200 OK", HEADERS)
     return [str(getattr(sys, "_is_gil_enabled", lambda: True)()).encode()]
+
+
+class Closing:
+    # A response of a declared length whose close() computes.
+
+    def __init__(self, wait):
+        self.wait = wait
+
+    def __iter__(self):
+        return iter([b"closed"])
+
+    def close(self):
+        compute(self.wait)
+
+
+def compute(wait):
+    until = time.thread_time() + wait
+
+    while time.thread_time() < until:
+        pass
 
 
 def streamed(wait):
@@ -116,7 +139,7 @@ class Detail:
     """A development run of the project, one worker of two threads, with a
     reader of the requests in flight and one of those that finish."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *options: str) -> None:
         project = tmp_path / "detail"
         project.mkdir()
         (project / "app.py").write_text(APP)
@@ -127,7 +150,7 @@ class Detail:
             workers=None,
             threads=None,
             chdir=project,
-            args=["--access-log", "none"],
+            args=["--access-log", "none", *options],
             env={"MURU_RUN_DIR": str(self.runtime)},
         )
         assert self.server.wait_for_log("admin socket"), self.server.log()
@@ -364,6 +387,34 @@ def test_the_cpu_time_says_whether_a_request_computes_or_waits(detail: Detail) -
     assert computing == sorted(computing) and computing[-1] - computing[0] > 500
     assert waiting[-1] < 100
 
+    # And of the whole request once it has finished, to the end of its
+    # response.
+
+    computed, waited = (detail.record(target)["cpu_ms"] for target in targets)
+    assert computed >= 2700 and waited < 100
+
+
+def test_a_worker_counts_what_its_requests_use_as_they_use_it(detail: Detail) -> None:
+    def used() -> float:
+        labels = 'app="detail",release="r1",group="default",worker="0"'
+        family = f"muru_worker_request_cpu_seconds_total{{{labels}}} "
+        lines = run_metrics(detail.server).splitlines()
+        return float(next(line for line in lines if line.startswith(family)).split()[-1])
+
+    before = used()
+    detail.send("/compute?seconds=3.1")
+    wait_for(lambda: used() >= before + 0.5)
+    assert "/compute?seconds=3.1" not in detail.finishing.targets()
+    detail.settle()
+
+    # The response has ended by the time its close() is called, so the
+    # worker alone counts that.
+
+    detail.send("/closing?seconds=0.6")
+    assert detail.record("/closing?seconds=0.6")["cpu_ms"] < 500
+    wait_for(lambda: used() >= before + 3.7)
+    detail.settle()
+
 
 def test_a_handoff_takes_a_request_off_its_thread_or_puts_it_on_one(detail: Detail) -> None:
     detail.send("/handoff?seconds=1.6")
@@ -380,6 +431,15 @@ def test_a_handoff_takes_a_request_off_its_thread_or_puts_it_on_one(detail: Deta
     taken = detail.once("/loop/to-thread?seconds=1", lambda row: row.HasField("thread"))
     assert taken.kind == "handoff" and taken.phase == "waiting for head"
     assert detail.record(taken.target)["thread"] == taken.thread
+    detail.settle()
+
+    # Each has a CPU time for its part on a thread, and a request that
+    # was on none has none.
+
+    detail.send("/loop/none")
+    assert detail.record(begun.target)["cpu_ms"] is not None
+    assert detail.record(taken.target)["cpu_ms"] is not None
+    assert detail.record("/loop/none")["cpu_ms"] is None
     detail.settle()
 
 
@@ -477,4 +537,32 @@ def test_a_worker_and_an_edge_that_do_not_both_know_the_frame_work_together(
     assert PROGRESS not in frames_of(worker, old)
     detail.once("/beside?seconds=2", lambda row: row.stage == "handler")
     assert detail.record("/beside?seconds=2")["status"] == 200
+    detail.settle()
+
+
+def test_a_run_that_does_not_measure_cpu_time_gives_none(tmp_path: Path) -> None:
+    """Issue 1453: not at the end of a request, nor while it runs."""
+
+    pytest.importorskip("grpc")
+    run = Detail(tmp_path, "--no-request-cpu")
+
+    try:
+        run.send("/compute?seconds=1")
+        told = run.once("/compute?seconds=1", lambda row: row.stage == "handler")
+        assert told.HasField("thread") and not told.HasField("cpu_ms"), told
+        assert run.record("/compute?seconds=1")["cpu_ms"] is None
+        assert "muru_request_cpu_seconds_count" not in run_metrics(run.server)
+    finally:
+        run.stop()
+
+
+def test_a_request_whose_worker_is_killed_keeps_its_last_reading(detail: Detail) -> None:
+    """The last of the module, since it takes the worker."""
+
+    detail.send("/compute?seconds=30")
+    told = detail.once("/compute?seconds=30", lambda row: row.cpu_ms > 0)
+    os.kill(told.worker_pid, signal.SIGKILL)
+    record = detail.record(told.target)
+    assert record["reason"] == "worker_crashed"
+    assert record["cpu_ms"] >= told.cpu_ms - 0.001
     detail.settle()

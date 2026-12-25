@@ -210,6 +210,12 @@ pub struct ServeArgs {
     #[arg(long)]
     no_compression: bool,
 
+    /// Do not measure the CPU time of each request on an application
+    /// thread, for the metrics, the access log and the records of
+    /// requests.
+    #[arg(long)]
+    no_request_cpu: bool,
+
     /// Which requests the access log writes, as a list of request
     /// filters separated by commas: errors, http-errors,
     /// http-errors:STATUS (4xx, 5xx or one such as 404),
@@ -465,6 +471,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("max_requests_per_connection", Kind::Text),
     ("static", Kind::List),
     ("no_compression", Kind::Flag),
+    ("no_request_cpu", Kind::Flag),
     ("access_log", Kind::List),
     ("access_log_exclude", Kind::List),
     ("access_log_query", Kind::Text),
@@ -763,6 +770,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         ("admin_status", args.admin_status),
         ("factory", args.factory),
         ("no_compression", args.no_compression),
+        ("no_request_cpu", args.no_request_cpu),
         ("timestamps", args.timestamps),
         ("clean_env", args.clean_env),
     ] {
@@ -833,10 +841,10 @@ fn from_table(table: &muru_config::ServeSettings) -> BTreeMap<&'static str, Valu
 
     for (name, value) in object {
         // The table says compression = false where the flag says
-        // --no-compression.
+        // --no-compression, and request_cpu likewise.
 
-        if name == "compression" {
-            layer.insert("no_compression", Value::Flag(value == false));
+        if let Some((flag, _)) = NEGATED.iter().find(|(_, key)| *key == name) {
+            layer.insert(flag, Value::Flag(value == false));
             continue;
         }
 
@@ -1932,6 +1940,7 @@ fn prepare(
     for (key, flag) in [
         ("factory", "--factory"),
         ("no_compression", "--no-compression"),
+        ("no_request_cpu", "--no-request-cpu"),
         ("timestamps", "--timestamps"),
         ("clean_env", "--clean-env"),
     ] {
@@ -2003,6 +2012,13 @@ const APPLICATION_KEYS: &[&str] = &[
     "max_unavailable",
 ];
 
+/// Serve's flags that turn a setting off, each with the table's key,
+/// which says whether it is on.
+const NEGATED: &[(&str, &str)] = &[
+    ("no_compression", "compression"),
+    ("no_request_cpu", "request_cpu"),
+];
+
 /// Serve's keys whose values are numbers, which a layer holds as text.
 const NUMBER_KEYS: &[&str] = &[
     "min_ready",
@@ -2024,6 +2040,7 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
         ("admin_status", false.into()),
         ("min_ready", 1.into()),
         ("compression", true.into()),
+        ("request_cpu", true.into()),
         ("access_log", "all".into()),
         ("access_log_query", "keep".into()),
         ("log_format", "text".into()),
@@ -2049,16 +2066,13 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
         // The table says compression = true where the flag says
         // --no-compression.
 
-        let name = if *key == "no_compression" {
-            "compression"
-        } else {
-            key
-        };
+        let negated = NEGATED.iter().find(|(flag, _)| flag == key);
+        let name = negated.map_or(*key, |(_, name)| *name);
 
         let row = match layered.values.get(key) {
             Some((value, source)) => {
                 let value = match value {
-                    Value::Flag(on) if *key == "no_compression" => toml::Value::Boolean(!on),
+                    Value::Flag(on) if negated.is_some() => toml::Value::Boolean(!on),
                     Value::Flag(on) => toml::Value::Boolean(*on),
                     Value::List(items) if *key == "access_log" && items.len() == 1 => {
                         items[0].clone().into()

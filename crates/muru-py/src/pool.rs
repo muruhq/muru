@@ -310,18 +310,23 @@ pub struct Job {
     /// The request it serves, noted as being on the thread as soon as the
     /// thread takes the job, before its wait for the GIL.
     request: Option<(Arc<Shared>, u64)>,
+    /// Whether the thread reads its CPU clock for the request.
+    reads_cpu: bool,
     run: Box<dyn for<'py> FnOnce(Python<'py>) + Send + 'static>,
 }
 
 impl Job {
-    /// A job that serves the request with this id in `shared`.
+    /// A job that serves the request with this id in `shared`, for which
+    /// the thread reads its CPU clock when `reads_cpu` says so.
     pub fn serving(
         shared: Arc<Shared>,
         request: u64,
+        reads_cpu: bool,
         run: impl for<'py> FnOnce(Python<'py>) + Send + 'static,
     ) -> Self {
         Self {
             request: Some((shared, request)),
+            reads_cpu,
             run: Box::new(run),
         }
     }
@@ -331,7 +336,13 @@ impl Job {
     /// behind one that never lets go of it is on its thread all the same.
     fn taken(&self, ready: u64) {
         if let Some((shared, request)) = &self.request {
-            shared.request_on_this_thread(*request, ready);
+            let used = self.reads_cpu.then(cpu::this_thread).flatten();
+
+            if let Some(thread) = this_app_thread() {
+                thread.usage().begin(ready, used);
+            }
+
+            shared.request_on_this_thread(*request, ready, used);
         }
     }
 }
@@ -837,7 +848,10 @@ impl Shared {
         head: &muru_proto::worker::v1::RequestHead,
         progress: bool,
     ) -> (u64, Arc<Interrupt>, Arc<crate::timing::Timing>) {
-        let timing = Arc::new(crate::timing::Timing::decoded(head.dispatched_mono_ns));
+        let timing = Arc::new(crate::timing::Timing::decoded(
+            head.dispatched_mono_ns,
+            !head.no_cpu,
+        ));
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         self.total.fetch_add(1, Ordering::Relaxed);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -972,6 +986,14 @@ impl Shared {
             let Some(outgoing) = &info.outgoing else {
                 continue;
             };
+
+            // Section 5.3: the response ends here for its thread, which
+            // may never read its own clock again.
+
+            if let Some(thread) = &info.on_thread {
+                info.timing.cpu_read(|| thread.clock.read());
+            }
+
             let abort = crate::wsgi::Outgoing::Abort {
                 error: error.to_owned(),
                 reason: reason.to_owned(),
@@ -1221,7 +1243,7 @@ impl Shared {
 
         // What it has used of its thread is read before it leaves it.
 
-        info.timing.cpu_read(cpu::this_thread());
+        info.timing.cpu_read(cpu::this_thread);
         info.thread = None;
         info.native = None;
         info.on_thread = None;
@@ -1337,13 +1359,12 @@ impl Shared {
 
     /// Note which Python thread serves a request, from `ready` by the
     /// monotonic clock: the calling one, which need not be attached to
-    /// the interpreter.
-    pub fn request_on_this_thread(&self, id: u64, ready: u64) {
+    /// the interpreter and has used `used` of its CPU clock.
+    pub fn request_on_this_thread(&self, id: u64, ready: u64, used: Option<u64>) {
         // SAFETY: PyThread_get_thread_ident reads the calling thread's
         // identifier and needs no interpreter state.
 
         let thread = unsafe { ffi::PyThread_get_thread_ident() };
-        let used = cpu::this_thread();
 
         if let Some(info) = self
             .active
@@ -1429,7 +1450,7 @@ impl Shared {
                 // another, while the lock is held.
 
                 if let Some(thread) = &info.on_thread {
-                    info.timing.cpu_read(thread.clock.read());
+                    info.timing.cpu_read(|| thread.clock.read());
                 }
 
                 // Sent under the lock, so a request handed to the event
@@ -1940,6 +1961,94 @@ pub struct AppThread {
     index: u32,
     /// Its CPU clock, read for the request it has (issue 1451).
     clock: ThreadClock,
+    /// What requests have had of it (issues 1453 and 1454).
+    usage: Mutex<Usage>,
+}
+
+impl AppThread {
+    fn usage(&self) -> std::sync::MutexGuard<'_, Usage> {
+        self.usage.lock().expect("thread usage poisoned")
+    }
+}
+
+/// How long requests have held an application thread and the CPU time
+/// they have used on it, in nanoseconds: those it is done with, and
+/// where its clocks stood when it took the one it has.
+#[derive(Debug, Default)]
+struct Usage {
+    held: u64,
+    cpu: u64,
+    /// The monotonic clock and the thread's CPU clock then.
+    since: Option<(u64, Option<u64>)>,
+}
+
+impl Usage {
+    /// The thread takes a request.
+    fn begin(&mut self, now: u64, cpu: Option<u64>) {
+        self.since = Some((now, cpu));
+    }
+
+    /// The thread is done with what it took, `close()` included.
+    fn end(&mut self, now: u64, cpu: Option<u64>) {
+        (self.held, self.cpu) = self.at(now, cpu);
+        self.since = None;
+    }
+
+    /// Whether the CPU clock was read as the thread took what it has.
+    fn reads_cpu(&self) -> bool {
+        self.since.is_some_and(|(_, cpu)| cpu.is_some())
+    }
+
+    /// The totals with the clocks at these readings, the request the
+    /// thread has included.
+    fn at(&self, now: u64, cpu: Option<u64>) -> (u64, u64) {
+        let Some((from, cpu_from)) = self.since else {
+            return (self.held, self.cpu);
+        };
+
+        let used = cpu
+            .zip(cpu_from)
+            .map_or(0, |(now, from)| now.saturating_sub(from));
+
+        (self.held + now.saturating_sub(from), self.cpu + used)
+    }
+}
+
+/// Every application thread the worker has started. Its pools are of a
+/// fixed size, so the list grows no further than that.
+static APP_THREADS: Mutex<Vec<Arc<AppThread>>> = Mutex::new(Vec::new());
+
+/// What the last report said of each total, which the next is never
+/// below: a thread's own reading of its clock and another's of it may be
+/// a little apart.
+static REPORTED: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// The time requests have held the worker's application threads and the
+/// CPU time they have used on them, added up over the threads, as fields
+/// to add to a status line. They grow while a request is on its thread
+/// and need no interpreter.
+pub fn thread_report_fields() -> String {
+    let (held, cpu) = APP_THREADS
+        .lock()
+        .expect("application threads poisoned")
+        .iter()
+        .map(|thread| {
+            // The clock is read under the lock, so the thread is not done
+            // with its request between the two.
+
+            let usage = thread.usage();
+            usage.at(muru_proto::clock::monotonic_ns(), thread.clock.read())
+        })
+        .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+
+    let mut reported = REPORTED.lock().expect("reported totals poisoned");
+    *reported = (reported.0.max(held), reported.1.max(cpu));
+
+    format!(
+        ",\"threads_held_us\":{},\"request_cpu_us\":{}",
+        reported.0 / 1_000,
+        reported.1 / 1_000
+    )
 }
 
 thread_local! {
@@ -1957,7 +2066,12 @@ impl Enlisted {
         let app_thread = Arc::new(AppThread {
             index,
             clock: ThreadClock::of_this_thread(),
+            usage: Mutex::default(),
         });
+        APP_THREADS
+            .lock()
+            .expect("application threads poisoned")
+            .push(Arc::clone(&app_thread));
         THREAD.set(Some(Arc::clone(&app_thread)));
         Self(app_thread)
     }
@@ -1965,6 +2079,9 @@ impl Enlisted {
 
 impl Drop for Enlisted {
     fn drop(&mut self) {
+        self.0
+            .usage()
+            .end(muru_proto::clock::monotonic_ns(), cpu::this_thread());
         self.0.clock.ended();
     }
 }
@@ -1985,6 +2102,18 @@ pub(crate) fn thread_index() -> Option<u32> {
 /// the GIL then, once.
 pub(crate) fn take_pickup() -> Option<Pickup> {
     PICKUP.with(Cell::take)
+}
+
+thread_local! {
+    /// What the job this application thread runs said that the thread had
+    /// used of its CPU clock as it ended, which saves reading it again.
+    static JOB_USED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The calling application thread has used `reading` of its CPU clock,
+/// and its job runs nothing of the application from here on.
+pub(crate) fn job_used(reading: Option<u64>) {
+    JOB_USED.set(reading);
 }
 
 /// Run jobs until the pool closes.
@@ -2017,7 +2146,19 @@ fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
         });
 
         match next {
-            Ok(job) => run_in_context(py, job),
+            Ok(job) => {
+                run_in_context(py, job);
+
+                if let Some(thread) = this_app_thread() {
+                    let mut usage = thread.usage();
+
+                    let used = JOB_USED
+                        .take()
+                        .or_else(|| usage.reads_cpu().then(cpu::this_thread).flatten());
+
+                    usage.end(muru_proto::clock::monotonic_ns(), used);
+                }
+            }
             Err(_) => break,
         }
     }

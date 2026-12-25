@@ -117,7 +117,8 @@ pub struct NodeSettings {
     pub python_logging: muru_config::PythonLogging,
     /// Which records the access log writes and how (`[logs]` access_log,
     /// access_log_exclude, access_log_format and access_log_query,
-    /// section 11.2), for every snapshot.
+    /// section 11.2), and whether requests' CPU time is measured for them
+    /// (`[metrics]` request_cpu, section 11.1), for every snapshot.
     pub access_log: muru_edge::access::Node,
     /// The file's request filters (section 11.2), for the node.
     pub request_filters: Vec<muru_common::filters::Filter>,
@@ -272,7 +273,7 @@ impl NodeSettings {
     /// which of them the file has changed since.
     pub fn at_start(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("[metrics]", format!("{:?}", self.metrics)),
+            ("[metrics] listen", format!("{:?}", self.metrics)),
             ("[dashboard] listen", format!("{:?}", self.dashboard)),
             ("[overlay_webhook]", format!("{:?}", self.overlay_webhook)),
             ("[daemon] user", format!("{:?}", self.service_user)),
@@ -1153,9 +1154,18 @@ fn relay_from(document: &muru_config::Document) -> Result<crate::host::RelaySett
 }
 
 /// Which records the access log writes, from the [logs] table, with the
-/// defaults for what it leaves out.
+/// defaults for what it leaves out, and whether requests' CPU time is
+/// measured for them, from the [metrics] table.
 fn access_log_from(document: &muru_config::Document) -> Result<muru_edge::access::Node, String> {
-    let mut node = muru_edge::access::Node::default();
+    let request_cpu = document
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.request_cpu);
+    let mut node = muru_edge::access::Node {
+        no_request_cpu: request_cpu == Some(false),
+        ..muru_edge::access::Node::default()
+    };
+
     let Some(logs) = &document.logs else {
         return Ok(node);
     };
@@ -2070,7 +2080,8 @@ mod tests {
     fn the_logs_table_says_which_records_the_access_log_writes() {
         let settings = settings(
             "[logs]\naccess_log = ['errors', 'slow:500ms']\naccess_log_exclude = ['path:/healthz']\n\
-             access_log_format = 'combined'\naccess_log_query = 'mask'\n",
+             access_log_format = 'combined'\naccess_log_query = 'mask'\n\
+             [metrics]\nrequest_cpu = false\n",
         )
         .unwrap();
         assert_eq!(
@@ -2088,8 +2099,19 @@ mod tests {
                 ),
                 format: muru_edge::access::Format::Combined,
                 query: muru_edge::access::Query::Mask,
+                no_request_cpu: true,
             }
         );
+
+        // The metrics table is read without a logs table too, and leaves
+        // requests measured unless it says otherwise.
+
+        let unmeasured = |text: &str| {
+            let settings = super::tests::settings(text).unwrap();
+            settings.access_log.no_request_cpu
+        };
+        assert!(unmeasured("[metrics]\nrequest_cpu = false\n"));
+        assert!(!unmeasured("[metrics]\nlisten = '127.0.0.1:9464'\n"));
         assert_eq!(
             super::tests::settings("[logs]\naccess_log_format = 'common'\n").unwrap_err(),
             "[logs] access_log_format = \"common\" is not json or combined"

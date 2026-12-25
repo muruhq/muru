@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// the reload names them. The daemon guide lists the same tables, and an
 /// integration test holds the two to each other.
 pub const READ_AT_START: &[&str] = &[
-    "[metrics]",
+    "[metrics] listen",
     "[dashboard] listen",
     "[overlay_webhook]",
     "[daemon] user",
@@ -157,11 +157,11 @@ mod tests {
              started with until it is restarted; "
         ));
 
-        report.stale("[metrics]");
+        report.stale("[metrics] listen");
         assert!(
             report
                 .message()
-                .contains("[daemon] detours and [metrics] changed and are read at start")
+                .contains("[daemon] detours and [metrics] listen changed and are read at start")
         );
     }
 
@@ -175,7 +175,7 @@ mod tests {
             "reloaded /etc/muru/muru.toml: nothing changed among [proxy] and [limits]; "
         ));
         assert!(message.ends_with(" are read at start"));
-        assert!(message.contains("[metrics]"));
+        assert!(message.contains("[metrics] listen"));
     }
 
     #[test]

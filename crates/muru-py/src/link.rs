@@ -1115,6 +1115,7 @@ fn report_thread(fd: i32, shared: &Shared, memory_interval: Duration, stop: &Ato
         // at the memory interval, which is for the costly measurement.
 
         line.push_str(&crate::signals::report_fields());
+        line.push_str(&crate::pool::thread_report_fields());
 
         line.push_str("}\n");
 
@@ -1525,7 +1526,8 @@ async fn handle_request(
         state: None,
     };
     let worker_shared = Arc::clone(shared);
-    let job = crate::pool::Job::serving(Arc::clone(shared), request_id, move |py| {
+    let reads_cpu = timing.reads_cpu();
+    let job = crate::pool::Job::serving(Arc::clone(shared), request_id, reads_cpu, move |py| {
         if let Some(trace) = &job_trace {
             record::start_logs(py, &job_edge_id, trace);
         }
@@ -2243,6 +2245,7 @@ async fn write_hinted(
     mut head: pb::ResponseHead,
     hint: &crate::pool::HintContext,
     path: String,
+    timing: Option<&crate::timing::Timing>,
 ) -> io::Result<()> {
     let hints = Arc::clone(&hint.hints);
     let encodings = hint.encodings.clone();
@@ -2262,14 +2265,15 @@ async fn write_hinted(
     });
 
     let Ok(opened) = opened else {
-        return frame::write(
-            writer,
-            kind::RESPONSE,
-            flag::END,
-            head.encode_to_vec().into(),
-        )
-        .await;
+        return write_ending(writer, kind::RESPONSE, head.encode_to_vec().into(), timing).await;
     };
+
+    // The last frame has a descriptor with it, so the totals go before
+    // the head.
+
+    if let Some(totals) = totals_frame(timing) {
+        writer.write_all(&totals).await?;
+    }
 
     frame::write(writer, kind::RESPONSE, 0, head.encode_to_vec().into()).await?;
 
@@ -2552,7 +2556,7 @@ async fn write_response_after(
                 // with the hint, which is read and dropped.
 
                 if let Some((hint, path)) = hinted {
-                    write_hinted(writer, head, hint, path).await?;
+                    write_hinted(writer, head, hint, path, timing).await?;
                     head_written = true;
                     ended = true;
                     continue;

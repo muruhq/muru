@@ -138,7 +138,8 @@ impl Query {
     }
 }
 
-/// The node's choice of which records are written and how.
+/// The node's choice of which records are written and how, and of what
+/// is measured for them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Node {
     /// The records written are those that match an entry of this list;
@@ -150,6 +151,10 @@ pub struct Node {
     pub format: Format,
     /// What records keep of the query string.
     pub query: Query,
+    /// Workers are asked not to read the CPU time of requests (section
+    /// 11.1, issue 1453), which takes a thread three readings of its
+    /// clock for each.
+    pub no_request_cpu: bool,
 }
 
 /// The entries of a list that was checked where it was written, with
@@ -172,6 +177,7 @@ impl Node {
             exclude: listed(&message.exclude, Reach::Operator, PathOf::Client),
             format: Format::parse(&message.format).unwrap_or_default(),
             query: Query::parse(&message.query).unwrap_or_default(),
+            no_request_cpu: message.no_request_cpu,
         }
     }
 
@@ -182,6 +188,7 @@ impl Node {
             exclude: Listed::texts(&self.exclude),
             format: self.format.as_str().to_owned(),
             query: self.query.as_str().to_owned(),
+            no_request_cpu: self.no_request_cpu,
         }
     }
 }
@@ -719,6 +726,11 @@ pub struct Record {
     pub phases: Phases,
     /// What the request waited for where its worker measures a wait.
     pub waits: Waits,
+    /// The CPU time its application thread used for it (section 5.3):
+    /// what its worker said with the end of the response, or the last it
+    /// said before that for a request that did not get so far. None for a
+    /// request that was on no application thread.
+    pub cpu: Option<Duration>,
     /// The stretches that were its client's.
     pub client_times: ClientTimes,
     /// The targets the request was redirected to internally (section
@@ -986,6 +998,13 @@ impl Record {
         path_of(&self.target)
     }
 
+    /// Take what a worker sent of the whole request, on an END frame or a
+    /// TOTALS frame (section 5.3).
+    pub fn take_totals(&mut self, end: &worker::End) {
+        self.waits.take(end);
+        self.cpu = micros(end.cpu_us).or(self.cpu);
+    }
+
     /// What a request filter reads of the record.
     pub fn facts(&self) -> muru_common::filters::Facts<'_> {
         let client_path = self.path();
@@ -1062,6 +1081,9 @@ pub struct AccessLog {
     /// Whether a filter in force asks for the host of a request, kept
     /// likewise.
     hosts: AtomicBool,
+    /// Whether workers are asked not to read the CPU time of requests,
+    /// kept likewise.
+    no_cpu: AtomicBool,
     ring: Mutex<VecDeque<Record>>,
     minute: Mutex<[Bucket; MINUTE]>,
     metrics: Metrics,
@@ -1729,6 +1751,7 @@ impl AccessLog {
             destination: config.destination,
             agent: AtomicBool::new(config.node.format == Format::Combined),
             hosts: AtomicBool::new(false),
+            no_cpu: AtomicBool::new(config.node.no_request_cpu),
             in_force: RwLock::new(Arc::new(InForce::new(Choices::node(config.node)))),
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             minute: Mutex::new([Bucket::default(); MINUTE]),
@@ -1765,6 +1788,8 @@ impl AccessLog {
         }
 
         self.agent.store(choices.wants_agent(), Ordering::Relaxed);
+        self.no_cpu
+            .store(choices.node.no_request_cpu, Ordering::Relaxed);
         let in_force = Arc::new(InForce::new(choices));
         self.hosts
             .store(in_force.defined.asks_hosts(), Ordering::Relaxed);
@@ -1787,6 +1812,12 @@ impl AccessLog {
     /// record: only while some record is written in the combined format.
     pub fn wants_agent(&self) -> bool {
         self.agent.load(Ordering::Relaxed) && matches!(self.destination, Destination::File(_))
+    }
+
+    /// Whether workers are asked not to read the CPU time of requests
+    /// (issue 1453).
+    pub fn no_request_cpu(&self) -> bool {
+        self.no_cpu.load(Ordering::Relaxed)
     }
 
     /// The request metrics the records feed (section 11.1).
@@ -2536,7 +2567,7 @@ pub fn json_line(record: &Record) -> String {
 
         let _ = write!(
             line,
-            ",\"gil_wait_ms\":{},\"gil_waits\":{},\"gc_pause_ms\":{},\"loop_held_ms\":{}}}",
+            ",\"gil_wait_ms\":{},\"gil_waits\":{},\"gc_pause_ms\":{},\"loop_held_ms\":{},\"cpu_ms\":{}}}",
             millis(record.waits.gil_wait),
             record
                 .waits
@@ -2544,6 +2575,7 @@ pub fn json_line(record: &Record) -> String {
                 .map_or_else(|| "null".to_owned(), |waits| waits.to_string()),
             millis(record.waits.gc_pause),
             millis(record.waits.loop_held),
+            millis(record.cpu),
         );
     }
 
@@ -2832,7 +2864,7 @@ pub(crate) mod tests {
                 ",\"edge_ms\":null,\"transit_ms\":null,\"pickup_ms\":null,\"gil_ms\":null,\
                  \"prepare_ms\":null,\"loop_ms\":null,\"handler_ms\":null,\"return_ms\":null,\
                  \"body_ms\":null,\"gil_wait_ms\":null,\"gil_waits\":null,\"gc_pause_ms\":null,\
-                 \"loop_held_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null,\"thread\":null}\n"
+                 \"loop_held_ms\":null,\"cpu_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null,\"thread\":null}\n"
             ),
             "{line}"
         );
@@ -2857,6 +2889,7 @@ pub(crate) mod tests {
             gc_pause: Some(Duration::ZERO),
             loop_held: None,
         };
+        served.cpu = Some(Duration::from_micros(18_200));
 
         // Issue 1293: the head took 210 ms to arrive, and the response
         // went out in one piece.
@@ -2875,7 +2908,8 @@ pub(crate) mod tests {
                 ",\"edge_ms\":0.009,\"transit_ms\":0.021,\"pickup_ms\":0.035,\"gil_ms\":4.100,\
                  \"prepare_ms\":0.012,\"loop_ms\":null,\"handler_ms\":20.000,\"return_ms\":0.030,\
                  \"body_ms\":0.250,\"gil_wait_ms\":4.300,\"gil_waits\":3,\"gc_pause_ms\":0.000,\
-                 \"loop_held_ms\":null,\"read_ms\":210.000,\"send_blocked_ms\":null,\"thread\":3}\n"
+                 \"loop_held_ms\":null,\"cpu_ms\":18.200,\"read_ms\":210.000,\
+                 \"send_blocked_ms\":null,\"thread\":3}\n"
             ),
             "{line}"
         );
@@ -2934,24 +2968,28 @@ pub(crate) mod tests {
             gil_waits: Some(4),
             gc_pause_us: Some(0),
             loop_held_us: None,
+            cpu_us: Some(2_250),
             ..Default::default()
         };
         let end = worker::End::decode(written.encode_to_vec().as_slice()).expect("the end decodes");
         assert_eq!(end, written);
 
-        let mut waits = Waits::default();
-        waits.take(&end);
+        let mut served = record("shop", 200, "/", Duration::from_millis(25));
+        served.take_totals(&end);
+        let waits = served.waits;
 
         assert_eq!(waits.gil_wait, Some(Duration::from_micros(3_500)));
         assert_eq!(waits.gil_waits, Some(4));
         assert_eq!(waits.gc_pause, Some(Duration::ZERO));
         assert_eq!(waits.loop_held, None);
+        assert_eq!(served.cpu, Some(Duration::from_micros(2_250)));
 
         // An END frame from a worker that says nothing of them, after a
         // TOTALS frame that did, leaves them as they were.
 
-        waits.take(&worker::End::default());
-        assert_eq!(waits.gil_waits, Some(4));
+        served.take_totals(&worker::End::default());
+        assert_eq!(served.waits.gil_waits, Some(4));
+        assert_eq!(served.cpu, Some(Duration::from_micros(2_250)));
 
         let mut none = Waits::default();
         none.take(&worker::End::default());
@@ -3060,6 +3098,7 @@ pub(crate) mod tests {
             total,
             phases: Phases::default(),
             waits: Default::default(),
+            cpu: None,
             client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),

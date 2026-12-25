@@ -4485,6 +4485,8 @@ class Host:
                         "loop_lag_us",
                         "handoff_wait",
                         "handoff_wait_us",
+                        "threads_held_us",
+                        "request_cpu_us",
                         "loop_waiting",
                         "loop_waiting_max",
                         "gc",

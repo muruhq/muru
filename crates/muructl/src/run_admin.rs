@@ -2964,6 +2964,8 @@ mod tests {
             gil_wait: observed.clone(),
             loop_lag: observed.clone(),
             handoff_wait: observed.clone(),
+            threads_held_us: Some(90_000),
+            request_cpu_us: Some(60_000),
             loop_waiting: Some(0),
             loop_waiting_max: Some(2),
             gc: vec![muru_controller::host::GcGeneration {

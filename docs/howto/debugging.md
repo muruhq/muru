@@ -134,7 +134,7 @@ AGE     PHASE     STAGE     KIND   WORKER   PID     THREAD   QUEUED   CPU     ST
 | `WORKER`, `THREAD` | The worker that has the request, and which of its application threads the request is on, by the number the [access log's record](logging.md#the-json-line) has for it. `THREAD` is `-` for a request that is queued, for one on an event loop, and for the first fifth of a second or so in its worker |
 | `PID` | The process ID of that worker. A worker that takes the place of another has its index, and the two can both have requests for a while, which the process ID tells apart |
 | `QUEUED` | How long it waited for a worker |
-| `CPU` | The CPU time its application thread has used for it, as of the last second or so. `-` for a request that has been on no application thread, and until its worker has said |
+| `CPU` | The CPU time its application thread has used for it, as of the last second or so. `-` for a request that has been on no application thread, until its worker has said, and where the [CPU time of requests](metrics.md#the-cpu-time-of-requests) is not measured |
 | `STATUS`, `HEAD` | The response's status, and how long after the worker took the request its head arrived |
 | `BYTES` | How much of the body has been sent |
 | `ROUTE` | The path of the route that took it, as it is configured, and `-` for an application that is served without a route, as under a development run |
@@ -457,7 +457,7 @@ client asked for. These fields say where it is:
 | `thread` | The application thread it is on, by the number `thread` of its record has. Not set, which is not the same as thread 0, while the request is queued, while it is on an event loop, and until its worker has said |
 | `stage` | [How far it has got in its worker](#how-far-a-request-has-got): `pickup`, `gil`, `prepare`, `loop` or `handler`. Empty until its worker has said |
 | `pickup_ms`, `gil_ms`, `prepare_ms`, `loop_ms` | How long it was at each stage before `handler`, as the fields of the same names of its record will have it. Not set until it is past the stage, and for one it does not go through |
-| `cpu_ms` | The CPU time its application thread had used for it at `progress_at_ms`. Not set for a request that has been on no application thread, and until its worker has said |
+| `cpu_ms` | The CPU time its application thread had used for it at `progress_at_ms`. Not set for a request that has been on no application thread, until its worker has said, and where the [CPU time of requests](metrics.md#the-cpu-time-of-requests) is not measured |
 | `progress_at_ms` | When its worker last said how far it had got, in milliseconds from when the worker received it. Not set until it has |
 | `status`, `app_ms` | The response's status, and how long after `dispatched_unix_ms` its head arrived. Not set before that |
 | `bytes`, `sent_by_edge` | How much of the body has been sent, and whether the edge sends it from a file |

@@ -72,12 +72,18 @@ pub struct Timing {
     /// The request's task was scheduled on the event loop, rather than its
     /// application called on a thread, at the `called` mark.
     scheduled: AtomicBool,
+    /// Whether the request's CPU time is read: not when the edge asks for
+    /// none (issue 1453).
+    reads_cpu: bool,
     /// What the application thread that has the request had used of its
     /// CPU clock when it took it, in nanoseconds and one, and what the
-    /// request has used there by the last reading, likewise (issue 1451);
-    /// 0 while no application thread has had it.
+    /// request has used on application threads by the last reading,
+    /// likewise (issue 1451); 0 while none has had it. `cpu_before` is
+    /// what it had used when that thread took it, on one it was on
+    /// before.
     cpu_from: AtomicU64,
     cpu: AtomicU64,
+    cpu_before: AtomicU64,
     /// A PROGRESS frame is on its way through the request's output, and
     /// the next waits until it is written.
     telling: AtomicBool,
@@ -129,9 +135,18 @@ struct Waits {
 impl Timing {
     /// The timing of a request whose head the worker has just decoded,
     /// which the edge wrote at `dispatched_mono_ns` by its reading of the
-    /// monotonic clock, 0 when it gave none.
-    pub fn decoded(dispatched_mono_ns: u64) -> Self {
-        Self::decoded_at(dispatched_mono_ns, monotonic_ns())
+    /// monotonic clock, 0 when it gave none. `reads_cpu` is whether its
+    /// CPU time is read.
+    pub fn decoded(dispatched_mono_ns: u64, reads_cpu: bool) -> Self {
+        Self {
+            reads_cpu,
+            ..Self::decoded_at(dispatched_mono_ns, monotonic_ns())
+        }
+    }
+
+    /// Whether the request's CPU time is read (issue 1453).
+    pub fn reads_cpu(&self) -> bool {
+        self.reads_cpu
     }
 
     fn decoded_at(dispatched_mono_ns: u64, now: u64) -> Self {
@@ -151,8 +166,10 @@ impl Timing {
             gc_before: gc_nanos(),
             thread: AtomicU32::new(NO_THREAD),
             scheduled: AtomicBool::new(false),
+            reads_cpu: true,
             cpu_from: AtomicU64::new(0),
             cpu: AtomicU64::new(0),
+            cpu_before: AtomicU64::new(0),
             telling: AtomicBool::new(false),
             phase: AtomicU8::new(0),
         }
@@ -212,22 +229,26 @@ impl Timing {
     /// its CPU clock until then.
     pub fn cpu_from(&self, reading: Option<u64>) {
         if let Some(reading) = reading {
+            let before = self.cpu.load(Ordering::Relaxed).saturating_sub(1);
+            self.cpu_before.store(before, Ordering::Relaxed);
             self.cpu_from
                 .store(reading.saturating_add(1), Ordering::Relaxed);
             self.cpu.fetch_max(1, Ordering::Relaxed);
         }
     }
 
-    /// The application thread that took the request has used `reading` of
-    /// its CPU clock now.
-    pub fn cpu_read(&self, reading: Option<u64>) {
-        let from = self.cpu_from.load(Ordering::Relaxed);
-
-        if let Some(reading) = reading.filter(|_| from != 0) {
-            let used = reading.saturating_add(1).saturating_sub(from);
-            self.cpu
-                .fetch_max(used.saturating_add(1), Ordering::Relaxed);
-        }
+    /// Note what the application thread that took the request has used of
+    /// its CPU clock now, which is what `clock` reads and this returns.
+    /// The clock is left alone, and there is nothing to return, when it
+    /// was not read as the thread took the request.
+    pub fn cpu_read(&self, clock: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let from = Some(self.cpu_from.load(Ordering::Relaxed)).filter(|from| *from != 0)?;
+        let reading = clock()?;
+        let used = reading.saturating_add(1).saturating_sub(from)
+            + self.cpu_before.load(Ordering::Relaxed);
+        self.cpu
+            .fetch_max(used.saturating_add(1), Ordering::Relaxed);
+        Some(reading)
     }
 
     /// The CPU time the request has used on an application thread, in
@@ -331,6 +352,7 @@ impl Timing {
         }
 
         end.gc_pause_us = Some(gc_now.saturating_sub(self.gc_before) / 1_000);
+        end.cpu_us = self.cpu_us();
 
         // A request that ran on the event loop waited for it as it
         // started, which is its `loop` phase too, and at each wake since.
@@ -607,6 +629,42 @@ mod tests {
         // The wait as the task started, 400 µs, and the wakes since.
 
         assert_eq!(end.loop_held_us, Some(2_000));
+    }
+
+    /// Issue 1453: the CPU time is that of the thread that had the
+    /// request, from where its clock stood then, and a second thread's is
+    /// added to it.
+    #[test]
+    fn the_totals_have_the_cpu_time_of_each_thread_that_had_the_request() {
+        let timing = Timing::decoded_at(0, 1_000_000);
+        let used = |timing: &Timing| {
+            let mut end = pb::End::default();
+            timing.fill_totals_with(&mut end, true, timing.gc_before);
+            end.cpu_us
+        };
+
+        // On no thread yet, a reading is of nothing.
+
+        timing.cpu_read(|| Some(9_000_000));
+        assert_eq!(used(&timing), None);
+
+        timing.cpu_from(Some(5_000_000));
+        assert_eq!(used(&timing), Some(0));
+
+        timing.cpu_read(|| Some(7_000_000));
+        assert_eq!(used(&timing), Some(2_000));
+
+        // The clock of the second thread stands elsewhere.
+
+        timing.cpu_from(Some(1_000_000));
+        assert_eq!(used(&timing), Some(2_000));
+        timing.cpu_read(|| Some(1_500_000));
+        assert_eq!(used(&timing), Some(2_500));
+
+        // A clock that cannot be read changes nothing.
+
+        timing.cpu_read(|| None);
+        assert_eq!(used(&timing), Some(2_500));
     }
 
     #[test]

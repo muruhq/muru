@@ -196,6 +196,12 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_request_cpu_seconds",
+        kind: Kind::Histogram,
+        help: "The CPU time, user and system, each finished request used on its application thread until the end of its response, with buckets from 1 microsecond.",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_request_wait_seconds",
         kind: Kind::Histogram,
         help: "How long each request a worker served waited in all: for a worker (queue), for a thread, for the GIL and for the event loop, with buckets from 1 microsecond.",
@@ -427,6 +433,12 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_worker_cpu_seconds_total",
         kind: Kind::Counter,
         help: "CPU time a worker has used, user and system, as it last reported.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_worker_request_cpu_seconds_total",
+        kind: Kind::Counter,
+        help: "CPU time requests have used on a worker's application threads, user and system, as it last reported.",
         modes: Modes::All,
     },
     Family {
@@ -1054,6 +1066,9 @@ struct Inner {
     phases: BTreeMap<DurationKey, PhaseTimes>,
     /// What the requests waited for, by group.
     waits: BTreeMap<DurationKey, WaitTimes>,
+    /// The CPU time the requests used on application threads, by group;
+    /// a group none of whose requests was on one has none.
+    cpu: BTreeMap<DurationKey, Histogram>,
     /// What the requests a worker served waited before it and in all,
     /// by group.
     waited: BTreeMap<DurationKey, Waited>,
@@ -1219,6 +1234,14 @@ impl Metrics {
                 .entry(by_group.clone())
                 .or_default()
                 .observe(&record.waits);
+        }
+
+        if let Some(cpu) = record.cpu {
+            inner
+                .cpu
+                .entry(by_group.clone())
+                .or_insert_with(|| Histogram::with(&FINEST_BUCKETS))
+                .observe(cpu);
         }
 
         if record.client_times != ClientTimes::default() {
@@ -1401,6 +1424,10 @@ impl Metrics {
                     histogram.samples(name, &key.labels(), &mut samples);
                 }
             }
+        }
+
+        for (key, histogram) in &inner.cpu {
+            histogram.samples("muru_request_cpu_seconds", &key.labels(), &mut samples);
         }
 
         for (key, waited) in &inner.waited {
@@ -2422,6 +2449,7 @@ mod tests {
             total: Duration::from_millis(total_ms),
             phases: Default::default(),
             waits: Default::default(),
+            cpu: None,
             client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
@@ -2612,6 +2640,30 @@ mod tests {
         // No request of the group waited for an event loop.
 
         assert!(!text.contains("muru_request_loop_held_seconds_"), "{text}");
+    }
+
+    /// Issue 1453: only a request that was on an application thread has a
+    /// CPU time, and a group with none of them no series.
+    #[test]
+    fn the_cpu_time_of_a_request_is_observed_where_it_has_one() {
+        let metrics = Metrics::default();
+        metrics.observe(&record(200, "", Some(0), 20));
+        assert!(!render(&metrics.samples()).contains("muru_request_cpu_seconds_"));
+
+        let mut used = record(200, "", Some(0), 20);
+        used.cpu = Some(Duration::from_millis(3));
+        metrics.observe(&used);
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for line in [
+            format!("muru_request_cpu_seconds_bucket{{{labels},le=\"0.0025\"}} 0\n"),
+            format!("muru_request_cpu_seconds_bucket{{{labels},le=\"0.005\"}} 1\n"),
+            format!("muru_request_cpu_seconds_count{{{labels}}} 1\n"),
+        ] {
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
     }
 
     /// What a request waited in all: for a worker, for a thread, and

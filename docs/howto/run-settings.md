@@ -33,6 +33,7 @@ access_log_file = "errors.jsonl" # JSON lines in place of the terminal
 access_log_exclude = ["path:/static"]
 dashboard = "127.0.0.1:8082"    # or "off"
 compression = false
+request_cpu = false             # do not measure the CPU time of requests
 toolbar = true                  # the debug toolbar on HTML pages
 tracing = true                  # tracing with wrapture, for runs alone
 import_report = true            # the import report of each load, for runs alone
@@ -46,6 +47,7 @@ data_dir = "/srv/shop-dev"      # the data directory, kept between runs
 In a `muru.toml` the same keys go in a `[run]` table at the top level.
 Each key is a flag of `muructl run`, named in snake case and taking the
 same values; `compression = false` stands for `--no-compression`,
+`request_cpu = false` stands for `--no-request-cpu`,
 `--no-toolbar` turns a table's `toolbar = true` off for one run,
 `--no-tracing` turns a table's `tracing` off for one run,
 `--no-import-report` turns a table's `import_report = true` off for one run,

@@ -364,7 +364,7 @@ A JSON line has these fields:
  "edge_ms": 0.011, "transit_ms": 0.024, "pickup_ms": 0.031, "gil_ms": 0.002,
  "prepare_ms": 0.014, "loop_ms": null, "handler_ms": 0.212, "return_ms": 0.027,
  "body_ms": 0.180, "gil_wait_ms": 0.002, "gil_waits": 1, "gc_pause_ms": 0.000,
- "loop_held_ms": null, "read_ms": 0.041, "send_blocked_ms": null, "thread": 1}
+ "loop_held_ms": null, "cpu_ms": 0.183, "read_ms": 0.041, "send_blocked_ms": null, "thread": 1}
 ```
 
 `reason` is empty for responses the application produced and names the
@@ -418,6 +418,20 @@ worker, and `loop_held_ms` is its waits for an ASGI worker's event
 loop. `gil_wait_ms` and `gil_waits` are null on an interpreter without
 a GIL, and `loop_held_ms` for a request that did not run on an event
 loop.
+
+`cpu_ms` is the CPU time, user and system, that the application thread
+used for the request, from taking it until the end of the response.
+Beside `handler_ms` and `body_ms` it says whether a slow request was
+computing or waiting. A request that was
+[handed](handoff.md) between a thread and an event loop has the time it
+used on threads. For a request whose worker was killed, or whose client
+left before the response had ended, it is the last the worker said while
+the request ran, if anything. It is null for a request that ran on an
+event loop alone, for one no worker ran, and where the [CPU time of
+requests](metrics.md#the-cpu-time-of-requests) is not measured. The CPU time of threads and
+processes the application starts is not in it, and neither is what the
+response's `close()` uses after a response with a `Content-Length` has
+been sent.
 
 Two are [the client's part](metrics.md#the-clients-part). `read_ms` is
 how long the request took to arrive, from its first byte on the

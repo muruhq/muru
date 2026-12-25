@@ -424,12 +424,15 @@ impl AsgiToWsgi {
         // Section 5.3: the stretches before the application are those of
         // the ASGI side, where the request started.
 
-        if let Some(timing) = self.shared.request_timing(request) {
+        let timing = self.shared.request_timing(request);
+
+        if let Some(timing) = &timing {
             timing.hand_off();
         }
 
+        let reads_cpu = timing.is_some_and(|timing| timing.reads_cpu());
         let served_by = Arc::clone(&shared);
-        let job = crate::pool::Job::serving(served_by, request, move |py| {
+        let job = crate::pool::Job::serving(served_by, request, reads_cpu, move |py| {
             crate::signals::HANDOFF_WAIT.record(handed.elapsed());
             let sink = Sink {
                 tx: tx.clone(),

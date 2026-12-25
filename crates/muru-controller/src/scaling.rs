@@ -3505,6 +3505,8 @@ mod tests {
             loop_lag_us: 0,
             handoff_wait: Vec::new(),
             handoff_wait_us: 0,
+            threads_held_us: None,
+            request_cpu_us: None,
             loop_waiting: None,
             loop_waiting_max: None,
             gc: Vec::new(),

@@ -104,6 +104,7 @@ message RequestHead {
   optional uint64 received_length = 34; // the Content-Length the client declared for a body the edge decodes, which the headers no longer carry
   Rewritten rewritten = 35;         // section 4.23: a client's request a rewrite rule sent to this path; none otherwise and on a request the edge made
   uint64 dispatched_mono_ns = 36;   // section 5.3: the edge's reading of CLOCK_MONOTONIC, in nanoseconds, as it writes the head; 0 when it gives none
+  bool no_cpu = 39;                 // section 5.3: the worker does not read the request's CPU time, and gives no cpu_us and no cpu of a PROGRESS frame
 }
 
 // A client's own request that a rewrite rule sent to another path
@@ -245,6 +246,7 @@ message End {
   optional uint32 gil_waits = 6;    // how many
   optional uint64 gc_pause_us = 7;  // the time of the garbage collections that ran while it was in flight
   optional uint64 loop_held_us = 8; // ASGI: the time it waited for the event loop to run its task, at its start and each time the worker woke it
+  optional uint64 cpu_us = 9;       // the CPU time, user and system, its application thread used for it, from taking the request until the end of the response; absent for one that was on no application thread
 }
 
 // Payload of a CLOSE frame in either direction: the end of a WebSocket

@@ -994,11 +994,16 @@
     },
     "Metrics": {
       "additionalProperties": false,
-      "description": "The `[metrics]` table: where the daemon serves the Prometheus exposition.",
+      "description": "The `[metrics]` table: where the daemon serves the Prometheus exposition, and what it measures for it.",
       "properties": {
         "listen": {
           "description": "The address `/metrics` is served on, an internal one such as 127.0.0.1:9464; not served when omitted.",
           "type": "string"
+        },
+        "request_cpu": {
+          "default": true,
+          "description": "Whether the CPU time of each request on an application thread is measured, for the metrics, the access log and the records of requests.",
+          "type": "boolean"
         }
       },
       "type": "object"

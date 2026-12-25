@@ -556,6 +556,7 @@ pub fn fill(record: &mut admin::RequestRecord, logged: &Record) {
     record.gil_waits = logged.waits.gil_waits;
     record.gc_pause_ms = millis(logged.waits.gc_pause);
     record.loop_held_ms = millis(logged.waits.loop_held);
+    record.cpu_ms = millis(logged.cpu);
     record.app_ms = logged.application.as_secs_f64() * 1000.0;
     record.total_ms = logged.total.as_secs_f64() * 1000.0;
 
@@ -957,6 +958,7 @@ pub(crate) mod tests {
             total: Duration::from_micros(18_400),
             phases: Default::default(),
             waits: Default::default(),
+            cpu: None,
             client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),

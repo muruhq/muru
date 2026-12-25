@@ -55,17 +55,29 @@ impl Hints {
         }
     }
 
+    /// Whether a header of this name holds a hint.
+    fn named(&self, name: &[u8]) -> bool {
+        name.eq_ignore_ascii_case(b"x-muru-sendfile")
+            || self
+                .header
+                .as_deref()
+                .is_some_and(|header| name.eq_ignore_ascii_case(header.as_bytes()))
+    }
+
+    /// Whether `take` would find a hint in a response's headers.
+    pub fn hinted(&self, headers: &[(Vec<u8>, Vec<u8>)]) -> bool {
+        headers
+            .iter()
+            .any(|(name, value)| self.named(name) && !value.trim_ascii().is_empty())
+    }
+
     /// Take the hint from a response's headers: every hint header is
     /// removed, and the path of the first with a value is returned.
     pub fn take(&self, headers: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Option<String> {
         let mut path = None;
 
         headers.retain(|(name, value)| {
-            let hint = name.eq_ignore_ascii_case(b"x-muru-sendfile")
-                || self
-                    .header
-                    .as_deref()
-                    .is_some_and(|header| name.eq_ignore_ascii_case(header.as_bytes()));
+            let hint = self.named(name);
 
             if hint && path.is_none() {
                 let text = String::from_utf8_lossy(value).trim().to_owned();

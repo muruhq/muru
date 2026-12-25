@@ -250,9 +250,9 @@ fn other_tables_note(tables: &[String], source: Option<&std::path::Path>) -> Vec
 }
 
 /// The keys of the run table a detour does not use, and never refuses
-/// (section 13.12): its listener, its certificate, its hosts and its
-/// compression, which the daemon's edge has instead.
-pub const NOT_USED_BY_A_DETOUR: [&str; 8] = [
+/// (section 13.12): its listener, its certificate, its hosts, its
+/// compression and what is measured, which the daemon's edge has instead.
+pub const NOT_USED_BY_A_DETOUR: [&str; 9] = [
     "port",
     "https",
     "https_only",
@@ -261,6 +261,7 @@ pub const NOT_USED_BY_A_DETOUR: [&str; 8] = [
     "tls_key",
     "hosts",
     "compression",
+    "request_cpu",
 ];
 
 /// `muructl detour run --print-config`: the run's settings as `muructl
@@ -694,6 +695,11 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         "compression",
         serving.compression,
         run(args.no_compression, "compression"),
+    ));
+    rows.push(Row::new(
+        "request_cpu",
+        serving.request_cpu,
+        run(args.no_request_cpu, "request_cpu"),
     ));
     rows.push(Row::new(
         "toolbar",

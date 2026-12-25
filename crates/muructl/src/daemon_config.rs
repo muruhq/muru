@@ -827,7 +827,7 @@ async fn carry_out(
 /// The keys of the file a start flag stands over, with the flag.
 const FLAGGED: [(&str, &[&str]); 4] = [
     ("--listen", &["listener"]),
-    ("--metrics", &["metrics"]),
+    ("--metrics", &["metrics", "listen"]),
     ("--dashboard", &["dashboard"]),
     ("--user", &["daemon", "user"]),
 ];

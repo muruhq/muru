@@ -452,7 +452,7 @@ pub(crate) async fn handle(
                     // listing says.
 
                     let said = pb::Progress::decode(next.payload).unwrap_or_default();
-                    recording.in_flight.progressed(&said);
+                    recording.progressed(&said);
                 }
                 first => break first,
             }
@@ -693,9 +693,9 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
     let next = loop {
         match tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await {
             Ok(Ok(Some(next))) if next.kind == kind::PROGRESS => {
-                if let Some(recording) = &state.recording {
+                if let Some(recording) = &mut state.recording {
                     let said = pb::Progress::decode(next.payload).unwrap_or_default();
-                    recording.in_flight.progressed(&said);
+                    recording.progressed(&said);
                 }
             }
             next => break next,

@@ -525,8 +525,8 @@ caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIM
 `--interface`, `--factory`, `--sync-threads`, `--concurrency`,
 `--preload`, `--hooks`, `--max-requests`,
 `--max-lifetime`, `--max-surge`, `--max-unavailable`, `--memory`, the
-connection limits, `--static` and `--no-compression` work as they do
-for [`muructl run`](run-settings.md).
+connection limits, `--static`, `--no-compression` and
+`--no-request-cpu` work as they do for [`muructl run`](run-settings.md).
 
 ## The application's name
 

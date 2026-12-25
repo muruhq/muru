@@ -151,6 +151,7 @@ message AccessLog {
   string query = 5;                     // keep, mask or drop the target's query string; keep when empty
   repeated string include = 6;          // a record is written when it matches one of these request filters; every one when empty
   repeated string exclude = 7;          // and none of these
+  bool no_request_cpu = 8;              // section 11.1: workers do not read the CPU time of requests, which records and metrics are then without
 }
 
 // Section 11.2: a virtual host's or an application's own choice of

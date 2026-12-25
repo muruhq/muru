@@ -2236,6 +2236,17 @@ pub(crate) fn record(
 }
 
 impl Recording {
+    /// The worker says how far the request has got (section 5.5): what
+    /// its listing shows, and the CPU time its record has should the
+    /// worker say no more of it.
+    pub(crate) fn progressed(&mut self, said: &pb::Progress) {
+        if let Some(cpu_us) = said.cpu_us {
+            self.record.cpu = Some(Duration::from_micros(cpu_us));
+        }
+
+        self.in_flight.progressed(said);
+    }
+
     pub(crate) fn new(context: &Context<'_>, parts: &http::request::Parts) -> Self {
         // Section 11.2: the combined format names the referrer and the
         // user agent, which are kept only while it is written.
@@ -2302,6 +2313,7 @@ impl Recording {
             total: Duration::ZERO,
             phases: Default::default(),
             waits: Default::default(),
+            cpu: None,
             client_times: Default::default(),
             redirects: context.hops.clone(),
             rewrites: context
@@ -3131,6 +3143,7 @@ async fn handle_inner(
             // how long the head took to reach it.
 
             head.dispatched_mono_ns = muru_proto::clock::monotonic_ns();
+            head.no_cpu = context.access_log.no_request_cpu();
 
             // Section 5.7: stored uploads go with the request head, attached
             // to its first bytes.
@@ -3267,7 +3280,7 @@ async fn handle_inner(
                         .as_mut()
                     {
                         let totals = pb::End::decode(next.payload).unwrap_or_default();
-                        recording.record.waits.take(&totals);
+                        recording.record.take_totals(&totals);
                     }
                 }
                 Ok(Some(next)) if next.kind == kind::HOLD => {
@@ -3279,7 +3292,15 @@ async fn handle_inner(
                 // which its listing says.
                 Ok(Some(next)) if next.kind == kind::PROGRESS => {
                     let said = pb::Progress::decode(next.payload).unwrap_or_default();
-                    failing.note_in_flight(|in_flight| in_flight.progressed(&said));
+
+                    if let Some(recording) = failing
+                        .recording
+                        .lock()
+                        .expect("recording poisoned")
+                        .as_mut()
+                    {
+                        recording.progressed(&said);
+                    }
                 }
                 Ok(Some(next)) if next.kind == kind::DETACH => {
                     // Section 6.14: the request was handed across in the
@@ -3338,7 +3359,7 @@ async fn handle_inner(
                         .expect("recording poisoned")
                         .as_mut()
                     {
-                        recording.record.waits.take(&end);
+                        recording.record.take_totals(&end);
                     }
 
                     return failing.worker_failed(end);
@@ -4727,9 +4748,9 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
         if let Ok(Some(next)) = &next
             && next.kind == kind::PROGRESS
         {
-            if let Some(recording) = &state.recording {
+            if let Some(recording) = &mut state.recording {
                 let said = pb::Progress::decode(next.payload.clone()).unwrap_or_default();
-                recording.in_flight.progressed(&said);
+                recording.progressed(&said);
             }
 
             continue;
@@ -4752,7 +4773,7 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             Ok(Some(next)) if next.kind == kind::TOTALS => {
                 if let Some(recording) = state.recording.as_mut() {
                     let totals = pb::End::decode(next.payload).unwrap_or_default();
-                    recording.record.waits.take(&totals);
+                    recording.record.take_totals(&totals);
                 }
 
                 continue;
@@ -4799,7 +4820,7 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                 let end = pb::End::decode(next.payload).unwrap_or_default();
 
                 if let Some(recording) = state.recording.as_mut() {
-                    recording.record.waits.take(&end);
+                    recording.record.take_totals(&end);
                 }
 
                 state.end().await;

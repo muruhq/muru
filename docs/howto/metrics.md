@@ -46,6 +46,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker hands it to Python: a sign of contention, not the time lost to it; in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in the same buckets |
 | `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in the same buckets; absent for WSGI |
+| `muru_request_cpu_seconds` | histogram | app, release, group | the [CPU time](#the-cpu-time-of-requests), user and system, each finished request used on its application thread until the end of its response, in the same buckets; absent for a group none of whose requests ran on a thread |
 | `muru_request_wait_seconds` | histogram | app, release, group | how long each request a worker served [waited in all](#all-of-a-requests-waiting): for a worker, for a thread, for the GIL and for the event loop, in the same buckets |
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
 | `muru_request_read_seconds` | histogram | app, release, group | how long each request took to arrive: from its first byte on the connection to its head being read, with the time receiving an [upload](uploads.md), in buckets from 10 µs to 10 s; see [the client's part](#the-clients-part) |
@@ -85,6 +86,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_worker_sync_threads_busy` | gauge | app, release, group, worker, pool | threads running synchronous code for an [ASGI](asgi.md) worker's event loop when it last reported, by the [pool they belong to](asgi.md#one-event-loop-per-worker): `loop`, `anyio` or `asgiref`; absent for a worker without an event loop |
 | `muru_worker_sync_threads` | gauge | app, release, group, worker, pool | threads in that pool, so `muru_worker_sync_threads_busy` equal to it means every new call there waits for one |
 | `muru_worker_cpu_seconds_total` | counter | app, release, group, worker | CPU time a worker has used, user and system, as it last reported; a worker reports each second |
+| `muru_worker_request_cpu_seconds_total` | counter | app, release, group, worker | the part of that time [used by requests](#the-cpu-time-of-requests) on the worker's application threads, as it last reported; 0 for a worker with no application threads |
 | `muru_worker_memory_bytes` | gauge | app, release, group, worker, measure | a worker's memory as `rss`, `pss` or `uss`, measured every `check_interval` of its [memory policy](memory.md) |
 | `muru_gil_wait_seconds` | histogram | app, release, group, worker | how long a worker's threads waited for the GIL when they had work to run, in buckets from 0.1 ms to 5 s, cumulative since the worker started and reported with its memory; absent until the worker has waited at all, so a free-threaded worker never reports it |
 | `muru_loop_lag_seconds` | histogram | app, release, group, worker | how much later than due an ASGI worker's event loop heartbeat ran, which beats twice a second, in the same buckets; absent for a worker without a loop |
@@ -357,6 +359,48 @@ phases alone, which is how long the request waited inside its worker
 before the application was called. A request's wait is its queue time,
 its delay, and for an ASGI request what its task waited at each later
 wake.
+
+### The CPU time of requests
+
+A handler that took two seconds may have computed for all of them or
+waited for a database. `muru_request_cpu_seconds` holds the CPU time,
+user and system, that each request used on its application thread, from
+the thread taking it until the end of its response. The mean over the
+last five minutes for each release, which can be compared as a new
+release takes traffic:
+
+```
+sum by (app, release) (rate(muru_request_cpu_seconds_sum[5m]))
+  / sum by (app, release) (rate(muru_request_cpu_seconds_count[5m]))
+```
+
+`muru_worker_request_cpu_seconds_total` is the same time for each
+worker. It grows while a request runs, so one that never finishes is in
+it, and it takes in what a response's `close()` uses after the response
+has been sent. Taken from `muru_worker_cpu_seconds_total` it leaves what
+the worker used outside its requests: its link to the edge, its event
+loop and the application's own threads.
+
+A request that ran on an event loop has no CPU time, since the requests
+of a loop share one thread. A request [handed](handoff.md) to a thread or
+from one has the time it used on threads. The CPU time of threads and
+processes the application starts is in neither metric.
+
+Measuring it takes the thread two or three microseconds for each
+request, which shows only in an application that answers tens of
+thousands of requests a second. A daemon does not measure it with
+`request_cpu = false` in its configuration file, which a `muructl daemon
+reload` puts in force:
+
+```toml
+[metrics]
+request_cpu = false
+```
+
+`--no-request-cpu` does the same for `muructl run` and `muructl serve`,
+as `request_cpu = false` does in their tables of the project's file. A
+request then has no `cpu_ms` in the access log, in its record or while it
+is in flight, and neither metric counts it.
 
 ### The client's part
 
