@@ -423,10 +423,14 @@ def test_the_time_held_and_waited_is_counted_as_it_passes(detail: Detail) -> Non
     held, waited, running, queued = figures()
     assert (running, queued) == (0, 0)
 
-    # Both threads held, and two requests that wait for either.
+    # Both threads held, and two requests that wait for either. The two are
+    # sent before either is looked for: the reader is told what changed only
+    # every half second, and the time it takes is not waited.
 
     for target in ("/a?seconds=3", "/b?seconds=3"):
         detail.send(target)
+
+    for target in ("/a?seconds=3", "/b?seconds=3"):
         detail.once(target, lambda row: row.state == "running")
 
     for target in ("/c?seconds=0", "/d?seconds=0"):
@@ -440,8 +444,8 @@ def test_the_time_held_and_waited_is_counted_as_it_passes(detail: Detail) -> Non
     assert not {"/a?seconds=3", "/b?seconds=3"} & set(detail.finishing.targets())
     detail.settle()
 
-    # Three seconds on each thread, and nearly as long for each that
-    # waited.
+    # Three seconds on each thread, and for each that waited what was left
+    # of them when it was sent.
 
     wait_for(lambda: figures()[0] - held >= 5.9 and figures()[2:] == [0, 0])
     assert 4 < figures()[1] - waited < 20
