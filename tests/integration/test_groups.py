@@ -283,9 +283,22 @@ memory = {{ hard_limit = "1GB" }}
     config.write_text(config.read_text().replace("processes = 1", "processes = 2"))
     refused = daemon.muructl("apply", "-f", str(config), check=False)
     assert refused.returncode == 1
+    assert "different settings (group hot: processes 2, recorded 1)" in refused.stdout, (
+        refused.stdout
+    )
+
+    # So is each setting of a group, and each is named (issue 1480).
+
+    config.write_text(
+        config.read_text().replace(
+            "processes = 2", "processes = 1\nsync_threads = 5\nmax_requests = 100"
+        )
+    )
+    refused = daemon.muructl("apply", "-f", str(config), check=False)
+    assert refused.returncode == 1
     assert (
-        "groups hot 2x5 on /hot/* /also-hot timeouts hard_timeout 300s memory uss soft off "
-        "for 120s (reclaim first true), hard 1GB, every 5s, recorded hot 1x5"
+        "different settings (group hot: sync_threads 5, recorded 8, "
+        "group hot: max_requests 100, recorded the release's)"
     ) in refused.stdout, refused.stdout
 
 

@@ -196,7 +196,7 @@ interface = "asgi"
     config.write_text(config.read_text().replace('path = "/asgi/"', 'path = "/async"'))
     refused = daemon.muructl("apply", "-f", str(config), check=False)
     assert refused.returncode == 1
-    assert "mounts asgi plain_asgi:application at /async, recorded asgi" in refused.stdout
+    assert "mount asgi: path /async, recorded /asgi" in refused.stdout, refused.stdout
 
 
 def test_interfaces_the_workers_settle_are_listed_as_detected(
