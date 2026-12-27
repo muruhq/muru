@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import math
+import socket
 import sys
 import threading
 import time
@@ -93,14 +94,44 @@ def new_event_loop(kind: str = "asyncio") -> asyncio.AbstractEventLoop:
 
     uvloop's is made directly, whatever event loop policy is in force.
     asyncio's is what ``asyncio.new_event_loop`` gives, which follows a
-    policy the application has set.
+    policy the application has set, and is refused if a worker could not
+    wake it.
     """
 
     if kind == "uvloop":
         loop: asyncio.AbstractEventLoop = load_uvloop().new_event_loop()
         return loop
 
-    return asyncio.new_event_loop()
+    made = asyncio.new_event_loop()
+
+    try:
+        check_watches_descriptors(made)
+    except RuntimeError:
+        made.close()
+        raise
+
+    return made
+
+
+def check_watches_descriptors(loop: asyncio.AbstractEventLoop) -> None:
+    """Refuse a loop that cannot watch a descriptor.
+
+    That is how a worker tells the loop that something has come for a
+    request (section 6.6), so on such a loop a request would wait for ever.
+    """
+
+    watched, other = socket.socketpair()
+
+    with watched, other:
+        try:
+            loop.add_reader(watched, lambda: None)
+            loop.remove_reader(watched)
+        except (AttributeError, NotImplementedError) as error:
+            raise RuntimeError(
+                f"the event loop {loop_name(loop)}, which the application's event loop policy "
+                "makes, cannot be used: it does not support add_reader(), which Muru needs; "
+                'remove the policy, or set loop = "uvloop"'
+            ) from error
 
 
 def loop_name(loop: asyncio.AbstractEventLoop) -> str:

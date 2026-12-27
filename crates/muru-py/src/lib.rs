@@ -21,6 +21,7 @@ mod signals;
 mod startup_signals;
 mod timing;
 mod uploads;
+mod wakes;
 mod wsgi;
 
 use std::collections::HashMap;
@@ -161,11 +162,9 @@ fn serve(
 
     let asgi = match (event_loop, runner) {
         (Some(event_loop), runner) => Some(asgi::Asgi {
+            wakes: asgi::watch_wakes(py, &event_loop)?,
             event_loop,
             runner: runner.map(Arc::new),
-            resolver: wrap_pyfunction!(asgi::resolve_future, py)?
-                .unbind()
-                .into_any(),
             concurrency: concurrency.max(1),
             sync_threads,
         }),
@@ -487,6 +486,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<handoff::WsgiToAsgi>()?;
     m.add_class::<handoff::HandedOff>()?;
     m.add_class::<handoff::AsgiToWsgi>()?;
-    m.add_function(wrap_pyfunction!(asgi::resolve_future, m)?)?;
+    m.add_class::<wakes::Wakes>()?;
     Ok(())
 }

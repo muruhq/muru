@@ -136,6 +136,22 @@ def test_a_policy_of_the_applications_own_is_for_asyncio(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("args", [(), ("--preload", "false")], ids=["preloaded", "per-worker"])
+def test_a_policys_loop_that_a_worker_could_not_wake_fails_the_release(
+    tmp_path: Path, args: Sequence[str]
+) -> None:
+    # Issue 1488: requests that wait for a message would wait for ever.
+
+    blind = "    def add_reader(self, fd, callback, *args):\n        raise NotImplementedError\n"
+    source = project(tmp_path / "site", first=POLICY.replace("    pass\n", blind, 1))
+
+    with pytest.raises(RuntimeError) as failed, running(source, *args):
+        pass
+
+    assert "the event loop app.Own" in str(failed.value), failed.value
+    assert "does not support add_reader()" in str(failed.value)
+
+
+@pytest.mark.parametrize("args", [(), ("--preload", "false")], ids=["preloaded", "per-worker"])
 def test_a_release_without_uvloop_fails_and_says_what_to_install(
     tmp_path: Path, args: Sequence[str]
 ) -> None:

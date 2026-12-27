@@ -108,8 +108,10 @@ before you settle on it.
 
 `muructl debug inspect` shows the loop each worker runs on. With `asyncio`
 the loop comes from `asyncio.new_event_loop()`, so an event loop policy that
-the application sets before its worker starts still decides what it is. With
-`uvloop` the loop is uvloop's own whatever the policy.
+the application sets before its worker starts still decides what it is. A loop
+that does not support `add_reader()`, which a worker needs to wake it, fails
+the release with a message that names it. With `uvloop` the loop is uvloop's
+own whatever the policy.
 
 ## Lifespan
 

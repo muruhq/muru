@@ -306,6 +306,17 @@ async def websocket(scope: Scope, receive: Receive, send: Send) -> None:
         await send({"type": "websocket.send", "text": "late"})
         return
 
+    if path == "/ws/patient":
+        # Gives up on a first receive(), says so, and is not in another as
+        # the client answers.
+
+        try:
+            await asyncio.wait_for(receive(), 0.1)
+        except TimeoutError:
+            await send({"type": "websocket.send", "text": "timed out"})
+
+        await asyncio.sleep(0.5)
+
     # Echo until the client goes away, then say how it ended on stdout.
 
     while True:

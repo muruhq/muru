@@ -55,6 +55,16 @@ def test_echo_text_and_binary(server: support.Server) -> None:
     assert "101 GET /ws/echo" in server.log()
 
 
+def test_messages_after_a_receive_that_timed_out_are_kept(server: support.Server) -> None:
+    # Issue 1489: the first went to the future the application had given up on.
+
+    with open_socket(server, "/ws/patient") as socket_:
+        assert socket_.recv(timeout=10) == "timed out"
+        socket_.send("one")
+        socket_.send("two")
+        assert [socket_.recv(timeout=10), socket_.recv(timeout=10)] == ["one", "two"]
+
+
 def test_scope_and_accept_headers(server: support.Server) -> None:
     with open_socket(server, "/ws/scope", subprotocols=["chat", "other"]) as socket_:
         assert socket_.subprotocol == "chat"
