@@ -14,6 +14,7 @@ mod link;
 mod memory;
 mod pool;
 mod progress;
+mod queue;
 mod record;
 mod sendfile;
 mod signals;

@@ -129,11 +129,24 @@ impl Lifecycle {
     }
 }
 
+/// How many threads the link's runtime has.
+///
+/// One does the work: with two, each request has them wake each other to
+/// share out what one can do (issue 1486). A worker with an event loop keeps
+/// a second all the same, since a link thread takes the GIL to complete an
+/// application's `receive()` or `send()`, and with one thread every such
+/// wait would stop the whole link. Handing the runtime over for each wait
+/// instead, with `block_in_place`, costs a WebSocket message half as much
+/// again.
+fn link_threads(event_loop: bool) -> usize {
+    if event_loop { 2 } else { 1 }
+}
+
 /// Bind the socket and serve link connections until SIGTERM or SIGINT, then
 /// let the application threads finish their work.
 pub fn serve(socket_path: &str, shared: Arc<Shared>, lifecycle: Lifecycle) -> Result<(), BoxError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(link_threads(shared.asgi.is_some()))
         .thread_name("muru-link")
         .enable_all()
         .build()?;
