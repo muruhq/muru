@@ -109,6 +109,10 @@ has the CPU a request takes in the edge, the workers and nginx, by thread,
 and how late the client was in sending (`late`), which is no fault of the
 server's.
 
+Every ASGI server runs on uvloop, and is told to rather than left to find
+it, so that they are compared alike. Muru's default is asyncio, and the
+`loops` scenario measures it on both.
+
 What a millisecond of Python is, in loop iterations, is measured once at
 the start of a run and shared by every server, so that each does the same
 work for a request. A cell printed as `DISTURBED` had another process in

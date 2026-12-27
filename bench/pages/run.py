@@ -1,6 +1,6 @@
 """The measurements behind the documentation's Performance and WSGI vs ASGI pages.
 
-Thirteen scenarios, each run against Muru and against gunicorn, uvicorn and
+Fourteen scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -20,6 +20,8 @@ Granian where the comparison applies:
              request of 30 ms, with 1, 2, 3 and 4 workers
     rates    the hello at 300, 1000, 3000 and 10000 requests a second, for
              what a request costs as the load grows
+    loops    Muru ASGI alone, on asyncio and on uvloop: the hello, 1 ms of
+             Python, and a request of 30 ms that waits for most of them
     pool     a handler that blocks, run on a pool of 8 threads in each
              process, at 50, 75 and 90 percent of capacity, as visits
     accept   the pool loads on gunicorn and uvicorn again, as they come and
@@ -66,6 +68,10 @@ under `muructl serve`, the command a container runs, and under the daemon
 (`muructl daemon run` with the application applied), the arrangement on a
 machine; the scenarios that send visits run it under the daemon alone.
 In the proxy scenario it runs under the command --proxy-muru names.
+
+Every ASGI server is told to use uvloop, which has to be installed, so that
+they are compared alike and none depends on what it finds. It is not
+Muru's default, which is asyncio.
 
 Run it on Linux (`just vm-bench-pages`): macOS shares connections unevenly
 among processes that accept on one socket, which distorts every server
@@ -180,6 +186,7 @@ class Variant:
     tls: bool = False
     worker_connections: int = 0
     own_sockets: bool = False
+    loop: str = "uvloop"
     processes: int = WORKERS
     python: str = sys.executable
 
@@ -188,6 +195,12 @@ class Variant:
         """The application the server loads, as module:callable."""
 
         return self.entry or f"pages_app:{self.interface}"
+
+    @property
+    def event_loop(self) -> str:
+        """The event loop the application runs on, where any of it runs on one."""
+
+        return self.loop if self.interface == "asgi" or self.handoff == "asgi" else ""
 
     @property
     def base(self) -> str:
@@ -266,6 +279,7 @@ class Variant:
                     launcher,
                     *bind[1::2],
                     str(self.processes),
+                    self.loop,
                     "pages_app:asgi",
                 ], environment
 
@@ -283,6 +297,8 @@ class Variant:
                     if self.edge_tls
                     else []
                 ),
+                "--loop",
+                self.loop,
                 "--no-access-log",
                 "--log-level",
                 "warning",
@@ -305,6 +321,7 @@ class Variant:
         if self.interface == "wsgi":
             command += ["--blocking-threads", str(self.threads)]
         else:
+            command += ["--loop", self.loop]
             environment["PAGES_POOL"] = str(self.threads)
 
         if self.backpressure:
@@ -405,6 +422,9 @@ class Variant:
                 "--no-https",
             ]
 
+        if self.event_loop:
+            command += ["--loop", self.event_loop]
+
         if self.concurrency:
             command += ["--concurrency", str(self.concurrency)]
 
@@ -457,6 +477,9 @@ class Variant:
             f"processes = {self.processes}",
             f"{'threads' if threaded else 'sync_threads'} = {self.threads}",
         ]
+
+        if self.event_loop:
+            release.append(f"loop = '{self.event_loop}'")
 
         if self.concurrency:
             release.append(f"concurrency = {self.concurrency}")
@@ -1183,6 +1206,7 @@ def cell(
         "threads": variant.threads,
         "concurrency": variant.concurrency,
         "mode": variant.mode,
+        "loop": variant.event_loop,
         "front": variant.front,
         "tls": variant.tls,
         "reuse": reuse,
@@ -1485,6 +1509,26 @@ def rates(logs: Path) -> list[dict[str, Any]]:
         with Running(variant, logs) as server:
             for rate in (300, 1000, 3000, 10000):
                 results.append(cell(server, "/hello", 64, rate, 10, 2, load="rate"))
+
+    return results
+
+
+def loops(logs: Path) -> list[dict[str, Any]]:
+    """What uvloop saves Muru over asyncio, for three handlers."""
+
+    paths = {"hello": "/hello", "computes": "/cpu?ms=1", "waits": KINDS["waits"]}
+    uvloop = next(v for v in deployed(variants(4)) if v.key.startswith("muru-asgi"))
+    asyncio = replace(
+        uvloop, key=f"{uvloop.key}-asyncio", label=f"{uvloop.label}, asyncio", loop="asyncio"
+    )
+    results = []
+
+    for variant in (asyncio, uvloop):
+        with peak_cpus(), Running(variant, logs) as server:
+            for kind, path in paths.items():
+                results.append(cell(server, path, 64, 0, 10, 3, kind=kind, load="peak"))
+
+            results.append(cell(server, "/hello", 8, 300, 10, 3, kind="hello", load="idle"))
 
     return results
 
@@ -2256,6 +2300,7 @@ SCENARIOS = {
     "sharing": sharing,
     "workers": workers,
     "rates": rates,
+    "loops": loops,
     "pool": pool,
     "accept": accept,
     "proxy": proxy,
