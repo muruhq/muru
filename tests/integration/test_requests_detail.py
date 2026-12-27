@@ -405,7 +405,7 @@ def figure(detail: Detail, family: str, label: str) -> float:
         found.extend(float(line.split()[-1]) for line in lines if line.startswith(start))
         return bool(found)
 
-    # A worker first reports up to a second after it starts.
+    # A worker's figures are there a second or two after it starts.
 
     wait_for(is_there)
     return found[0]
@@ -606,7 +606,10 @@ def test_a_run_that_does_not_measure_cpu_time_gives_none(tmp_path: Path) -> None
         told = run.once("/compute?seconds=1", lambda row: row.stage == "handler")
         assert told.HasField("thread") and not told.HasField("cpu_ms"), told
         assert run.record("/compute?seconds=1")["cpu_ms"] is None
-        assert figure(run, "worker_threads_held_seconds_total", 'worker="0"') > 0
+
+        # What the worker last reported may be from before the request.
+
+        wait_for(lambda: figure(run, "worker_threads_held_seconds_total", 'worker="0"') > 0)
         assert "muru_request_cpu_seconds_count" not in run_metrics(run.server)
     finally:
         run.stop()
