@@ -38,7 +38,7 @@ from concurrent.futures import Future
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from muru import _debug
+from muru import _asgi, _debug
 
 # Environment keys whose values are not shown, as words of the key, and
 # as a suffix of it.
@@ -667,6 +667,7 @@ def inspect(every: bool = False) -> dict[str, Any]:
         for thread in threading.enumerate()
     ]
     current = context()
+    event_loop = _asgi.current_loop()
 
     return {
         "pid": os.getpid(),
@@ -685,6 +686,7 @@ def inspect(every: bool = False) -> dict[str, Any]:
             "interface": current.interface,
             "process_model": current.process_model,
             "gil_enabled": getattr(sys, "_is_gil_enabled", lambda: True)(),
+            "loop": None if event_loop is None else _asgi.loop_name(event_loop),
             "switch_interval_us": round(sys.getswitchinterval() * 1e6),
         },
     }

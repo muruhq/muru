@@ -53,5 +53,8 @@ views run on threads through Django's own `sync_to_async` handling.
   whose limit Muru sets to it. See
   [where synchronous code runs](asgi.md#one-event-loop-per-worker).
 
+- `--loop uvloop` runs the application on uvloop, once the project depends
+  on it. See [running on uvloop](asgi.md#running-on-uvloop).
+
 - The body size limit, timeouts and HTTPS options of `muructl run` apply
   exactly as they do to WSGI applications.

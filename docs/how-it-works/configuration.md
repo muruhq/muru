@@ -329,6 +329,7 @@ $ muructl deployment show --app shop --effective
 #   shop@r3: processes = 4 (deploy flags)
 #   shop@r3: threads = 8 (the application)
 #   shop@r3: sync_threads = 8 (default)
+#   shop@r3: loop = asyncio (default)
 ...
 ```
 

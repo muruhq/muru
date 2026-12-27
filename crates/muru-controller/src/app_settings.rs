@@ -38,6 +38,9 @@ pub struct AppSettings {
     /// Threads for synchronous code called from ASGI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_threads: Option<u32>,
+    /// The event loop of its ASGI and gRPC applications (section 6.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_loop: Option<muru_config::EventLoop>,
     /// Requests an ASGI worker's loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
@@ -138,10 +141,11 @@ pub const TIMEOUTS: [&str; 9] = [
 ];
 
 /// The keys `unset` takes besides `timeouts.KEY` and `env.NAME`.
-const SCALARS: [&str; 16] = [
+const SCALARS: [&str; 17] = [
     "processes",
     "threads",
     "sync_threads",
+    "loop",
     "concurrency",
     "switch_interval",
     "max_requests",
@@ -212,11 +216,20 @@ impl AppSettings {
             ),
         };
 
+        let event_loop = match message.r#loop.as_str() {
+            "" => None,
+            text => Some(
+                text.parse()
+                    .map_err(|error: muru_config::ParseError| format!("loop: {error}"))?,
+            ),
+        };
+
         let settings = AppSettings {
             env: env.into_values().collect(),
             processes: message.processes,
             threads: message.threads,
             sync_threads: message.sync_threads,
+            event_loop,
             concurrency: message.concurrency,
             switch_interval_us: message.switch_interval_us,
             max_requests: message.max_requests,
@@ -308,6 +321,10 @@ impl AppSettings {
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
+            r#loop: self
+                .event_loop
+                .map(|value| value.as_str().to_owned())
+                .unwrap_or_default(),
             concurrency: self.concurrency,
             switch_interval_us: self.switch_interval_us,
             max_requests: self.max_requests,
@@ -442,6 +459,7 @@ impl AppSettings {
             processes: count(table.processes, "processes")?,
             threads: count(table.threads, "threads")?,
             sync_threads: count(table.sync_threads, "sync_threads")?,
+            event_loop: table.event_loop,
             concurrency: count(table.concurrency, "concurrency")?,
             switch_interval_us: table
                 .switch_interval
@@ -496,6 +514,7 @@ impl AppSettings {
         table.processes = self.processes.map(|value| value as usize);
         table.threads = self.threads.map(|value| value as usize);
         table.sync_threads = self.sync_threads.map(|value| value as usize);
+        table.event_loop = self.event_loop;
         table.concurrency = self.concurrency.map(|value| value as usize);
         table.switch_interval = self
             .switch_interval_us
@@ -665,6 +684,7 @@ impl AppSettings {
             processes: over.processes.or(self.processes),
             threads: over.threads.or(self.threads),
             sync_threads: over.sync_threads.or(self.sync_threads),
+            event_loop: over.event_loop.or(self.event_loop),
             concurrency: over.concurrency.or(self.concurrency),
             switch_interval_us: over.switch_interval_us.or(self.switch_interval_us),
             max_requests: over.max_requests.or(self.max_requests),
@@ -836,6 +856,7 @@ impl AppSettings {
             "processes" => self.processes = None,
             "threads" => self.threads = None,
             "sync_threads" => self.sync_threads = None,
+            "loop" => self.event_loop = None,
             "concurrency" => self.concurrency = None,
             "switch_interval" => self.switch_interval_us = None,
             "max_requests" => self.max_requests = None,
@@ -874,6 +895,7 @@ impl AppSettings {
                 "sync_threads",
                 self.sync_threads.map(|value| value.to_string()),
             ),
+            ("loop", self.event_loop.map(|value| value.to_string())),
             (
                 "concurrency",
                 self.concurrency.map(|value| value.to_string()),
@@ -1192,6 +1214,13 @@ impl AppSettings {
         {
             request.memory_reclaim_first = Some(value);
             given.push("memory.reclaim_first".to_owned());
+        }
+
+        if request.r#loop.is_empty()
+            && let Some(event_loop) = self.event_loop
+        {
+            request.r#loop = event_loop.as_str().to_owned();
+            given.push("loop".to_owned());
         }
 
         if request.memory_measure.is_empty()

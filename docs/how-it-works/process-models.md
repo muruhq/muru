@@ -66,9 +66,10 @@ set, and says so when it starts:
 muru: serving app:application on http://127.0.0.1:8080 with 1 worker of concurrency 1000
 ```
 
-Each worker runs one asyncio event loop on a thread of its own, started
-after the fork, and every request is a task on it with its own
-`contextvars` context. An open WebSocket holds one of the `concurrency`
+Each worker runs one event loop on a thread of its own, started after the
+fork, and every request is a task on it with its own `contextvars`
+context. The loop is asyncio's, or uvloop's with
+[`loop = "uvloop"`](../howto/asgi.md#running-on-uvloop). An open WebSocket holds one of the `concurrency`
 places for as long as it is open.
 
 Synchronous code run through `asyncio.to_thread`, or as a `def`

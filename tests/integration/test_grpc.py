@@ -88,8 +88,10 @@ def generate(project: Path) -> tuple[ModuleType, ModuleType]:
     return greeter_pb2, greeter_pb2_grpc
 
 
-@pytest.fixture(scope="module")
-def service(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Service]:
+@pytest.fixture(scope="module", params=support.EVENT_LOOPS)
+def service(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Service]:
     base = tmp_path_factory.mktemp("grpc")
     project = base / "project"
     shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns("__pycache__"))
@@ -100,7 +102,7 @@ def service(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Service]:
         workers=2,
         threads=2,
         chdir=None,
-        args=["--https"],
+        args=["--https", *support.loop_args(request.param)],
         env={"MURU_STATE_DIR": str(cache), "CAROOT": str(base / "caroot")},
         https=True,
     )

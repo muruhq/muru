@@ -4087,6 +4087,13 @@ fn print_inspect(response: &pb::DebugResponse) {
             .collect();
         println!("  threads: {}", threads.join(", "));
 
+        // Section 6.6: the loop in use, whoever chose it; none is said of
+        // a worker without one.
+
+        if let Some(event_loop) = settings["loop"].as_str() {
+            println!("  event loop: {event_loop}");
+        }
+
         // Section 6.4: the interval in force, whoever set it.
 
         if let Some(us) = settings["switch_interval_us"].as_u64() {
@@ -5801,6 +5808,12 @@ pub struct ReleaseArgs {
     #[arg(long, value_name = "N")]
     pub(crate) sync_threads: Option<u32>,
 
+    /// The event loop ASGI and gRPC applications run on: asyncio,
+    /// Python's own, or uvloop, which the project's environment must
+    /// have installed. It does nothing for WSGI.
+    #[arg(long = "loop", value_name = "LOOP")]
+    pub(crate) event_loop: Option<muru_config::EventLoop>,
+
     /// Requests an ASGI worker's event loop takes at once.
     #[arg(long, value_name = "N")]
     pub(crate) concurrency: Option<u32>,
@@ -7411,6 +7424,10 @@ impl ReleaseArgs {
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
+            r#loop: self
+                .event_loop
+                .map(|value| value.as_str().to_owned())
+                .unwrap_or_default(),
             concurrency: self.concurrency,
             switch_interval_us: self.switch_interval,
             preload: self
@@ -9326,9 +9343,9 @@ pub enum AppCommand {
     Set(Box<AppSetArgs>),
 
     /// Remove release settings from the application, by key: processes,
-    /// threads, sync_threads, concurrency, switch_interval, max_requests,
-    /// max_lifetime, max_surge, max_unavailable, keep_releases,
-    /// timeouts.KEY, memory.KEY, env.NAME, or env for every variable.
+    /// threads, sync_threads, loop, concurrency, switch_interval,
+    /// max_requests, max_lifetime, max_surge, max_unavailable,
+    /// keep_releases, timeouts.KEY, memory.KEY, env.NAME, or env for every variable.
     Unset(Box<AppUnsetArgs>),
 
     /// Show the release settings the application gives its releases.
@@ -9362,6 +9379,12 @@ pub struct AppSetArgs {
     /// Threads for synchronous code called from an ASGI application.
     #[arg(long, value_name = "N")]
     sync_threads: Option<u32>,
+
+    /// The event loop ASGI and gRPC applications run on: asyncio,
+    /// Python's own, or uvloop, which the project's environment must
+    /// have installed. It does nothing for WSGI.
+    #[arg(long = "loop", value_name = "LOOP")]
+    event_loop: Option<muru_config::EventLoop>,
 
     /// Requests an ASGI worker's event loop takes at once.
     #[arg(long, value_name = "N")]
@@ -9517,6 +9540,10 @@ impl AppSetArgs {
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
+            r#loop: self
+                .event_loop
+                .map(|value| value.as_str().to_owned())
+                .unwrap_or_default(),
             concurrency: self.concurrency,
             switch_interval_us: self.switch_interval,
             max_requests: self.max_requests,
@@ -12219,6 +12246,7 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
             release.threads,
             release.concurrency,
             release.sync_threads,
+            &release.r#loop,
         ) + &initial_note(release.initial_processes),
     ));
 
@@ -12248,7 +12276,8 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
                     group.processes,
                     group.threads,
                     group.concurrency,
-                    group.sync_threads
+                    group.sync_threads,
+                    &group.r#loop,
                 ) + &initial_note(group.initial_processes),
                 if group.optional { ", optional" } else { "" }
             ) + &if (group.max_surge, group.max_unavailable)
@@ -12427,11 +12456,17 @@ fn group_size(
     threads: u32,
     concurrency: u32,
     sync_threads: u32,
+    runs_on: &str,
 ) -> String {
     let processes = counted(processes, "process", "processes");
     let threads = counted(threads, "thread", "threads");
     let event_loop = format!(
-        "an event loop of concurrency {concurrency} with {}",
+        "{} of concurrency {concurrency} with {}",
+        if runs_on == muru_config::EventLoop::Uvloop.as_str() {
+            "a uvloop event loop"
+        } else {
+            "an event loop"
+        },
         counted(sync_threads, "sync thread", "sync threads")
     );
 

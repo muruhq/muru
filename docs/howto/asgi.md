@@ -39,8 +39,9 @@ muru: serving app:application on http://127.0.0.1:8080 with 1 worker of concurre
 
 ## One event loop per worker
 
-Each worker runs one asyncio event loop on a thread of its own, started
-after the fork. Every request runs as a task on that loop, inside its own
+Each worker runs one event loop on a thread of its own, started after the
+fork: asyncio's, or [uvloop's](#running-on-uvloop) if the project asks
+for it. Every request runs as a task on that loop, inside its own
 `contextvars` context, so a context variable set during one request is
 not seen by another. Up to `--concurrency` requests (default 1000) are in
 flight on the loop at once; the edge queues beyond that, as it does for
@@ -65,6 +66,50 @@ new call there waits for one while its request stays on the loop:
 SYNC, and `muru_worker_sync_threads_busy` in the [metrics](metrics.md)
 counts the busy threads of each. The per-request threads of Django's
 handler are counted by neither.
+
+## Running on uvloop
+
+[uvloop](https://github.com/MagicStack/uvloop) is an event loop that takes
+the place of asyncio's own. The `loop` setting chooses it. Muru does not
+bring uvloop with it, so add it to the project's dependencies as well:
+
+```toml
+[project]
+dependencies = ["starlette", "uvloop"]
+
+[tool.muru]
+loop = "uvloop"
+```
+
+The setting is `asyncio` or `uvloop`, and `asyncio` unless set. `--loop`
+gives it to `muructl run`, `muructl serve` and `muructl deploy`, `muructl
+app set` sets it [on the application](daemon.md#settings-on-the-application),
+and a [worker group](worker-groups.md) can have its own. It is a setting of
+a worker, so everything a worker serves runs on the one loop: ASGI
+applications, [gRPC services](grpc.md) and the [handlers a WSGI application
+hands requests to](handoff.md). A worker that serves only WSGI has no event
+loop, and there the setting does nothing.
+
+A release that asks for uvloop and cannot import it fails, and the release
+before it goes on serving:
+
+```console
+$ muructl deploy shop /srv/shop --loop uvloop
+muru: error: the host exited with exit status: 1 before its workers were ready: loop = "uvloop" needs the uvloop package in the project's environment; add it to the project's dependencies (No module named 'uvloop')
+```
+
+It never runs on asyncio's loop instead. `muructl check` finds this before a
+deploy does.
+
+uvloop takes a roughly fixed amount of CPU time off each request, whatever
+the application does with it. So the gain is large for a handler that mostly
+waits, and small for one that computes. Measure with your own application
+before you settle on it.
+
+`muructl debug inspect` shows the loop each worker runs on. With `asyncio`
+the loop comes from `asyncio.new_event_loop()`, so an event loop policy that
+the application sets before its worker starts still decides what it is. With
+`uvloop` the loop is uvloop's own whatever the policy.
 
 ## Lifespan
 

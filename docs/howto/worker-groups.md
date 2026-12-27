@@ -46,8 +46,9 @@ threads = 1
 `/sites/acme/deploys` and what lies under it, and `/reports/*` covers
 `/reports/daily` and not `/reports` itself. The most specific match
 across all groups wins, and everything unclaimed goes to the default
-group. A group's `processes`, `threads`, `sync_threads` and `concurrency`
-default to the release's own values. A group needs at least one path, or
+group. A group's `processes`, `threads`, `sync_threads`,
+[`loop`](asgi.md#running-on-uvloop) and `concurrency` default to the
+release's own values. A group needs at least one path, or
 a `match`, and one process, cannot be named `default`, and takes a name of
 lowercase letters, digits and hyphens.
 

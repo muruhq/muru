@@ -241,7 +241,8 @@ def test_a_request_past_the_hard_timeout_replaces_its_worker() -> None:
         server.stop()
 
 
-def test_an_event_loop_that_stalls_replaces_its_worker() -> None:
+@pytest.mark.parametrize("loop", support.EVENT_LOOPS)
+def test_an_event_loop_that_stalls_replaces_its_worker(loop: str) -> None:
     server = support.start(
         "plain_asgi:application",
         workers=1,
@@ -252,6 +253,7 @@ def test_an_event_loop_that_stalls_replaces_its_worker() -> None:
             "hard_drain_grace=1s",
             "--timeout",
             "shutdown=1s",
+            *support.loop_args(loop),
         ],
     )
 

@@ -264,6 +264,7 @@ memory = {{ hard_limit = "1GB" }}
             "processes": 1,
             "threads": 5,
             "sync_threads": 8,
+            "loop": "asyncio",
             "concurrency": 1000,
             "timeouts": {"hard_timeout": "300s"},
             "memory": {

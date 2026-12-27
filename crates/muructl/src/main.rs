@@ -53,6 +53,7 @@ mod source;
 mod statics;
 mod watch;
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -751,6 +752,12 @@ struct RunArgs {
     /// through sync_to_async or asyncio.to_thread (default 8).
     #[arg(long, value_name = "N")]
     sync_threads: Option<usize>,
+
+    /// The event loop ASGI and gRPC applications run on: asyncio,
+    /// Python's own and the default, or uvloop, which the project's
+    /// environment must have installed. It does nothing for WSGI.
+    #[arg(long = "loop", value_name = "LOOP")]
+    event_loop: Option<muru_config::EventLoop>,
 
     /// Requests an ASGI worker's event loop takes at once (default 1000).
     #[arg(long, value_name = "N")]
@@ -3142,6 +3149,8 @@ struct Resolved {
     processes: usize,
     threads: usize,
     sync_threads: usize,
+    /// The event loop ASGI and gRPC applications run on (section 6.6).
+    event_loop: muru_config::EventLoop,
     concurrency: usize,
     preload: muru_config::Preload,
     hooks: Option<String>,
@@ -4032,6 +4041,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             .sync_threads
             .or(table.sync_threads)
             .unwrap_or(DEFAULT_SYNC_THREADS),
+        event_loop: args.event_loop.or(table.event_loop).unwrap_or_default(),
         concurrency: args
             .concurrency
             .or(table.concurrency)
@@ -5093,6 +5103,16 @@ async fn check_into(args: &CheckArgs, checking: &mut Checking) -> anyhow::Result
         command.arg("--preload-module").arg(module);
     }
 
+    // Section 6.6: what would run on uvloop, which the check then needs
+    // to be importable, as the host does.
+
+    for (mount, handoff) in uvloop_mounts(&resolved) {
+        command.arg("--uvloop").arg(format!(
+            "{mount}={}",
+            handoff.map_or("", muru_config::Handoff::as_str)
+        ));
+    }
+
     // Section 6.15: the instrumentation modules, as the host is given them.
 
     let instrumentation = resolved.host_instrumentation_reporting(args.imports);
@@ -5340,6 +5360,41 @@ fn relay_watcher(
     })
 }
 
+/// The mounts whose applications run on uvloop if they need an event loop
+/// (section 6.6), each with the interface it hands requests to, the
+/// default mount's under the empty name: those the workers of each group
+/// set to uvloop serve. An optional group is left out, as the release is
+/// ready without it.
+fn uvloop_mounts(resolved: &Resolved) -> BTreeMap<String, Option<muru_config::Handoff>> {
+    let uvloop = muru_config::EventLoop::Uvloop;
+    let mut found = BTreeMap::new();
+    let groups = std::iter::once((resolved.event_loop, &[][..])).chain(
+        resolved
+            .groups
+            .values()
+            .filter(|group| group.optional != Some(true))
+            .map(|group| {
+                (
+                    group.event_loop.unwrap_or(resolved.event_loop),
+                    group.mounts.as_slice(),
+                )
+            }),
+    );
+
+    for (_, served) in groups.filter(|(event_loop, _)| *event_loop == uvloop) {
+        found.insert(String::new(), resolved.handoff);
+        found.extend(
+            resolved
+                .mounts
+                .iter()
+                .filter(|(name, _)| served.is_empty() || served.contains(name))
+                .map(|(name, mount)| (name.clone(), mount.handoff)),
+        );
+    }
+
+    found
+}
+
 /// The host's settings for a release of a run or a serve, from the
 /// project's settings as resolved: checked as the run starts, and built
 /// again from the settings read afresh when a reload follows a change to
@@ -5371,6 +5426,7 @@ fn host_spec(
                 processes: group.processes.unwrap_or(resolved.processes),
                 threads: group.threads.unwrap_or(resolved.threads),
                 sync_threads: group.sync_threads.unwrap_or(resolved.sync_threads),
+                event_loop: group.event_loop.unwrap_or(resolved.event_loop),
                 concurrency: group.concurrency.unwrap_or(resolved.concurrency),
                 timeouts: group_timeouts(name, group.timeouts.as_ref(), &timeouts)?,
                 memory: group_memory(name, group.memory.as_ref(), &memory)?,
@@ -5431,6 +5487,7 @@ fn host_spec(
         processes: resolved.processes,
         threads: resolved.threads,
         sync_threads: resolved.sync_threads,
+        event_loop: resolved.event_loop,
         concurrency: resolved.concurrency,
         preload: resolved.preload,
         hooks: resolved.hooks.clone(),

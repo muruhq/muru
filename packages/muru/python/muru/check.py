@@ -21,7 +21,7 @@ import sys
 import traceback
 from typing import Any
 
-from muru import __version__, _instrumentation, host, preload
+from muru import __version__, _asgi, _instrumentation, host, preload
 from muru._context import Context
 from muru._instrumentation import Entry, Instruments, Target
 from muru.hooks import HookFailed, Hooks
@@ -62,6 +62,13 @@ def parse_mount(text: str) -> tuple[str, str, str]:
     return parts[0], parts[1], parts[2]
 
 
+def parse_uvloop(text: str) -> tuple[str, str | None]:
+    """Read ``NAME=HANDOFF``, either of which may be empty."""
+
+    name, _, handoff = text.partition("=")
+    return name, handoff or None
+
+
 def main(argv: list[str] | None = None) -> int:
     """Load the application and print the report."""
 
@@ -87,6 +94,15 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         help="a module to import after the entrypoint and mounts; repeatable",
+    )
+    parser.add_argument(
+        "--uvloop",
+        action="append",
+        default=[],
+        type=parse_uvloop,
+        metavar="NAME=HANDOFF",
+        help="a mount that runs on uvloop if it needs an event loop, the default mount's name "
+        "empty, with the interface it hands requests to, if any; repeatable",
     )
     args = parser.parse_args(argv)
 
@@ -191,6 +207,20 @@ def main(argv: list[str] | None = None) -> int:
             hooks.call("pre_fork", context)
         except Exception as error:
             failed(error)
+
+    # Section 6.6: the host refuses a release that is to run on uvloop
+    # without it, at this point of its start.
+
+    if report["ok"]:
+        interfaces = {entry.get("mount", ""): entry["interface"] for entry in report["entrypoints"]}
+
+        if host.needs_event_loop(
+            [(interfaces.get(name), handoff) for name, handoff in args.uvloop]
+        ):
+            try:
+                _asgi.load_uvloop()
+            except RuntimeError as error:
+                failed(error)
 
     findings = recorder.findings()
 

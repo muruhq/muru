@@ -5272,6 +5272,10 @@ fn resolve_settings(
         .sync_threads
         .or(table.sync_threads.map(|value| value as u32))
         .unwrap_or(DEFAULT_SYNC_THREADS);
+    let event_loop = parse_optional(&request.r#loop)
+        .map_err(|error| format!("loop: {error}"))?
+        .or(table.event_loop)
+        .unwrap_or_default();
     let concurrency = request
         .concurrency
         .or(table.concurrency.map(|value| value as u32))
@@ -5385,6 +5389,7 @@ fn resolve_settings(
             sync_threads: group
                 .sync_threads
                 .map_or(sync_threads, |value| value as u32),
+            event_loop: group.event_loop.unwrap_or(event_loop),
             concurrency: group.concurrency.map_or(concurrency, |value| value as u32),
             switch_interval_us,
             scaling: group_scaling,
@@ -5893,6 +5898,7 @@ fn resolve_settings(
         initial_processes,
         threads,
         sync_threads,
+        event_loop,
         concurrency,
         preload: match request.preload.as_str() {
             "" => table.preload.unwrap_or(muru_config::Preload::Auto),
@@ -6581,6 +6587,14 @@ fn resolve_layers(
             ),
         ),
         (
+            "loop",
+            layer(
+                !request.r#loop.is_empty(),
+                table.event_loop.is_some(),
+                declared,
+            ),
+        ),
+        (
             "concurrency",
             layer(
                 request.concurrency.is_some(),
@@ -6790,6 +6804,7 @@ pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
         ("processes", spec.processes.to_string()),
         ("threads", spec.threads.to_string()),
         ("sync_threads", spec.sync_threads.to_string()),
+        ("loop", spec.event_loop.to_string()),
         ("concurrency", spec.concurrency.to_string()),
         (
             "switch_interval",
@@ -7543,6 +7558,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         processes: request.processes.map(|value| value as usize),
         threads: request.threads.map(|value| value as usize),
         sync_threads: request.sync_threads.map(|value| value as usize),
+        event_loop: parse_optional(&request.r#loop)?,
         concurrency: request.concurrency.map(|value| value as usize),
         scaling: None,
         preload: parse_optional(&request.preload)?,
@@ -7724,6 +7740,7 @@ fn resolve_http_spec(
         initial_processes: None,
         threads: 0,
         sync_threads: 0,
+        event_loop: muru_config::EventLoop::default(),
         concurrency: 0,
         preload: muru_config::Preload::Auto,
         hooks: None,
@@ -8323,6 +8340,10 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
         processes: table.processes.map(|value| value as u32),
         threads: table.threads.map(|value| value as u32),
         sync_threads: table.sync_threads.map(|value| value as u32),
+        r#loop: table
+            .event_loop
+            .map(|value| value.as_str().to_owned())
+            .unwrap_or_default(),
         concurrency: table.concurrency.map(|value| value as u32),
         preload: table
             .preload
@@ -8567,6 +8588,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         processes: Some(spec.processes as usize),
         threads: Some(spec.threads as usize),
         sync_threads: Some(spec.sync_threads as usize),
+        event_loop: Some(spec.event_loop),
         concurrency: Some(spec.concurrency as usize),
         scaling: scaling_table(&spec.scaling),
         preload: Some(spec.preload),
@@ -8596,6 +8618,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                         processes: Some(group.processes as usize),
                         threads: Some(group.threads as usize),
                         sync_threads: Some(group.sync_threads as usize),
+                        event_loop: Some(group.event_loop),
                         concurrency: Some(group.concurrency as usize),
                         scaling: scaling_table(&group.scaling),
                         timeouts: with_served(group.timeouts.table(), &group.limits),
@@ -8911,6 +8934,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         "sync_threads",
         declared.sync_threads.to_string(),
         recorded.sync_threads.to_string(),
+    );
+    compare(
+        "loop",
+        declared.event_loop.to_string(),
+        recorded.event_loop.to_string(),
     );
     compare(
         "concurrency",
@@ -9388,10 +9416,14 @@ fn describe_groups(groups: &[GroupSpec]) -> String {
             .collect::<Vec<_>>();
 
             format!(
-                "{} {}x{} on {on}{}{}{}{}",
+                "{} {}x{} on {on}{}{}{}{}{}",
                 group.name,
                 group.processes,
                 group.threads,
+                match group.event_loop {
+                    muru_config::EventLoop::Asyncio => String::new(),
+                    other => format!(" loop {other}"),
+                },
                 if group.optional { " optional" } else { "" },
                 if group.scaling.is_static() {
                     String::new()
