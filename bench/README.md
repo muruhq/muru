@@ -148,7 +148,7 @@ free-threaded one, with three starts of each server, and its docstring
 describes them. The handlers are in `free_app.py` and a Django page in
 `django_app.py`, and `free_charts.py` draws the charts and prints the
 tables. The VM recipe installs the free-threaded Python, and builds Muru
-for it. The whole run takes just under three hours:
+for it. The whole run takes about four and a half hours:
 
     just vm-bench-free-threading --server-cpus 0-5 --load-cpus 6-7
     uv run python bench/pages/free_charts.py bench/pages/results

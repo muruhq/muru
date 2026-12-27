@@ -6,10 +6,13 @@
     /own                   reads a dictionary of objects the thread made itself
     /shared                does the same with one that every thread reads
     /locked                computes, taking a lock the threads share 100 times
+    /hold?cpu=10&lock=1    computes for cpu ms, holding a lock the threads share
+                           for lock ms of them; with wait=20 waits as well, and
+                           with within=5 for 5 ms of that wait holds the lock
 
-Each of the last five does a fixed amount of work, up to a few milliseconds of
-it, so that the time it takes is what is measured. Anything else is
-answered as pages_app does.
+Each of /objects to /locked does a fixed amount of work, up to a few
+milliseconds of it, so that the time it takes is what is measured. Anything
+else is answered as pages_app does.
 """
 
 from __future__ import annotations
@@ -105,6 +108,32 @@ def locked() -> int:
     return len(COUNTS)
 
 
+def hold(query: str, trace: pages_app.Trace) -> None:
+    """Compute and wait, with a set part of each under a lock the threads share.
+
+    The time under the lock is part of the totals asked for, so that the
+    work is the same however long the lock is held.
+    """
+
+    asked = pages_app.parameters(query)
+    lock, within = asked.get("lock", 0.0), asked.get("within", 0.0)
+    outside, wait = asked["cpu"] - lock, asked.get("wait", 0.0) - within
+    trace.waited = int(asked.get("wait", 0.0) * 1e6)
+    trace.compute(outside / 2)
+
+    if lock or within:
+        with LOCK:
+            trace.compute(lock)
+
+            if within:
+                time.sleep(within / 1000)
+
+    if wait > 0:
+        time.sleep(wait / 1000)
+
+    trace.compute(outside / 2)
+
+
 WORK: dict[str, Callable[[], int]] = {
     "/objects": objects,
     "/json": document,
@@ -131,6 +160,17 @@ def work(path: str, query: str) -> bytes:
 
 
 def wsgi(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+    if environ.get("PATH_INFO") == "/hold":
+        trace = pages_app.Trace()
+        hold(environ.get("QUERY_STRING", ""), trace)
+        headers = [
+            ("Content-Type", "text/plain"),
+            ("Content-Length", str(len(pages_app.BODY))),
+            ("X-Bench", trace.header()),
+        ]
+        start_response("200 OK", headers)
+        return [pages_app.BODY]
+
     body = work(environ.get("PATH_INFO", "/"), environ.get("QUERY_STRING", ""))
     start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", str(len(body)))])
     return [body]
