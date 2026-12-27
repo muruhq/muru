@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import subprocess
 import sys
 
@@ -72,7 +73,15 @@ def test_uvloop_is_not_imported_unless_it_is_asked_for() -> None:
         "import sys; from muru import _asgi, host; _asgi.new_event_loop().close(); "
         "sys.exit('uvloop' in sys.modules)"
     )
-    assert subprocess.run([sys.executable, "-c", program], check=False).returncode == 0
+
+    # The runtime need not be installed where the unit tests run, so the
+    # process finds it where this one does.
+
+    path = os.pathsep.join(entry for entry in sys.path if entry)
+    completed = subprocess.run(
+        [sys.executable, "-c", program], env={**os.environ, "PYTHONPATH": path}, check=False
+    )
+    assert completed.returncode == 0
 
 
 def test_the_loop_is_read_from_the_arguments() -> None:
