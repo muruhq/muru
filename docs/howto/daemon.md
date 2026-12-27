@@ -84,6 +84,7 @@ muru: plan (nothing changed): release shop@r4, shop.wsgi:application 4x8 from /s
   processes = 4                         (deploy flags)
   threads = 8                           ([tool.muru])
   sync_threads = 8                      (default)
+  loop = asyncio                        (default)
   max_requests = 5000                   (the application)
   ...
   env DEBUG (--env)
@@ -271,7 +272,7 @@ the next deploy. Setting them on an application that does not exist yet
 creates it, so they can be in place before its first release.
 
 `muructl app set` takes the deploy flags for the variables and secrets,
-`--processes`, `--threads`, `--sync-threads`, `--concurrency`,
+`--processes`, `--threads`, `--sync-threads`, `--loop`, `--concurrency`,
 `--max-requests`, `--max-lifetime`, `--max-surge`, `--max-unavailable`,
 `--keep-releases` (how many old releases the daemon keeps, see
 [disk space](disk-space.md#keeping-a-set-number-of-releases)),
@@ -650,7 +651,7 @@ likewise. The
 other keys are those of the
 `[tool.muru]` table (`entrypoint`, `interface`, `factory`,
 `factory_phase`, `python`, `processes`, `threads`, `sync_threads`,
-`concurrency`, `preload`, `hooks` and `preload_modules`), and what a
+`loop`, `concurrency`, `preload`, `hooks` and `preload_modules`), and what a
 table leaves out comes from the application's settings, then the
 source's `[tool.muru]` table and then the defaults, exactly as a deploy
 resolves them. A directory applies every `.toml` file in it, in name
@@ -666,7 +667,7 @@ two files set: the keys of its `[app.NAME]` table go in one file.
 The application's own table holds the [settings on the
 application](#settings-on-the-application) that `muructl app set` sets,
 with the same keys: `env`, `processes`, `threads`, `sync_threads`,
-`concurrency`, `switch_interval`, `max_requests`, `max_lifetime`,
+`loop`, `concurrency`, `switch_interval`, `max_requests`, `max_lifetime`,
 `max_surge`, `max_unavailable`, a `timeouts` table of the host's
 timeouts and a `memory` table. The file states them in full, as it
 states the application's user, so applying a file whose application
@@ -823,6 +824,7 @@ bytecode = "redirect"                   # default
 processes = 4                           # command line
 threads = 8                             # [tool.muru]
 sync_threads = 8                        # default
+loop = "asyncio"                        # default
 concurrency = 1000                      # default
 preload = "auto"                        # default
 ...
@@ -981,6 +983,7 @@ $ muructl deployment show --app shop --effective
 #   shop@r3: processes = 4 (deploy flags)
 #   shop@r3: threads = 8 (the application)
 #   shop@r3: sync_threads = 8 (default)
+#   shop@r3: loop = asyncio (default)
 ...
 ```
 

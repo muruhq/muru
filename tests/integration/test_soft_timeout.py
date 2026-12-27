@@ -144,9 +144,13 @@ def test_an_application_can_answer_a_timeout_itself() -> None:
         server.stop()
 
 
-def test_an_asgi_request_past_the_soft_timeout_is_cancelled() -> None:
+@pytest.mark.parametrize("loop", support.EVENT_LOOPS)
+def test_an_asgi_request_past_the_soft_timeout_is_cancelled(loop: str) -> None:
     server = support.start(
-        "plain_asgi:application", workers=1, threads=None, args=["--timeout", "soft=1s"]
+        "plain_asgi:application",
+        workers=1,
+        threads=None,
+        args=["--timeout", "soft=1s", *support.loop_args(loop)],
     )
 
     try:

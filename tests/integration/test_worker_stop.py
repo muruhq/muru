@@ -35,9 +35,18 @@ def ask_in_the_background(server: support.Server) -> threading.Thread:
     return thread
 
 
-@pytest.mark.parametrize("app", ["stop_asgi:application", "stop_wsgi:application"])
-def test_a_stuck_request_leaves_time_for_the_shutdown_work(app: str) -> None:
-    server = support.start(app, workers=1, args=["--hooks", "stop_hooks", *SHORT])
+@pytest.mark.parametrize(
+    ("app", "loop"),
+    [
+        ("stop_asgi:application", "asyncio"),
+        ("stop_asgi:application", "uvloop"),
+        ("stop_wsgi:application", "asyncio"),
+    ],
+)
+def test_a_stuck_request_leaves_time_for_the_shutdown_work(app: str, loop: str) -> None:
+    server = support.start(
+        app, workers=1, args=["--hooks", "stop_hooks", *SHORT, *support.loop_args(loop)]
+    )
     asked = ask_in_the_background(server)
 
     try:

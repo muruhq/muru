@@ -2223,6 +2223,13 @@ async fn serve<I>(
         // streaming response and every idle keep-alive connection.
 
         Box::pin(async move {
+            // Section 4.6: answered as the parser answers one it refuses,
+            // before the request is anything to route or to record.
+
+            if reading::head_too_large(&request, limits.max_header_bytes) {
+                return Ok::<_, Infallible>(reading::refuse_head());
+            }
+
             // Section 11.7: the request's place on its connection, and in
             // a development run that keeps records, its headers as they
             // arrived, masked.

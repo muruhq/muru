@@ -124,6 +124,12 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N")]
     sync_threads: Option<String>,
 
+    /// The event loop ASGI and gRPC applications run on: asyncio,
+    /// Python's own and the default, or uvloop, which the project's
+    /// environment must have installed. It does nothing for WSGI.
+    #[arg(long = "loop", value_name = "LOOP")]
+    event_loop: Option<String>,
+
     /// Requests an ASGI worker's event loop takes at once (default 1000).
     #[arg(long, value_name = "N")]
     concurrency: Option<String>,
@@ -453,6 +459,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("processes", Kind::Text),
     ("threads", Kind::Text),
     ("sync_threads", Kind::Text),
+    ("loop", Kind::Text),
     ("concurrency", Kind::Text),
     ("switch_interval", Kind::Text),
     ("preload", Kind::Text),
@@ -705,6 +712,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
     text("processes", &args.processes);
     text("threads", &args.threads);
     text("sync_threads", &args.sync_threads);
+    text("loop", &args.event_loop);
     text("concurrency", &args.concurrency);
     text("switch_interval", &args.switch_interval);
     text("preload", &args.preload);
@@ -1894,6 +1902,7 @@ fn prepare(
         ("interface", "--interface"),
         ("threads", "--threads"),
         ("sync_threads", "--sync-threads"),
+        ("loop", "--loop"),
         ("concurrency", "--concurrency"),
         ("switch_interval", "--switch-interval"),
         ("preload", "--preload"),
@@ -2002,6 +2011,7 @@ const APPLICATION_KEYS: &[&str] = &[
     "processes",
     "threads",
     "sync_threads",
+    "loop",
     "concurrency",
     "switch_interval",
     "preload",

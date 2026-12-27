@@ -174,6 +174,21 @@
         }
       ]
     },
+    "EventLoop": {
+      "description": "The event loop a worker runs ASGI and gRPC applications on.",
+      "oneOf": [
+        {
+          "const": "asyncio",
+          "description": "Python's own.",
+          "type": "string"
+        },
+        {
+          "const": "uvloop",
+          "description": "uvloop's, which the project's environment must have installed, or the release fails.",
+          "type": "string"
+        }
+      ]
+    },
     "FilterNames": {
       "anyOf": [
         {
@@ -485,6 +500,11 @@
           "default": "text",
           "description": "The lines on standard output: `text` (the default), or `json` for a log collector.",
           "type": "string"
+        },
+        "loop": {
+          "$ref": "#/$defs/EventLoop",
+          "default": "asyncio",
+          "description": "The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI."
         },
         "max_connections": {
           "default": 65536,

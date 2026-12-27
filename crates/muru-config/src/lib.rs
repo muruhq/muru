@@ -68,6 +68,18 @@ pub enum Preload {
     False,
 }
 
+/// The event loop a worker runs ASGI and gRPC applications on (section 6.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EventLoop {
+    /// Python's own.
+    #[default]
+    Asyncio,
+    /// uvloop's, which the project's environment must have installed, or
+    /// the release fails.
+    Uvloop,
+}
+
 /// How a worker's memory is measured (section 7.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +142,7 @@ macro_rules! words {
 
 words!(Interface { Auto => "auto", Wsgi => "wsgi", Asgi => "asgi", Grpc => "grpc" });
 words!(Preload { Auto => "auto", True => "true", False => "false" });
+words!(EventLoop { Asyncio => "asyncio", Uvloop => "uvloop" });
 words!(Measure { Uss => "uss", Pss => "pss", Rss => "rss" });
 words!(FactoryPhase { Worker => "worker", Host => "host" });
 words!(Handoff { Asgi => "asgi", Wsgi => "wsgi" });
@@ -982,6 +995,11 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
@@ -1660,6 +1678,11 @@ pub struct Release {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 8))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
@@ -8095,7 +8118,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
     }
 
     let timeouts = table.timeouts.as_ref();
-    let worker_keys: [(&str, bool); 29] = [
+    let worker_keys: [(&str, bool); 30] = [
         ("entrypoint", !table.entrypoint.is_empty()),
         ("interface", table.interface.is_some()),
         ("handoff", table.handoff.is_some()),
@@ -8105,6 +8128,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         ("processes", table.processes.is_some()),
         ("threads", table.threads.is_some()),
         ("sync_threads", table.sync_threads.is_some()),
+        ("loop", table.event_loop.is_some()),
         ("concurrency", table.concurrency.is_some()),
         ("switch_interval", table.switch_interval.is_some()),
         ("scaling", table.scaling.is_some()),
@@ -8688,6 +8712,12 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the source's, else 8"))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on, for
+    /// every release, over the source's (section 6.6). It does nothing in
+    /// a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the source's, else asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once, for every
     /// release, over the source's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8919,6 +8949,7 @@ impl App {
             processes,
             threads,
             sync_threads,
+            event_loop,
             concurrency,
             switch_interval,
             max_requests,
@@ -8951,6 +8982,7 @@ impl App {
             || processes.is_some()
             || threads.is_some()
             || sync_threads.is_some()
+            || event_loop.is_some()
             || concurrency.is_some()
             || switch_interval.is_some()
             || max_requests.is_some()
@@ -8989,6 +9021,7 @@ impl App {
             processes,
             threads,
             sync_threads,
+            event_loop,
             concurrency,
             switch_interval,
             max_requests,
@@ -9021,6 +9054,7 @@ impl App {
         self.processes = processes;
         self.threads = threads;
         self.sync_threads = sync_threads;
+        self.event_loop = event_loop;
         self.concurrency = concurrency;
         self.switch_interval = switch_interval;
         self.max_requests = max_requests;
@@ -10552,6 +10586,11 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 8))]
     pub sync_threads: Option<u32>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
@@ -10849,6 +10888,11 @@ pub struct ToolMuru {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 8))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once (section 6.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
@@ -13318,6 +13362,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             "[app.shop]\naccess_log = ['errors', 'slow:2s']\naccess_log_exclude = ['path:/a']\n\
              data_dir = '/srv/shop'\nmedia_dir = 'files'\nserving = 'r2'\npriority = 3\n\
              user = 'shop'\nprocesses = 4\nthreads = 2\nsync_threads = 6\nconcurrency = 50\n\
+             loop = 'uvloop'\n\
              max_requests = 1000\nmax_lifetime = '1h'\n\
              [app.shop.env]\nA = '1'\n\
              [app.shop.timeouts]\nhard_timeout = '30s'\n\

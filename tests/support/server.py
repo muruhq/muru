@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import functools
 import http.client
+import importlib.util
 import os
 import pwd
 import re
@@ -574,6 +575,21 @@ def streamed_project(directory: Path, module: str) -> Path:
     shutil.copy(FIXTURES / f"{module}.py", directory)
     (directory / "muru.toml").write_text("[[requests]]\npaths = ['/']\nchunked_body = 'stream'\n")
     return directory
+
+
+# The event loops an ASGI application can run on (section 6.6), for the
+# tests that hold on each.
+
+EVENT_LOOPS = ["asyncio", "uvloop"]
+
+
+def loop_args(loop: str) -> list[str]:
+    """The arguments of a run or a deploy whose workers run on `loop`."""
+
+    if loop == "uvloop" and importlib.util.find_spec("uvloop") is None:
+        unavailable("uvloop is not installed (uv sync)")
+
+    return ["--loop", loop]
 
 
 def start(

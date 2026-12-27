@@ -522,7 +522,7 @@ caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIM
 | `--shutdown-budget DURATION` | `8s` | how long the whole stop may take, the delay included |
 | `--trusted-proxy ADDRESS` | loopback peers' headers | a proxy whose forwarding headers are applied: an address, a CIDR range, or `loopback`, `private` or `unix`, repeatable; see [behind a proxy](behind-a-proxy.md) |
 
-`--interface`, `--factory`, `--sync-threads`, `--concurrency`,
+`--interface`, `--factory`, `--sync-threads`, `--loop`, `--concurrency`,
 `--preload`, `--hooks`, `--max-requests`,
 `--max-lifetime`, `--max-surge`, `--max-unavailable`, `--memory`, the
 connection limits, `--static`, `--no-compression` and
@@ -872,7 +872,7 @@ in `spool/` under the run directory, within `--spool-quota`, and
 [data directory](#keeping-data).
 
 `--processes` sizes the default group. A named group's own `processes`, `threads`, `sync_threads` and
-`concurrency` size its workers, and a group that leaves one out takes
+`concurrency` size its workers, as its `loop` chooses their event loop, and a group that leaves one out takes
 the release's.
 
 `/readyz` counts each group: every group needs `--min-ready` workers

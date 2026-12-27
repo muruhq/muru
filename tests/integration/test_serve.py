@@ -506,7 +506,11 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
         "--chdir",
         str(project),
         "--print-config",
-        env={"MURU_SERVE_CONFIG": str(mounted), "MURU_SERVE_THREADS": "5"},
+        env={
+            "MURU_SERVE_CONFIG": str(mounted),
+            "MURU_SERVE_THREADS": "5",
+            "MURU_SERVE_LOOP": "uvloop",
+        },
         app=None,
         wait=False,
     )
@@ -526,6 +530,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     ), output
     assert source("entrypoint") == str(config)
     assert source("sync_threads") == str(config)
+    assert source("loop") == "MURU_SERVE_LOOP"
     assert source("threads") == "MURU_SERVE_THREADS"
     assert source("processes") == "command line"
     assert source("access_log") == f"[serve] in {config}"
@@ -546,6 +551,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
 
     document = tomllib.loads(output)
     assert document["threads"] == 5 and document["sync_threads"] == 2
+    assert document["loop"] == "uvloop"
     assert document["serve"]["access_log"] == "errors"
     assert document["serve"]["compression"] is True
     assert document["serve"]["timeout"] == ["hard=30s", "start=20s", "deadline=90s"]

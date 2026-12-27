@@ -392,6 +392,11 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
             app(args.sync_threads.is_some(), "sync_threads"),
         ),
         Row::new(
+            "loop",
+            resolved.event_loop,
+            app(args.event_loop.is_some(), "loop"),
+        ),
+        Row::new(
             "concurrency",
             resolved.concurrency,
             app(args.concurrency.is_some(), "concurrency"),
@@ -1097,6 +1102,7 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
         Row::new("processes", resolved.processes, app("processes")),
         Row::new("threads", resolved.threads, app("threads")),
         Row::new("sync_threads", resolved.sync_threads, app("sync_threads")),
+        Row::new("loop", resolved.event_loop, app("loop")),
         Row::new("concurrency", resolved.concurrency, app("concurrency")),
         Row::new("preload", resolved.preload, app("preload")),
     ];

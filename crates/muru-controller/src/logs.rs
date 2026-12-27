@@ -361,8 +361,8 @@ const REASON_CHARS: usize = 400;
 
 /// Why a host that did not get its workers ready failed, from what it
 /// wrote to its log after `position`: the host's own line saying it could
-/// not load the application, a worker's saying it failed to start, or the
-/// last line of a traceback. None when the log says nothing of the kind.
+/// not load the application or cannot start it, a worker's saying it
+/// failed to start, or the last line of a traceback. None when the log says nothing of the kind.
 pub async fn start_failure(path: &Path, position: u64) -> Option<String> {
     let (text, _) = read_from(path, position).await.ok()?;
     let lines: Vec<&str> = text.lines().collect();
@@ -385,6 +385,7 @@ fn failure_line<'a>(lines: &[&'a str]) -> Option<&'a str> {
     };
 
     after("cannot load ", true)
+        .or_else(|| after("cannot start: ", false))
         .or_else(|| after("failed to start: ", false))
         .or_else(|| lines.iter().rev().find_map(|line| exception(line)))
 }
@@ -532,6 +533,13 @@ mod tests {
                 "muru.host[1]: stopped",
             ]),
             Some("cannot load app:application: KeyError: 'GREETING'"),
+        );
+        assert_eq!(
+            failure_line(&[
+                "muru.host[1]: app:application is served as ASGI",
+                "muru.host[1]: cannot start: loop = \"uvloop\" needs the uvloop package",
+            ]),
+            Some("loop = \"uvloop\" needs the uvloop package"),
         );
         assert_eq!(
             failure_line(&["worker 0 failed to start: ImportError: no such module"]),

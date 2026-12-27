@@ -191,6 +191,7 @@ def test_full_writes_every_setting_with_where_it_came_from() -> None:
     assert comment(printed, "processes") == "[tool.muru]"
     assert comment(printed, "threads") == "command line"
     assert comment(printed, "sync_threads") == "default"
+    assert comment(printed, "loop") == "default"
     assert comment(printed, "hard_timeout") == "command line"
     assert comment(printed, "shutdown_timeout") == "default"
     assert (
@@ -202,6 +203,7 @@ def test_full_writes_every_setting_with_where_it_came_from() -> None:
     release = tomllib.loads(printed)["app"]["shop"]["release"]["r1"]
     assert (release["processes"], release["threads"], release["sync_threads"]) == (2, 5, 8)
     assert release["concurrency"] == 1000 and release["preload"] == "auto"
+    assert release["loop"] == "asyncio"
     assert release["interface"] == "auto" and release["bytecode"] == "redirect"
     assert release["build"] == {"when": "auto"}
     assert release["timeouts"] == {

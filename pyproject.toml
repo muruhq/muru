@@ -24,6 +24,9 @@ dev = [
     "towncrier>=24.8",
     # Deferring imports (lazy_imports), which the Python unit tests use.
     "unwrapt>=1.0.0a5",
+    # The other event loop an application can choose (section 6.6). The
+    # package does not depend on it: a project that wants it adds it.
+    "uvloop>=0.24",
     "zstandard>=0.25.0",
 ]
 fixtures = [

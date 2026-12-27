@@ -456,6 +456,10 @@ pub struct GroupSpec {
     pub threads: u32,
     /// Threads for synchronous code called from an ASGI application.
     pub sync_threads: u32,
+    /// The event loop its workers run ASGI and gRPC applications on
+    /// (section 6.6).
+    #[serde(default)]
+    pub event_loop: muru_config::EventLoop,
     /// Requests an ASGI worker's event loop takes at once.
     pub concurrency: u32,
     /// How the group is scaled (sections 7.2 and 7.4).
@@ -618,6 +622,10 @@ pub struct ReleaseSpec {
     pub threads: u32,
     /// Threads for synchronous code called from an ASGI application.
     pub sync_threads: u32,
+    /// The event loop the workers run ASGI and gRPC applications on
+    /// (section 6.6).
+    #[serde(default)]
+    pub event_loop: muru_config::EventLoop,
     /// Requests an ASGI worker's loop takes at once.
     pub concurrency: u32,
     /// The preload mode.

@@ -490,6 +490,12 @@ fn workers(
             table.sync_threads,
             Some(config::DEFAULT_SYNC_THREADS as usize),
         ),
+        event_loop: writer.one(
+            "loop",
+            parsed(&request.r#loop),
+            table.event_loop,
+            Some(muru_config::EventLoop::default()),
+        ),
         concurrency: writer.one(
             "concurrency",
             count(request.concurrency),
@@ -1078,6 +1084,7 @@ run = ['python', 'manage.py', 'migrate']
         assert_eq!(table.processes, Some(1));
         assert_eq!(table.threads, Some(4));
         assert_eq!(table.sync_threads, Some(8));
+        assert_eq!(table.event_loop, Some(muru_config::EventLoop::Asyncio));
         assert_eq!(table.concurrency, Some(1000));
         assert_eq!(table.interface, Some(muru_config::Interface::Auto));
         assert_eq!(table.accel_redirect, Some(false));

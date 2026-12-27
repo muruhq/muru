@@ -42,6 +42,7 @@ An application's table and its releases.
 | `group` | string | the user's primary group | The group, else the user's primary group. |
 | `keep_releases` | integer | the daemon's keep_releases, else every release is kept | How many of the application's releases are kept beside the one that serves and the one a rollback restores. After a release takes all of the application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs. |
 | `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release. |
+| `loop` | string | the source's, else asyncio | The event loop a worker runs its ASGI and gRPC applications on, for every release, over the source's. It does nothing in a worker that serves only WSGI. `asyncio`: Python's own. `uvloop`: uvloop's, which the project's environment must have installed, or the release fails. |
 | `max_lifetime` | string | the source's, else never | How long a worker lives before it is replaced, for every release, over the source's. |
 | `max_requests` | integer | the source's, else never | Requests a worker serves before it is replaced, for every release, over the source's. |
 | `max_surge` | integer | the source's, else 1 | How many workers a group may run over its count while workers are swapped, for every release, over the source's. |
@@ -188,6 +189,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `lazy_imports` | boolean | the source's | Defer imports with unwrapt; when given, it takes the place of the source's `lazy_imports`. |
 | `liveness` | table, {ref}`[app.NAME.release.ID.liveness] <config-deployment-app-name-release-id-liveness>` |  | A check that each running instance of an `http` release still answers; one that fails it is stopped and started again. |
 | `logging` | table, {ref}`[app.NAME.release.ID.logging] <config-deployment-app-name-release-id-logging>` |  | How Python logging is set up in the workers. |
+| `loop` | string | `"asyncio"` | The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI. `asyncio`: Python's own. `uvloop`: uvloop's, which the project's environment must have installed, or the release fails. |
 | `maintenance` | table, {ref}`[host.NAME.maintenance] <config-deployment-host-name-maintenance>` |  | What maintenance mode lets through. |
 | `max_body_size` | string | `"10MB"` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced, for example 1h, with jitter; off when absent. |
@@ -287,6 +289,7 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `concurrency` | integer | the release's | Requests an ASGI worker's event loop takes at once. |
+| `loop` | string | the release's | The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI. `asyncio`: Python's own. `uvloop`: uvloop's, which the project's environment must have installed, or the release fails. |
 | `match` | table, {ref}`[request_filter.match] <config-deployment-request-filter-match>` |  | What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path. |
 | `max_lifetime` | string | the release's | How long a worker of the group lives before it is replaced, for example 1h, with jitter. |
 | `max_requests` | integer | the release's | Requests a worker of the group serves before it is replaced, with jitter. |

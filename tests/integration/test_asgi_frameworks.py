@@ -23,12 +23,17 @@ FASTAPI = ("fastapi_app:application", "Hello from FastAPI\n")
 DJANGO = ("django_site.asgi:application", "Hello from Django\n")
 
 
+@pytest.fixture(scope="module", params=support.EVENT_LOOPS)
+def loop(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
 @pytest.fixture(
     scope="module", params=[STARLETTE, FASTAPI, DJANGO], ids=["starlette", "fastapi", "django"]
 )
-def framework(request: pytest.FixtureRequest) -> Iterator[tuple[support.Server, str]]:
+def framework(request: pytest.FixtureRequest, loop: str) -> Iterator[tuple[support.Server, str]]:
     app, greeting = request.param
-    instance = support.start(app, workers=2, threads=None)
+    instance = support.start(app, workers=2, threads=None, args=support.loop_args(loop))
 
     try:
         yield instance, greeting

@@ -993,7 +993,8 @@ SETTINGS OF THE SERVING RELEASES
     processes = 2                       (deploy flags)
     at their defaults:
       build.when = auto, bytecode = source (precompiled), interface = auto,
-      preload = auto, threads = 1, sync_threads = 8, concurrency = 1000
+      preload = auto, threads = 1, sync_threads = 8, loop = asyncio,
+      concurrency = 1000
 
 DAEMON SETTINGS
   limits.max_body_size = 2MB

@@ -3399,6 +3399,7 @@ pub(crate) mod tests {
             initial_processes: None,
             threads: 4,
             sync_threads: 8,
+            event_loop: Default::default(),
             concurrency: 1000,
             preload: Preload::Auto,
             hooks: None,

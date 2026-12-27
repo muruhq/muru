@@ -1057,6 +1057,11 @@ class Group:
 
     switch_interval: int | None = None
 
+    # Section 6.6: the event loop of the group's workers, asyncio or
+    # uvloop; the release's when None.
+
+    loop: str | None = None
+
     # Section 7.8: how many workers the group may run over and under its
     # count while workers are swapped; the release's when None.
 
@@ -1279,6 +1284,63 @@ def parse_group_switch_interval(text: str) -> tuple[str, dict[str, int]]:
         raise argparse.ArgumentTypeError(f"{text!r} is not NAME=MICROSECONDS")
 
     return name, {"switch_interval": interval}
+
+
+def parse_group_loop(text: str) -> tuple[str, dict[str, str]]:
+    """Parse NAME=LOOP, one of the event loops a worker can run on."""
+
+    name, _, loop = text.partition("=")
+
+    if not name or loop not in _asgi.EVENT_LOOPS:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not NAME=LOOP, with LOOP one of {', '.join(_asgi.EVENT_LOOPS)}"
+        )
+
+    return name, {"loop": loop}
+
+
+def needs_event_loop(served: Iterable[tuple[str | None, str | None]]) -> bool:
+    """Return whether a worker needs an event loop for the applications it serves.
+
+    Each is given as its interface, None while it is not known, and the
+    interface it hands requests to (sections 6.6, 6.13 and 6.14).
+    """
+
+    return any(interface in ("asgi", "grpc") or handoff == "asgi" for interface, handoff in served)
+
+
+def check_event_loops(args: argparse.Namespace, release: Release, mounts: list[Mount]) -> None:
+    """Raise when workers are to run on uvloop and it cannot be imported.
+
+    Section 6.6: asked once the host has loaded the applications, before
+    anything is forked, so that the release fails at once and with one
+    message. A group with no application on an event loop needs none,
+    whatever its setting. An application the workers load, or a factory
+    they call, has no interface yet, and its workers find out as they
+    make their loop, as those of an optional group do, which the release
+    is ready without.
+    """
+
+    loops = dict(args.group_loop)
+    served = dict(args.group_mounts)
+    groups = [(args.loop, ())] + [
+        (loops.get(group.name, {}).get("loop", args.loop), served.get(group.name, ()))
+        for group in args.group
+        if group.name not in args.optional_group
+    ]
+
+    for loop, names in groups:
+        if loop == "uvloop" and needs_event_loop(
+            [
+                (release.resolved, args.handoff),
+                *(
+                    (mount.release.resolved, mount.handoff)
+                    for mount in mounts
+                    if not names or mount.name in names
+                ),
+            ]
+        ):
+            _asgi.load_uvloop()
 
 
 def switch_interval() -> int:
@@ -1579,6 +1641,7 @@ class Host:
         max_requests: int | None = None,
         max_lifetime: float | None = None,
         switch_interval: int | None = None,
+        loop: str = "asyncio",
         interval_before_load: int | None = None,
         soft_timeout: float | None = None,
         hard_timeout: float | None = None,
@@ -1628,6 +1691,7 @@ class Host:
 
         self.switch_interval = switch_interval
         self.interval_before_load = interval_before_load
+        self.loop = loop
         self.max_surge = max_surge
         self.max_unavailable = max_unavailable
         self.soft_timeout = soft_timeout
@@ -1877,6 +1941,7 @@ class Host:
             switch_interval=(
                 self.switch_interval if group.switch_interval is None else group.switch_interval
             ),
+            loop=self.loop if group.loop is None else group.loop,
             max_surge=self.max_surge if group.max_surge is None else group.max_surge,
             max_unavailable=(
                 self.max_unavailable if group.max_unavailable is None else group.max_unavailable
@@ -2447,13 +2512,11 @@ class Host:
             for name, _, mounted, _ in realized:
                 check_handoff(f"mount {name}", handoffs[name], mounted.resolved)
 
-            any_asgi = (
-                release.resolved in ("asgi", "grpc")
-                or self.handoff == "asgi"
-                or any(
-                    mounted.resolved in ("asgi", "grpc") or handoffs[name] == "asgi"
-                    for name, _, mounted, _ in realized
-                )
+            any_asgi = needs_event_loop(
+                [
+                    (release.resolved, self.handoff),
+                    *((mounted.resolved, handoffs[name]) for name, _, mounted, _ in realized),
+                ]
             )
 
             for name, _, mounted, own in realized:
@@ -2498,7 +2561,7 @@ class Host:
             )
 
             if any_asgi:
-                loop = _asgi.Loop(group.sync_threads)
+                loop = _asgi.Loop(group.sync_threads, group.loop or "asyncio")
                 loop.start()
 
                 # Section 6.6: anyio and asgiref run synchronous code on
@@ -6776,6 +6839,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="threads for synchronous code called from an ASGI application",
     )
     parser.add_argument(
+        "--loop",
+        choices=_asgi.EVENT_LOOPS,
+        default="asyncio",
+        help="the event loop ASGI and gRPC applications run on; uvloop must be installed",
+    )
+    parser.add_argument(
         "--concurrency",
         type=int,
         default=1000,
@@ -6911,6 +6980,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=parse_group_switch_interval,
         metavar="NAME=MICROSECONDS",
         help="a named group's GIL switch interval; the release's without",
+    )
+    parser.add_argument(
+        "--group-loop",
+        action="append",
+        default=[],
+        type=parse_group_loop,
+        metavar="NAME=LOOP",
+        help="a named group's event loop, asyncio or uvloop; the release's without",
     )
     parser.add_argument(
         "--mount",
@@ -7457,6 +7534,16 @@ def _main(argv: list[str] | None) -> int:
                 ],
             )
 
+        # Section 6.6: before the gates that run ahead of the first fork,
+        # which must not run for a release that cannot start.
+
+        try:
+            check_event_loops(args, release, mounts)
+        except RuntimeError as error:
+            log(f"cannot start: {error}")
+            instruments.finished(context, _instrumentation.FAILED)
+            return 1
+
         # Section 6.15: the load is done, after pre_fork and the import
         # check, and before the collection and the first fork.
 
@@ -7515,6 +7602,7 @@ def _main(argv: list[str] | None) -> int:
                 **dict(args.group_recycle).get(group.name, {}),
                 **dict(args.group_swap).get(group.name, {}),
                 **dict(args.group_switch_interval).get(group.name, {}),
+                **dict(args.group_loop).get(group.name, {}),
                 optional=group.name in args.optional_group,
                 mounts=dict(args.group_mounts).get(group.name, ()),
             )
@@ -7528,6 +7616,7 @@ def _main(argv: list[str] | None) -> int:
         max_lifetime=args.max_lifetime,
         switch_interval=args.switch_interval,
         interval_before_load=interval_before_load,
+        loop=args.loop,
         max_surge=args.max_surge,
         max_unavailable=args.max_unavailable,
         soft_timeout=args.soft_timeout,
