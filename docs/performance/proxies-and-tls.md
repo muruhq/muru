@@ -200,6 +200,11 @@ those behind nginx.
   the proxy doing the TLS. All six figures are between 7,600 and 8,300. In
   the first row Granian WSGI answered over five times what Muru WSGI did.
 
+- **Those six are close because they mostly measure nginx.** It used 4.0 to
+  4.3 of the 6 cores it shared with the server, most of that on handshakes,
+  which cost it about the same whatever is behind it. The load generator was
+  at its limit too, for every server but gunicorn.
+
 - **Muru does not need the proxy, so the row above is the one to expect
   of it.** Its edge does the TLS itself, and it then answered 11,600
   requests a second under WSGI and 10,500 under ASGI. Behind nginx
@@ -315,16 +320,42 @@ the server 3.7 of its 5.
 | uvicorn behind nginx, a connection per request | 0.15 ms | 0.66 ms | 4.8 | 5.0 |
 | uvicorn behind nginx, connections kept open | 0.07 ms | 0.57 ms | 4.9 | 5.0 |
 
+nginx ran 6 worker processes, and they took their share of the 5 cores. So
+did Muru's edge, which does the same work. This is how each divided them:
+
+| 14 byte response over HTTPS, 4 workers, peak: cores used of 5 | Kept open, nginx or the edge | Kept open, the server's workers | New connections, nginx or the edge | New connections, the server's workers |
+| --- | --- | --- | --- | --- |
+| Muru WSGI | 2.7 | 1.9 | 4.0 | 0.8 |
+| Granian WSGI | none | 4.8 | none | 3.7 |
+| gunicorn behind nginx, a connection per request | 1.1 | 3.6 | 3.5 | 1.4 |
+| gunicorn behind nginx, connections kept open | 1.0 | 3.8 | 3.4 | 1.6 |
+| Muru ASGI | 2.3 | 2.4 | 3.6 | 1.2 |
+| Granian ASGI | none | 4.3 | none | 3.7 |
+| uvicorn behind nginx, a connection per request | 2.0 | 2.9 | 4.0 | 0.9 |
+| uvicorn behind nginx, connections kept open | 2.6 | 2.3 | 4.4 | 0.6 |
+
 - **Nearly all of these peaks were held back by the 5 cores.** Muru used 4.6
   to 4.9 of them, gunicorn and uvicorn with nginx 4.7 to 5.0, and Granian
-  WSGI over connections kept open 4.8. The exceptions are the figures marked above, where the load generator was the
-  limit, and Granian ASGI over connections kept open, which used 4.3.
+  WSGI over connections kept open 4.8. The exceptions are the figures marked
+  above, where the load generator was the limit, and Granian ASGI over
+  connections kept open, which used 4.3.
 
 - **On Muru it shows most, since one worker nearly fills the machine.** One
   ASGI worker and the edge used 4.2 cores over connections kept open, so 4
   workers answered hardly more. [The same workers with more
   cores](throughput.md#the-same-workers-with-more-cores) shows what Muru does
   when it has them.
+
+- **With new connections, the figures behind nginx are close because they
+  are mostly nginx's.** It used 3.4 to 4.4 of the cores, most of that on
+  handshakes, and the server's workers 0.6 to 1.6. A handshake costs nginx
+  about the same whatever is behind it. More cores, which were not measured
+  here, should raise these figures together until nginx passes on more than
+  the server's workers can answer. gunicorn's would get there first, as a
+  request costs them 0.22 to 0.25 ms and uvicorn's 0.07 to 0.12 ms.
+
+- **Over connections kept open they are not close,** though the cores were as
+  full. There are few handshakes then, and what each server costs shows.
 
 - **nginx's connections to the server decide much of this.** With a pool of
   them uvicorn answered over twice as many small requests as with a

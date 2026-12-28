@@ -98,6 +98,13 @@ too.
   either.** Most of the work is then the TLS handshake, and nginx takes more
   CPU for one than Muru's edge.
 
+- **With new connections, gunicorn and uvicorn are close because the figures
+  are mostly nginx's.** Its 6 worker processes shared the 5 cores with the
+  server and used 3.4 to 4.4 of them, mostly on handshakes. Over connections
+  kept open, where there are few, the two are far apart. [Proxies and
+  TLS](performance/proxies-and-tls.md#as-each-server-would-be-deployed)
+  shows how the cores were divided.
+
 - **Granian answered the most of these small requests, by a wide margin
   over connections kept open.** It does its own TLS and has no second
   process.

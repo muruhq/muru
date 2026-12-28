@@ -1007,6 +1007,23 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
                     )
                 )
 
+    # How nginx, or Muru's edge, and the server's workers shared the cores.
+
+    print("SITES cores used with 4 workers | nginx or the edge, workers | " + ", ".join(SERVERS))
+
+    for title, axes in kinds.items():
+        for pooled in (False, True):
+            row = [
+                site(cells, key, pooled, processes=4, utilization=None, **axes) for key in SERVERS
+            ]
+            print(
+                f"{title}{', nginx keeps connections open' if pooled else ''} | "
+                + " | ".join(
+                    f"{used(c, 'proxy') + used(c, 'edge'):.1f}, {used(c, 'worker'):.1f}"
+                    for c in row
+                )
+            )
+
     # What each was sent as visits is with tls, but for a connection to the
     # server for each request.
 
