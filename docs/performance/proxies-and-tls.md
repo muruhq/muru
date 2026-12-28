@@ -304,16 +304,27 @@ above had 6 and 2, so these are a little lower:
 \* The load generator held this back. It used 5.3 or more of its 6 CPUs, and
 the server 3.7 of its 5.
 
-| CPU time for a request over HTTPS, 4 workers, peak (lower is better) | Connections kept open | New connections |
-| --- | --- | --- |
-| Muru WSGI | 0.14 ms | 0.43 ms |
-| Granian WSGI | 0.03 ms | 0.27 ms |
-| gunicorn behind nginx, a connection per request | 0.35 ms | 0.76 ms |
-| gunicorn behind nginx, connections kept open | 0.23 ms | 0.78 ms |
-| Muru ASGI | 0.15 ms | 0.47 ms |
-| Granian ASGI | 0.03 ms | 0.27 ms |
-| uvicorn behind nginx, a connection per request | 0.15 ms | 0.66 ms |
-| uvicorn behind nginx, connections kept open | 0.07 ms | 0.57 ms |
+| 14 byte response over HTTPS, 4 workers, peak | CPU time for a request, kept open (lower is better) | CPU time for a request, new connections (lower is better) | Cores used of 5, kept open | Cores used of 5, new connections |
+| --- | --- | --- | --- | --- |
+| Muru WSGI | 0.14 ms | 0.43 ms | 4.6 | 4.9 |
+| Granian WSGI | 0.03 ms | 0.27 ms | 4.8 | 3.7 |
+| gunicorn behind nginx, a connection per request | 0.35 ms | 0.76 ms | 4.7 | 4.9 |
+| gunicorn behind nginx, connections kept open | 0.23 ms | 0.78 ms | 4.8 | 5.0 |
+| Muru ASGI | 0.15 ms | 0.47 ms | 4.8 | 4.9 |
+| Granian ASGI | 0.03 ms | 0.27 ms | 4.3 | 3.7 |
+| uvicorn behind nginx, a connection per request | 0.15 ms | 0.66 ms | 4.8 | 5.0 |
+| uvicorn behind nginx, connections kept open | 0.07 ms | 0.57 ms | 4.9 | 5.0 |
+
+- **Nearly all of these peaks were held back by the 5 cores.** Muru used 4.6
+  to 4.9 of them, gunicorn and uvicorn with nginx 4.7 to 5.0, and Granian
+  WSGI over connections kept open 4.8. The exceptions are the figures marked above, where the load generator was the
+  limit, and Granian ASGI over connections kept open, which used 4.3.
+
+- **On Muru it shows most, since one worker nearly fills the machine.** One
+  ASGI worker and the edge used 4.2 cores over connections kept open, so 4
+  workers answered hardly more. [The same workers with more
+  cores](throughput.md#the-same-workers-with-more-cores) shows what Muru does
+  when it has them.
 
 - **nginx's connections to the server decide much of this.** With a pool of
   them uvicorn answered over twice as many small requests as with a

@@ -78,6 +78,17 @@ is configured, and it changes the result, so both are shown:
 \* The load generator held this back, so the server could have answered
 more.
 
+**The machine held back most of the other figures for the small response.**
+Muru, gunicorn and uvicorn together with nginx, and Granian WSGI over
+connections kept open all used 4.6 to 5.0 of the 5 cores. So these figures
+say as much about the number of cores as about the servers. It shows most
+on Muru, where one ASGI worker and the edge already used 4.2 of them and 4
+workers answered hardly more. Given more cores the same workers answer
+more: without TLS, [twice as many on 6 cores as on
+3](performance/throughput.md#the-same-workers-with-more-cores). gunicorn
+and uvicorn behind nginx were as short of cores, and would probably gain
+too.
+
 - **Muru answered about as many requests as uvicorn behind nginx,** where
   nginx connects for each request as in uvicorn's own example, and more than
   twice as many as gunicorn behind nginx. With a pool of connections uvicorn
