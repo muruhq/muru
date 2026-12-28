@@ -59,9 +59,9 @@ rate and error counts, and anything below 1.0 is not a valid measurement.
 
 ## The documentation's figures
 
-`pages/` holds the measurements behind the Performance, Load balancing,
-WSGI vs ASGI and Free threading pages of the documentation. For the first
-three it has the application (`pages_app.py`), the script that runs Muru,
+`pages/` holds the measurements behind the Performance page of the
+documentation and the pages under it, in `docs/performance/`. For all of
+them but the Free threading page it has the application (`pages_app.py`), the script that runs Muru,
 gunicorn, uvicorn and Granian through each scenario (`run.py`), and the
 script that draws the pages' charts and prints their tables from the
 results (`charts.py`). `records.py` works out from the visits' records how
@@ -73,8 +73,9 @@ cost, how evenly each server shares requests among its workers, the peak
 with 1 to 4 workers and on 3 to 6 cores, what a request costs as the load
 grows, a blocking handler on a pool of threads, gunicorn and uvicorn with
 their connections spread among their processes, every server behind nginx
-in four arrangements, TLS, idle connections, and CPU views beside
-long-lived event streams (`mixed_app.py`). Muru runs under the daemon,
+in four arrangements, TLS, each server as it would be deployed for HTTPS,
+idle connections, and CPU views beside long-lived event streams
+(`mixed_app.py`). Muru runs under the daemon,
 and under `muructl run` and `muructl serve` as well where the pages
 compare the three.
 

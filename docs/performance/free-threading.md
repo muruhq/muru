@@ -1,4 +1,4 @@
-# Free threading
+# Free threading: performance without the GIL
 
 Python comes in two builds. The usual one has a lock, the GIL, that lets
 one thread of a process run Python at a time. The free-threaded build,
@@ -471,10 +471,10 @@ of it between processes.
 ## Requests of uneven cost
 
 Two requests in 100 that take far longer than the rest hold up the others.
-[Load balancing](load-balancing.md#requests-of-uneven-cost) measures how
-servers differ in that. With the GIL, a fast request given to a worker that
-is running a slow one takes turns with it. Without the GIL it has a core of
-its own.
+[Workers and load balancing](load-balancing.md#requests-of-uneven-cost)
+measures how servers differ in that. With the GIL, a fast request given to
+a worker that is running a slow one takes turns with it. Without the GIL it
+has a core of its own.
 
 These are the requests of that page: each computes for 1 ms, and 2 in
 100 compute for 50 ms more. They were sent at half, three quarters and
@@ -549,13 +549,12 @@ worker and 1,421 for 4:
 
 ### Streams beside views that compute
 
-With the GIL, a thread that computes holds up the event loop of its
-worker, so the events of open streams go out late. [WSGI vs
-ASGI](wsgi-and-asgi.md#cpu-views-beside-long-lived-streams-measured)
+With the GIL, a thread that computes holds up the event loop of its worker,
+so the events of open streams go out late. [WSGI and ASGI under
+load](wsgi-and-asgi.md#cpu-views-beside-long-lived-streams-measured)
 measures this, and finds that only a worker group for the streams keeps
-them on time. The same measurement was made on each build: 2,000 open
-event streams, each sent one event a second, beside the views of uneven
-cost.
+them on time. The same measurement was made on each build: 2,000 open event
+streams, each sent one event a second, beside the views of uneven cost.
 
 The figure is the 99th percentile of how late an event reached the
 client, so one event in a hundred was later than this:
@@ -711,7 +710,7 @@ day.
 | Streams or WebSockets beside views that compute | free-threaded, or with the GIL and a worker group for the streams | `handoff = "asgi"` |
 | ASGI with synchronous views that compute | free-threaded | 2 `processes`, and `sync_threads` for the cores |
 | ASGI handlers that compute on the loop | either | more `processes` |
-| Packages with no free-threaded build, or that turn the GIL on | with the GIL | as [WSGI vs ASGI](wsgi-and-asgi.md#choosing) says |
+| Packages with no free-threaded build, or that turn the GIL on | with the GIL | as [WSGI and ASGI under load](wsgi-and-asgi.md#choosing) says |
 
 When in doubt, stay with the build that has the GIL. For the Django page
 it served more requests in less memory, and packages need no special
@@ -783,11 +782,12 @@ on your own requests.
 ## Where the figures come from
 
 The figures on this page are from the same machine as those of
-[Performance](throughput.md#where-the-figures-come-from): Linux on 8
-cores alike, with the servers on 6 of them and the load generators on the
-other 2. Muru was version 0.1.0a50 under the daemon, and Granian was
-2.8.10. Both builds of Python were 3.15.3, with the same versions of every
-package. The ASGI servers ran on uvloop.
+[Benchmarking your own
+application](benchmarking.md#where-the-figures-come-from): Linux on 8 cores
+alike, with the servers on 6 of them and the load generators on the other
+2. Muru was version 0.1.0a50 under the daemon, and Granian was 2.8.10. Both
+builds of Python were 3.15.3, with the same versions of every package. The
+ASGI servers ran on uvloop.
 
 Every figure is the middle one of three. Each server was started three
 times, and the starts went round the servers in turn, since one start of

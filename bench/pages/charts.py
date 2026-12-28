@@ -960,6 +960,125 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
     (out / "tls-peak.svg").write_text(document(960, 375, title, subtitle, body, HIGHER))
 
 
+def site(cells: Cells, server: str, pooled: bool = False, **axes: Any) -> dict[str, Any]:
+    """A server's cell of the sites scenario, as its documentation has it deployed.
+
+    `pooled` gives the other arrangement of a server that is behind nginx,
+    where nginx keeps its connections to it open.
+    """
+
+    front = f"nginx-unix-{'keepalive' if pooled else 'close'}"
+
+    if server not in ("gunicorn", "uvicorn"):
+        front = ""
+
+    return pick(cells, variant=f"{server}+tls", front=front, **axes)
+
+
+def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
+    """Every server with TLS as it would be deployed: gunicorn and uvicorn behind nginx."""
+
+    kinds = {
+        "a 14 byte response, connections kept open": {"path": "/hello", "reuse": True},
+        "a 14 byte response, new connections": {"path": "/hello", "reuse": False},
+        "5 ms of Python, new connections": {"path": "/cpu?ms=5", "reuse": False},
+        "3 ms of Python in 30 ms, new connections": {
+            "path": "/wait?ms=30&cpu=3",
+            "reuse": False,
+        },
+    }
+    print(
+        "SITES workers, load | peak rps, cpu ms, cores used, client's CPUs | " + ", ".join(SERVERS)
+    )
+
+    for processes in (1, 4):
+        for title, axes in kinds.items():
+            for pooled in (False, True):
+                row = [
+                    site(cells, key, pooled, processes=processes, utilization=None, **axes)
+                    for key in SERVERS
+                ]
+                print(
+                    f"{processes}, {title}{', nginx keeps connections open' if pooled else ''} | "
+                    + " | ".join(
+                        f"{c['rps']:.0f}, {c['cpu_ms_per_request']:.3f}, {used(c):.1f}, "
+                        f"{client(c):.1f}"
+                        for c in row
+                    )
+                )
+
+    # What each was sent as visits is with tls, but for a connection to the
+    # server for each request.
+
+    print("SITES visits | p50/p90/p99 cpu runs' p90 | " + ", ".join(SERVERS))
+
+    for load in (0.5, 0.75):
+        row = [
+            pick(alone, variant=f"{key}+tls", utilization=load, visit=2)
+            if key not in ("gunicorn", "uvicorn")
+            else site(cells, key, utilization=load)
+            for key in SERVERS
+        ]
+        print(load, shown_with_runs(row))
+        row = [
+            pick(behind, variant=f"{key}+tls", utilization=load, visit=2)
+            for key in ("gunicorn", "uvicorn")
+        ]
+        print(load, "nginx keeps connections open", shown_with_runs(row))
+
+    # Both of nginx's arrangements are drawn, since which one its default is
+    # depends on its version.
+
+    groups = [
+        (label, key, pooled)
+        for label, key, pooled in (
+            ("Muru WSGI", "muru-wsgi", False),
+            ("Granian WSGI", "granian-wsgi", False),
+            ("gunicorn, per request", "gunicorn", False),
+            ("gunicorn, kept open", "gunicorn", True),
+            ("Muru ASGI", "muru-asgi", False),
+            ("Granian ASGI", "granian-asgi", False),
+            ("uvicorn, per request", "uvicorn", False),
+            ("uvicorn, kept open", "uvicorn", True),
+        )
+    ]
+    shades = ["#9fc5f3", "#257de0"]
+    body = legend(20, 88, ["1 worker", "4 workers"], shades)
+    panels = (
+        ("/hello", True, 1000, 200, "A 14 byte response, clients keep connections open, thousands"),
+        ("/hello", False, 1000, 16, "A 14 byte response, a client connection each, thousands"),
+        ("/cpu?ms=5", False, 1, 800, "5 ms of Python, a client connection each"),
+    )
+
+    for position, (path, reuse, scale, high, heading) in enumerate(panels):
+        values = [
+            [
+                site(cells, key, pooled, path=path, reuse=reuse, processes=n)["rps"] / scale
+                for n in (1, 4)
+            ]
+            for _, key, pooled in groups
+        ]
+        body += bar_panel(
+            62,
+            136 + position * 205,
+            1000,
+            125,
+            [label for label, _, _ in groups],
+            shades,
+            values,
+            high,
+            heading,
+        )
+
+    title = "Peak requests a second over HTTPS, each server as it would be deployed"
+    subtitle = (
+        "gunicorn and uvicorn are behind nginx, which connects to them for each request, or keeps "
+        "its connections open."
+    )
+    body.append(text(20, 62, f"The server and nginx had 5 cores. {NOTE}", 12, MUTED))
+    (out / "sites-peak.svg").write_text(document(1080, 710, title, subtitle, body, HIGHER))
+
+
 def idle(cells: Cells) -> None:
     """The same visits with connections closed at once, and left open for a while."""
 
@@ -1144,6 +1263,12 @@ def main() -> int:
     tls(
         production(load("hello")),
         fronts["nginx-unix-keepalive"],
+        secure(load("tls-none")),
+        secure(load("tls-nginx-unix-keepalive")),
+        out,
+    )
+    sites(
+        secure(load("sites")),
         secure(load("tls-none")),
         secure(load("tls-nginx-unix-keepalive")),
         out,

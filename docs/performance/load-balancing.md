@@ -1,4 +1,4 @@
-# Load balancing
+# Workers and load balancing
 
 A Python server runs an application in several worker processes, and
 something has to decide which of them takes each request. That decision is
@@ -48,7 +48,7 @@ Two differences follow from the table:
 | One queue in front of the workers: Muru | shares requests by how many each worker has, whatever the connections do | every request [costs a second process some CPU](throughput.md#what-muru-costs-a-request), and the count does not say that one of a worker's requests is a slow one |
 | One listening socket that the processes share: gunicorn, uvicorn | a process that is busy computing leaves new connections to the others | a process whose requests wait goes on accepting, and [connections kept open](#connections-kept-open) stay where they are |
 | A listening socket for each process: Granian over TCP | every process gets the same number of connections | a connection goes to a process [whether or not it is busy](#where-the-requests-went) |
-| One socket shared by processes that hold many connections: Granian over a Unix socket | it is the cheapest way to [connect a proxy](throughput.md#behind-a-proxy) | the process already at work [takes most of the connections](#where-the-requests-went-behind-nginx) |
+| One socket shared by processes that hold many connections: Granian over a Unix socket | it is the cheapest way to [connect a proxy](proxies-and-tls.md) | the process already at work [takes most of the connections](#where-the-requests-went-behind-nginx) |
 
 The rest of the page measures these one at a time.
 
@@ -325,7 +325,7 @@ visitors leave open, not only for the requests in progress.
 Behind nginx, a server sees nginx's connections and not the visitors'. So
 what matters is how nginx connects to the server: over a Unix socket or
 TCP, and whether it keeps a pool of connections open or opens one for each
-request. [Behind a proxy](throughput.md#behind-a-proxy) lists the four
+request. [Proxies and TLS](proxies-and-tls.md) lists the four
 arrangements, and what each costs a request.
 
 ### Where the requests went behind nginx
@@ -405,7 +405,7 @@ way:
 
 - **A pool of connections therefore costs these servers something as well
   as saving something.** It [lowers the cost of each
-  request](throughput.md#hello-world-behind-nginx), and shares requests
+  request](proxies-and-tls.md#hello-world-behind-nginx), and shares requests
   less well when their costs differ.
 
 - **Granian did best over TCP with a pool of connections.** Its WSGI
@@ -464,8 +464,9 @@ Each of these can be looked for in your own application, on any server:
 ## Where the figures come from
 
 The figures on this page are from the same machine, servers and method as
-those of [Performance](throughput.md#where-the-figures-come-from). Every
-ASGI server ran on uvloop.
+those of [Benchmarking your own
+application](benchmarking.md#where-the-figures-come-from). Every ASGI
+server ran on uvloop.
 
 The response times are from requests sent as visits, except where a table
 says that connections were kept open. A visit's first request is timed

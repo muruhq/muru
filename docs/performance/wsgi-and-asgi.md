@@ -1,9 +1,14 @@
-# WSGI vs ASGI
+# WSGI and ASGI under load
 
-A Python web application is written to one of two interfaces, and the
-choice is among the first a project makes. This page says what each
-model suits, where each runs into trouble and how to recognize it, and how
-to run both in one application when neither fits all of it.
+A Python web application is written to one of two interfaces, and under load
+they run into trouble in different places. This page says which loads each
+model suits, where each meets its limit and how to recognize it, and how to
+run both in one application when neither fits all of it.
+
+It is about performance alone. Which interface to write an application to
+depends as much on its framework, its libraries and what it has to do.
+[Process models, threads and the GIL](../how-it-works/process-models.md)
+describes how each is run.
 
 Neither model is the better one in general, and the measurements here do
 not rank the servers that run them. Each brings out one weakness: a handler
@@ -14,7 +19,7 @@ is built, and the same server can do well with another kind.
 
 Most were taken below what the servers could answer. Where a table gives a
 peak, the peak belongs to the machine as much as to the server, as
-[Performance](throughput.md#adding-workers) shows.
+[Throughput](throughput.md#adding-workers) shows.
 
 ## The difference in brief
 
@@ -32,8 +37,6 @@ cannot run yet waits inside the worker it was given to.
 
 So the two differ in two ways: in how many requests a worker takes on,
 and in where the rest wait.
-[Process models, threads and the GIL](../how-it-works/process-models.md)
-describes how each runs.
 
 That decides what each runs out of first:
 
@@ -96,11 +99,11 @@ is empty and nothing at the edge shows a wait. A request stays behind
 the backlog of the worker it was given to, and is not moved when
 another worker frees up first.
 
-It shows as the `loop` phase and the loop's lag rising while `queue`
-stays near zero. `muructl scale status` names it as "CPU bound on the
-event loop, with requests waiting on it".
-[Requests waiting on the event loop](../howto/scaling.md#requests-waiting-on-the-event-loop)
-describes the signals.
+It shows as the `loop` phase and the loop's lag rising while `queue` stays
+near zero. `muructl scale status` names it as "CPU bound on the event loop,
+with requests waiting on it". [Requests waiting on the event
+loop](../howto/scaling.md#requests-waiting-on-the-event-loop) describes the
+signals.
 
 If some requests compute for more than a few milliseconds, do not run
 them on the event loop that serves the rest. There are several ways to
@@ -333,7 +336,7 @@ first. A process that is busy computing is slow to get there, so
 connections go to processes that are free. A handler that waits leaves its
 process free to accept, however many requests it already has, and Linux
 tends to wake the same process each time. So the process with the most
-requests keeps being given more. [Load
+requests keeps being given more. [Workers and load
 balancing](load-balancing.md#where-the-requests-went) counts where the
 requests went for both kinds of handler.
 
@@ -651,7 +654,7 @@ workers serving much the same number of requests a second.
 
 The cost of an ASGI request with no application rarely decides
 anything, for the reason
-[Performance](throughput.md#when-that-cost-matters)
+[Throughput](throughput.md#when-that-cost-matters)
 gives: it is hundredths of a millisecond, beside a handler's
 milliseconds.
 
@@ -973,8 +976,9 @@ diagnoses Muru gives a worker group.
 
 ## Where the figures come from
 
-The figures on this page are from the same machine and method as those
-of [Performance](throughput.md#where-the-figures-come-from): Linux on 8
+The figures on this page are from the same machine and method as those of
+[Benchmarking your own
+application](benchmarking.md#where-the-figures-come-from): Linux on 8
 cores, the servers on 6 of them and the load generators on 2, with Muru
 0.1.0a50 under the daemon, gunicorn 27.0.1, uvicorn 0.56.0 with httptools,
 and Granian 2.8.10 on CPython 3.15.3. The 14 byte responses, the peaks of

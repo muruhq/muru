@@ -1,6 +1,6 @@
-"""The measurements behind the documentation's Performance and WSGI vs ASGI pages.
+"""The measurements behind the documentation's Performance page and those under it.
 
-Fifteen scenarios, each run against Muru and against gunicorn, uvicorn and
+Sixteen scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -40,6 +40,13 @@ Granian where the comparison applies:
              terminating it itself and behind nginx terminating it, with a
              self-signed ECDSA certificate; and the peak with a connection
              for each request, with TLS and without; after uneven
+    sites    each server with TLS as its documentation has it deployed, with 1
+             worker and with 4: Muru and Granian terminating it themselves,
+             gunicorn and uvicorn behind nginx on a Unix socket, with a
+             connection for each request and with connections kept open; the
+             peak of the hello, of 5 ms of Python and of 3 ms in a request of
+             30 ms; and the uneven visits for the arrangement that tls
+             leaves out; after uneven
     idle     the uneven visits at half load, each leaving its connection
              open for 5 seconds after its last request; after uneven
     mixed    CPU views beside long-lived event streams (mixed_app.py): a
@@ -151,9 +158,9 @@ UNVERIFIED.check_hostname = False
 UNVERIFIED.verify_mode = ssl.CERT_NONE
 
 # nginx in front of a server: over loopback TCP or a Unix socket, and
-# either a new connection to the server for each request (nginx's default,
-# and what gunicorn's and uvicorn's examples configure) or a pool of
-# connections it keeps open.
+# either a new connection to the server for each request (nginx's default
+# before 1.29.7, and what uvicorn's example configures with any version) or a
+# pool of connections it keeps open.
 
 FRONTS = ("nginx-unix-keepalive", "nginx-unix-close", "nginx-tcp-keepalive", "nginx-tcp-close")
 
@@ -1795,6 +1802,51 @@ def tls(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+def sites(logs: Path) -> list[dict[str, Any]]:
+    """Every server with TLS, as it would be deployed.
+
+    gunicorn and uvicorn have nginx in front, as their documentation
+    recommends, and Muru and Granian take connections themselves. All of
+    them have the same CPUs, nginx's included, so the peaks can be read
+    beside each other.
+    """
+
+    rates = rates_measured(logs)
+    results = []
+
+    for variant in deployed(variants(4)):
+        proxied = variant.server in ("gunicorn", "uvicorn")
+
+        for front in ("nginx-unix-close", "nginx-unix-keepalive") if proxied else ("",):
+            placed = behind(variant, front) if front else variant
+            secured = replace(placed, key=f"{placed.key}+tls", tls=True)
+
+            for processes in (1, WORKERS):
+                with peak_cpus(), Running(replace(secured, processes=processes), logs) as server:
+                    results.append(cell(server, "/hello", 64, 0, 5, 3, kind="hello", load="peak"))
+
+                    for kind, path in KINDS.items():
+                        results.append(
+                            cell(
+                                server,
+                                path,
+                                64,
+                                0,
+                                5,
+                                3,
+                                reuse=False,
+                                kind=kind,
+                                load="peak, new connections",
+                            )
+                        )
+
+            if front == "nginx-unix-close":
+                with Running(secured, logs) as server:
+                    results += visit_loads(server, rates)
+
+    return results
+
+
 def idle(logs: Path) -> list[dict[str, Any]]:
     """Visits that leave their connections open for 5 seconds after their last request.
 
@@ -2355,6 +2407,7 @@ SCENARIOS = {
     "proxy": proxy,
     "proxy-visits": proxy_visits,
     "tls": tls,
+    "sites": sites,
     "idle": idle,
     "mixed": mixed,
 }
