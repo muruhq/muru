@@ -183,6 +183,10 @@ requests went.
 - [Free threading](performance/free-threading.md): what a build of Python
   without the GIL changes, and what holds its threads up instead.
 
+- [Scaling model](performance/scaling-model.md): an experimental calculator
+  that estimates how many requests a second Muru could answer with your
+  application, workers and cores, and how much memory its edge needs.
+
 - [Benchmarking your own application](performance/benchmarking.md): what a
   chart of requests per second leaves out, signs of trouble to look for, how
   to measure your own application, and how these figures were measured.
@@ -195,5 +199,6 @@ performance/proxies-and-tls
 performance/load-balancing
 performance/wsgi-and-asgi
 performance/free-threading
+performance/scaling-model
 performance/benchmarking
 ```

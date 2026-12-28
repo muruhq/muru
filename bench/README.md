@@ -153,6 +153,13 @@ second and its histograms of response times are left out:
 
     uv run python bench/pages/charts.py bench/pages/results
 
+The calculator on the Scaling model page, which is
+`docs/_static/scaling-model/index.html`, lists Muru's measured peaks beside
+its own estimates of them. After a new run, put the new peaks into it, then
+open it and see how far off the estimates are:
+
+    uv run python bench/pages/scaling_model.py
+
 The Free threading page has scripts of its own, which use the others'.
 `free.py` runs each scenario on a Python with the GIL and on a
 free-threaded one, with three starts of each server, and its docstring
