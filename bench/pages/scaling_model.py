@@ -1,12 +1,13 @@
-"""Put Muru's measured peaks into the documentation's scaling model.
+"""Put Muru's measured peaks and times into the documentation's scaling model.
 
     python bench/pages/scaling_model.py [bench/pages/results]
 
-docs/_static/scaling-model/index.html holds a model of how Muru scales and
-the peaks it is compared with. This rewrites those peaks from what run.py
-and free.py wrote. The page itself says how far the model is from each, so
-open it afterwards. The model's constants are fitted by hand: when the
-peaks move away from it, change them in the page.
+docs/_static/scaling-model/index.html holds a model of how Muru scales, the
+peaks it is compared with, and the times of a request's parts at different
+rates. This rewrites those peaks and times from what run.py and free.py
+wrote. The page itself says how far the model is from each peak, so open it
+afterwards. The model's constants are fitted by hand: when the peaks move
+away from it, change them in the page.
 """
 
 from __future__ import annotations
@@ -89,8 +90,58 @@ def peaks(results: Path) -> list[list[Any]]:
     return sorted(rows, key=lambda r: (r[0] != "wsgi", r[4], r[6], r[7], r[3], r[1]))
 
 
+# The parts of a request's time the page shows, each with the phases it is
+# made of. `queue` holds `connect`, and `wait` other phases, so neither is
+# counted again.
+
+PARTS = (
+    ("edge", "body"),
+    ("transit",),
+    ("queue", "pickup", "gil", "prepare", "loop", "handler"),
+    ("return",),
+)
+
+
+def times(results: Path) -> dict[str, list[list[float]]]:
+    """The time of a hello world for each interface, by rate, in ms.
+
+    A row is the rate, the time of each part, and what is left of the time
+    the client saw.
+    """
+
+    rows: dict[str, list[list[float]]] = {"wsgi": [], "asgi": []}
+
+    for cell in json.loads((results / "rates.json").read_text()):
+        if cell["server"] != "muru" or cell["mode"] != "daemon" or not cell["rate"]:
+            continue
+
+        phases = cell["muru"]
+        requests = phases["edge"]["count"]
+        parts = [
+            sum(phases[p]["mean_ms"] * phases[p]["count"] for p in names if p in phases) / requests
+            for names in PARTS
+        ]
+        row = [round(cell["rate"]), *parts, cell["mean_ms"] - sum(parts)]
+        rows[cell["interface"]].append([row[0], *(round(ms, 4) for ms in row[1:])])
+
+    return {interface: sorted(found) for interface, found in rows.items()}
+
+
+def replace(page: str, name: str, value: str, pattern: str) -> str:
+    """The page with the one value of a constant replaced."""
+
+    page, count = re.subn(
+        rf"const {name}={pattern};", lambda _: f"const {name}={value};", page, flags=re.S
+    )
+
+    if count != 1:
+        raise SystemExit(f"no single {name} in {PAGE}")
+
+    return page
+
+
 def main() -> int:
-    """Rewrite the peaks in the page."""
+    """Rewrite the peaks and times in the page."""
 
     results = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bench" / "pages" / "results"
     rows = peaks(results)
@@ -100,16 +151,11 @@ def main() -> int:
         return 1
 
     lines = ",\n  ".join(json.dumps(row, separators=(",", ":")) for row in rows)
-    page, count = re.subn(
-        r"const BENCH=\[.*?\]\];", lambda _: f"const BENCH=[{lines}];", PAGE.read_text(), flags=re.S
-    )
-
-    if count != 1:
-        print(f"no single BENCH in {PAGE}", file=sys.stderr)
-        return 1
+    page = replace(PAGE.read_text(), "BENCH", f"[{lines}]", r"\[.*?\]\]")
+    page = replace(page, "TIMES", json.dumps(times(results), separators=(",", ":")), r"\{.*?\}")
 
     PAGE.write_text(page)
-    print(f"{len(rows)} peaks written to {PAGE.relative_to(ROOT)}")
+    print(f"{len(rows)} peaks and the times written to {PAGE.relative_to(ROOT)}")
     return 0
 
 

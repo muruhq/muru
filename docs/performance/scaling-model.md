@@ -6,8 +6,8 @@ hide-toc: true
 
 Describe your application and your machine, and the calculator estimates how
 many requests a second Muru could answer, what stops it going further, how
-the cores divide between the edge and the workers, and how much memory the
-edge needs.
+the cores divide between the edge and the workers, where a request's time
+goes, and how much memory the edge needs.
 
 :::{admonition} This is an experiment
 :class: warning
@@ -67,6 +67,45 @@ requests wait, and not on requests a second. Past the peak, requests wait up
 to their queue timeout, 5 seconds unless set, so many pile up. In the one
 benchmark that ran that way the edge reached 384 MB, where the model says
 about 320.
+
+## Where a request's time goes
+
+Two bars show what one request takes at your traffic, apart from your
+handler: how long, and how much CPU. They are for a server with cores to
+spare, so they leave out waiting for a thread or a core.
+
+The time is in these parts:
+
+- **Edge:** choosing the route and the worker, and passing the body of the
+  response on.
+
+- **Crossing to the worker and back:** from the edge writing the request to
+  the worker having read it, and the same for the response. Most of it is
+  waking the other process, so it takes longest at low rates, when both sleep
+  between requests.
+
+- **Worker:** a thread or the event loop starting the request, and getting it
+  ready for the application.
+
+- **Not timed by Muru:** the rest of what the client saw. That is the client
+  itself, the network, and the edge reading the request and writing the
+  response.
+
+- **Opening the connection:** TCP, and TLS if the edge does it, divided among
+  the requests on the connection. It is shown when connections are not kept
+  open for long.
+
+The edge's CPU time is much more than its part of the time. Most of its work
+is reading and writing, which falls in the crossing and in the part that Muru
+does not time. To see what the edge costs, look at the CPU.
+
+The times are of a hello world at 300 to 10,000 requests a second, over 64
+connections to a client on the same machine. Muru measures all but the last
+two parts on every request, and reports them for your own application as
+[`muru_request_phase_seconds`](../howto/metrics.md#where-a-requests-time-goes).
+Opening a connection was timed by the client, 0.14 ms without TLS and 0.47 ms
+with it, for clients that had been there before. A first visit takes longer
+with TLS.
 
 ## What it was fitted to
 
@@ -128,8 +167,9 @@ machine, so how much of the rest is due to it is not known.
 - **Requests that differ.** Every request here costs the same. Real traffic
   is mixed, and reaches less than these peaks.
 
-- **Response times.** They grow well before the peak. Plan to run at half to
-  three quarters of it.
+- **Waiting under load.** Response times grow well before the peak, and the
+  bars for a request's time do not show it. Plan to run at half to three
+  quarters of the peak.
 
 - **Large bodies, streams and WebSockets.** Every measurement was of small
   requests and responses.

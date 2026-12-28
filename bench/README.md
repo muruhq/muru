@@ -155,7 +155,8 @@ second and its histograms of response times are left out:
 
 The calculator on the Scaling model page, which is
 `docs/_static/scaling-model/index.html`, lists Muru's measured peaks beside
-its own estimates of them. After a new run, put the new peaks into it, then
+its own estimates of them, and shows the parts of a request's time that the
+`rates` scenario measured. After a new run, put the new figures into it, then
 open it and see how far off the estimates are:
 
     uv run python bench/pages/scaling_model.py
