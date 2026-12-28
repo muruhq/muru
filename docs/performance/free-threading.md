@@ -99,7 +99,7 @@ process can work on at once.
 
 - **A package may have no build for it.** A compiled package needs a
   wheel for the free-threaded build, or a compiler on the machine.
-  `grpcio` has no such wheel, so a [gRPC mount](howto/grpc.md) does not
+  `grpcio` has no such wheel, so a [gRPC mount](../howto/grpc.md) does not
   run on it.
 
 - **Code that relied on the GIL by accident.** An application that was
@@ -146,7 +146,7 @@ thread uses, so they show the most that the free-threaded build can give.
 [Where threads hold each other up](#where-threads-hold-each-other-up) comes
 after them, and is closer to a real application.
 
-```{image} images/performance/free-split-peak.svg
+```{image} ../images/performance/free-split-peak.svg
 :alt: Peak requests a second for three handlers, for 16 threads split into 1, 2, 4 and 8 processes, with the GIL and free-threaded
 :width: 100%
 ```
@@ -248,7 +248,7 @@ Here one free-threaded process was given 1, 2, 4 and 6 threads, and did
 five kinds of work. The figure is how many times as many requests it
 served as with one thread, so with 4 threads the best possible is 4:
 
-```{image} images/performance/free-thread-scaling.svg
+```{image} ../images/performance/free-thread-scaling.svg
 :alt: How many times as many requests one free-threaded process serves with 2, 4 and 6 threads as with one, for five kinds of work
 :width: 100%
 ```
@@ -299,7 +299,7 @@ Here each request computed for 10 ms in all, and held a lock shared by the
 threads of its process for 0, 0.1, 1 or 5 ms of them. Every case does the
 same work, so what differs is the lock:
 
-```{image} images/performance/free-locks.svg
+```{image} ../images/performance/free-locks.svg
 :alt: Peak requests a second for a handler that computes for 10 ms, by how long it holds a shared lock, for 16 threads split into 1, 2, 4 and 8 processes, with the GIL and free-threaded
 :width: 100%
 ```
@@ -393,7 +393,7 @@ the filters that format a date, a number and a title. The site has
 Django's admin installed and the usual middleware. No request used a
 database.
 
-```{image} images/performance/free-django.svg
+```{image} ../images/performance/free-django.svg
 :alt: Peak requests a second for a Django page, and the memory of the Python processes, for 16 threads split into 1, 2, 4 and 8 processes, with the GIL and free-threaded
 :width: 100%
 ```
@@ -465,7 +465,7 @@ The sum comes out differently for an application where each process loads
 a lot of data for itself. With 1 GB of data in each process, 4 processes
 hold 4 GB of it and one process holds 1 GB, which is far more than the
 build's own memory adds. If the data is loaded when the application is
-imported, though, [preload](how-it-works/preload.md) already shares much
+imported, though, [preload](../how-it-works/preload.md) already shares much
 of it between processes.
 
 ## Requests of uneven cost
@@ -480,7 +480,7 @@ These are the requests of that page: each computes for 1 ms, and 2 in
 100 compute for 50 ms more. They were sent at half, three quarters and
 nine tenths of what 4 processes of 4 threads with the GIL could serve:
 
-```{image} images/performance/free-uneven-p90.svg
+```{image} ../images/performance/free-uneven-p90.svg
 :alt: 90th percentile response time at 50, 75 and 90 percent load when 2 requests in 100 are slow, with the GIL and free-threaded
 :width: 100%
 ```
@@ -497,7 +497,7 @@ a slow one. At nine tenths load, nine requests in ten were answered
 within 4 ms without the GIL, and within 36 ms with it. One free-threaded
 process did as well as four.
 
-The [request phases](howto/metrics.md#reading-the-phases) show where the
+The [request phases](../howto/metrics.md#reading-the-phases) show where the
 time went. With the GIL, a request waited on average 0.2 ms for it at
 half load, 0.8 ms at three quarters and 2.7 ms at nine tenths, before
 its handler was called. On the free-threaded build that wait is always
@@ -551,7 +551,7 @@ worker and 1,421 for 4:
 
 With the GIL, a thread that computes holds up the event loop of its
 worker, so the events of open streams go out late. [WSGI vs
-ASGI](wsgi-vs-asgi.md#cpu-views-beside-long-lived-streams-measured)
+ASGI](wsgi-and-asgi.md#cpu-views-beside-long-lived-streams-measured)
 measures this, and finds that only a worker group for the streams keeps
 them on time. The same measurement was made on each build: 2,000 open
 event streams, each sent one event a second, beside the views of uneven
@@ -560,7 +560,7 @@ cost.
 The figure is the 99th percentile of how late an event reached the
 client, so one event in a hundred was later than this:
 
-```{image} images/performance/free-stream-lateness.svg
+```{image} ../images/performance/free-stream-lateness.svg
 :alt: 99th percentile of how late events reached 2,000 open streams, for four arrangements, with no load and at 50, 75 and 90 percent load, with the GIL and free-threaded
 :width: 100%
 ```
@@ -613,7 +613,7 @@ match for Granian on the free-threaded build. The requests are those of
 uneven cost, sent at half and three quarters of what Muru's WSGI workers
 with the GIL could serve:
 
-```{image} images/performance/free-servers-p90.svg
+```{image} ../images/performance/free-servers-p90.svg
 :alt: 90th percentile response time at 50 and 75 percent load when 2 requests in 100 are slow, for Muru and Granian, with the GIL and free-threaded
 :width: 100%
 ```
@@ -661,9 +661,9 @@ the servers and the machine, and not the application:
 
 - **Muru's figures here say how many cores there were.** It used 5 or more
   of the 6 in nearly every case. [Adding
-  workers](performance.md#adding-workers) explains that, and why Granian's
+  workers](throughput.md#adding-workers) explains that, and why Granian's
   peak is higher, and [When that cost
-  matters](performance.md#when-that-cost-matters) says when it does.
+  matters](throughput.md#when-that-cost-matters) says when it does.
 
 - **The ASGI peaks were lower on the free-threaded build,** Muru's by a
   third and Granian's by a fifth. On Muru a request cost its worker almost
@@ -711,7 +711,7 @@ day.
 | Streams or WebSockets beside views that compute | free-threaded, or with the GIL and a worker group for the streams | `handoff = "asgi"` |
 | ASGI with synchronous views that compute | free-threaded | 2 `processes`, and `sync_threads` for the cores |
 | ASGI handlers that compute on the loop | either | more `processes` |
-| Packages with no free-threaded build, or that turn the GIL on | with the GIL | as [WSGI vs ASGI](wsgi-vs-asgi.md#choosing) says |
+| Packages with no free-threaded build, or that turn the GIL on | with the GIL | as [WSGI vs ASGI](wsgi-and-asgi.md#choosing) says |
 
 When in doubt, stay with the build that has the GIL. For the Django page
 it served more requests in less memory, and packages need no special
@@ -740,7 +740,7 @@ threads = 8
 
 or with `--python 3.15t` on the command line. A version without the `t`
 always means the build with the GIL.
-[Interpreters and environments](howto/interpreters.md) says how the
+[Interpreters and environments](../howto/interpreters.md) says how the
 interpreter is found and the environment built.
 
 Set `threads` as well. It is 4 unless set, on either build, and a worker
@@ -776,14 +776,14 @@ served stop rising.
 ### Comparing the two builds
 
 Serve the same code on both, as two releases, and send part of the
-traffic to each. [Rollouts](howto/rollouts.md) describes how, and the
+traffic to each. [Rollouts](../howto/rollouts.md) describes how, and the
 response times, errors and memory of each release can then be compared
 on your own requests.
 
 ## Where the figures come from
 
 The figures on this page are from the same machine as those of
-[Performance](performance.md#where-the-figures-come-from): Linux on 8
+[Performance](throughput.md#where-the-figures-come-from): Linux on 8
 cores alike, with the servers on 6 of them and the load generators on the
 other 2. Muru was version 0.1.0a50 under the daemon, and Granian was
 2.8.10. Both builds of Python were 3.15.3, with the same versions of every

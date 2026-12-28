@@ -51,7 +51,7 @@ Muru and developing with it, and 1.0.0 the first for production. The
 - **WSGI and ASGI together.** One application can mount both, side by
   side in the same workers, and hand a request from one to the other in
   code, which is how a WSGI application takes WebSockets.
-  [WSGI vs ASGI](wsgi-vs-asgi.md) says which suits which application.
+  [WSGI vs ASGI](performance/wsgi-and-asgi.md) says which suits which application.
 
 - **Made to work with AI coding agents.** `muructl mcp serve` gives an
   agent Muru's operations as tools over the Model Context Protocol, so in
@@ -61,9 +61,9 @@ Muru and developing with it, and 1.0.0 the first for production. The
   command that reports something prints JSON for agents that work
   through a shell.
 
-Comparing Muru with other servers? [Performance](performance.md) says what
+Comparing Muru with other servers? [Performance](performance/throughput.md) says what
 server benchmarks measure, what Muru costs a request and how to measure a
-server with your own application. [Load balancing](load-balancing.md)
+server with your own application. [Load balancing](performance/load-balancing.md)
 measures how each server shares requests among its workers. Neither ranks
 the servers: they show where each design meets its limits, and what to look
 for in your own application.
@@ -96,8 +96,8 @@ builds of 3.14 and 3.15.
   and goes on to processes, preload, configuration, releases, scaling
   and the worker protocol.
 
-- [Performance](performance.md), [Load balancing](load-balancing.md), [WSGI
-  vs ASGI](wsgi-vs-asgi.md) and [Free threading](free-threading.md) help
+- [Performance](performance/throughput.md), [Load balancing](performance/load-balancing.md), [WSGI
+  vs ASGI](performance/wsgi-and-asgi.md) and [Free threading](performance/free-threading.md) help
   with early choices: which server, how many workers, which interface, and
   which build of Python.
 
@@ -129,10 +129,10 @@ Muru is developed with extensive use of AI coding agents;
 
 learning-path
 how-it-works/index
-performance
-load-balancing
-wsgi-vs-asgi
-free-threading
+performance/throughput
+performance/load-balancing
+performance/wsgi-and-asgi
+performance/free-threading
 tutorials/index
 howto/index
 reference/index

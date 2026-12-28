@@ -104,7 +104,7 @@ deploy does.
 uvloop takes a roughly fixed amount of CPU time off each request, whatever
 the application does with it. So the gain is large for a handler that does
 little but wait, and small for one that computes for a few milliseconds.
-[Asyncio or uvloop](../wsgi-vs-asgi.md#asyncio-or-uvloop) has some
+[Asyncio or uvloop](../performance/wsgi-and-asgi.md#asyncio-or-uvloop) has some
 figures. Measure with your own application before you settle on it.
 
 `muructl debug inspect` shows the loop each worker runs on. With `asyncio`

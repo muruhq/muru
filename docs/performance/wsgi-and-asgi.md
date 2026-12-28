@@ -14,7 +14,7 @@ is built, and the same server can do well with another kind.
 
 Most were taken below what the servers could answer. Where a table gives a
 peak, the peak belongs to the machine as much as to the server, as
-[Performance](performance.md#adding-workers) shows.
+[Performance](throughput.md#adding-workers) shows.
 
 ## The difference in brief
 
@@ -32,7 +32,7 @@ cannot run yet waits inside the worker it was given to.
 
 So the two differ in two ways: in how many requests a worker takes on,
 and in where the rest wait.
-[Process models, threads and the GIL](how-it-works/process-models.md)
+[Process models, threads and the GIL](../how-it-works/process-models.md)
 describes how each runs.
 
 That decides what each runs out of first:
@@ -81,7 +81,7 @@ threading](free-threading.md) measures how far that is.
 
 Each model fails in its own way when the application does not fit it.
 Muru times every request through
-[phases](howto/metrics.md#where-a-requests-time-goes), and each
+[phases](../howto/metrics.md#where-a-requests-time-goes), and each
 failure leaves its mark in a different one.
 
 ### ASGI with handlers that compute
@@ -99,7 +99,7 @@ another worker frees up first.
 It shows as the `loop` phase and the loop's lag rising while `queue`
 stays near zero. `muructl scale status` names it as "CPU bound on the
 event loop, with requests waiting on it".
-[Requests waiting on the event loop](howto/scaling.md#requests-waiting-on-the-event-loop)
+[Requests waiting on the event loop](../howto/scaling.md#requests-waiting-on-the-event-loop)
 describes the signals.
 
 If some requests compute for more than a few milliseconds, do not run
@@ -242,7 +242,7 @@ itself, a connection stays with the process that accepted it, and the
 requests on it go to that process however busy its pool is. What
 matters then is how evenly the connections are shared out.
 
-```{image} images/performance/sync-pool-p90.svg
+```{image} ../images/performance/sync-pool-p90.svg
 :alt: 90th percentile response time for a blocking handler on a pool of threads, for Muru WSGI, Muru ASGI, Muru ASGI with concurrency 8, gunicorn, uvicorn, Granian WSGI and Granian ASGI at 50, 75 and 90 percent load
 :width: 100%
 ```
@@ -360,7 +360,7 @@ its own, as Granian does, its 90th percentile was 25 ms instead of 209 ms.
 In Muru's metrics, a full pool shows as
 `muru_worker_sync_threads_busy` equal to `muru_worker_sync_threads`
 while `queue` stays near zero.
-[ASGI applications](howto/asgi.md#one-event-loop-per-worker) lists
+[ASGI applications](../howto/asgi.md#one-event-loop-per-worker) lists
 which code runs on which threads.
 
 ### Where the waiting is, compared
@@ -423,7 +423,7 @@ queue is shared by all the workers, so a request waiting there goes to
 whichever worker is free first. A request waiting on a worker's loop
 stays with that worker, however soon another is free.
 
-The [autoscaler](howto/scaling.md#scaling-an-asgi-group) sees both. It
+The [autoscaler](../howto/scaling.md#scaling-an-asgi-group) sees both. It
 counts an ASGI worker as in use by the share of a core it uses as well as
 by the requests it holds, and its `wait_p95` limit covers the wait on the
 loop as well as the wait in the edge's queue. Adding processes makes it
@@ -450,7 +450,7 @@ places than that, the worker cannot serve all the requests sent to it,
 however idle its CPU is, because a request that is awaiting still holds
 its place.
 
-```{image} images/performance/concurrency-served.svg
+```{image} ../images/performance/concurrency-served.svg
 :alt: Share of the requests sent that were served at 90 percent of capacity, by each worker's concurrency from 8 to 1000, for a view that awaits 50 ms and computes for 1 ms
 :width: 100%
 ```
@@ -537,7 +537,7 @@ What the measurement shows:
   whole wait was on the loops. A request waiting there is not moved to
   another worker that frees up first. At 128 and 256, most of the wait
   was in the edge's queue. The
-  [autoscaler](howto/scaling.md#the-wait-limit) reads both waits.
+  [autoscaler](../howto/scaling.md#the-wait-limit) reads both waits.
 
 So a `concurrency` that is too low does real harm, and one that is too
 high matters only when the workers are overloaded. Set it to at least
@@ -558,8 +558,8 @@ requests then wait at the edge until `queue_timeout`, and are answered
 shows it happening. An application with long-lived connections either
 raises `concurrency` by the number of connections it holds, or keeps
 the connections apart from its other requests: handed off from WSGI, on
-an ASGI [mount](howto/mounts.md) with a `concurrency` of its own, or in
-a [worker group](howto/worker-groups.md).
+an ASGI [mount](../howto/mounts.md) with a `concurrency` of its own, or in
+a [worker group](../howto/worker-groups.md).
 
 How many connections a worker can hold is set by memory, open files
 and CPU, not by the event loop. To find out how far that goes, 4 worker
@@ -595,7 +595,7 @@ What the measurement shows:
   same 40,000 streams used a third of a core.
 
 - **The first limit Muru itself sets is the edge's
-  [`max_connections`](reference/configuration/daemon.md),** 65,536
+  [`max_connections`](../reference/configuration/daemon.md),** 65,536
   open connections on a listener unless set. Asked to hold 80,000
   streams, the edge held 65,536 and answered the rest 503.
 
@@ -604,8 +604,8 @@ What the measurement shows:
   limit of 1,024 open files, which at two open files a stream is about
   500 streams for the edge. Muru raises its soft limit to the hard
   limit when it starts, so it is the hard limit that counts (see
-  [open files](howto/connections.md#open-files)). The packaged
-  [systemd units](howto/systemd.md) set `LimitNOFILE=1048576`.
+  [open files](../howto/connections.md#open-files)). The packaged
+  [systemd units](../howto/systemd.md) set `LimitNOFILE=1048576`.
 
 So a worker that holds long-lived connections can take a `concurrency`
 in the thousands or tens of thousands. What to size it by is the
@@ -642,7 +642,7 @@ one worker process sent as many as it could answer over 64 connections:
 - **With more workers the machine has its say.** With 4 on 5 cores, Muru's
   two interfaces were level, and Granian answered a third more requests
   under WSGI than under ASGI. [Adding
-  workers](performance.md#adding-workers) shows what each server had run
+  workers](throughput.md#adding-workers) shows what each server had run
   into by then.
 
 For a handler that computes, the difference is gone: the table
@@ -651,7 +651,7 @@ workers serving much the same number of requests a second.
 
 The cost of an ASGI request with no application rarely decides
 anything, for the reason
-[Performance](performance.md#when-that-cost-matters)
+[Performance](throughput.md#when-that-cost-matters)
 gives: it is hundredths of a millisecond, beside a handler's
 milliseconds.
 
@@ -674,7 +674,7 @@ uvloop itself. Add uvloop to the project's dependencies, and set:
 loop = "uvloop"
 ```
 
-[Running on uvloop](howto/asgi.md#running-on-uvloop) has the details.
+[Running on uvloop](../howto/asgi.md#running-on-uvloop) has the details.
 
 The table compares the two on Muru, for three handlers:
 
@@ -730,7 +730,7 @@ the loop.
 
 Use it for a mostly synchronous application that needs WebSockets,
 streaming or a few async views.
-[Handing requests between WSGI and ASGI](howto/handoff.md) is the
+[Handing requests between WSGI and ASGI](../howto/handoff.md) is the
 guide.
 
 ### Mounts: by path, at the edge
@@ -740,7 +740,7 @@ different paths. The edge decides by the path which a request is for,
 and counts it against that side's `threads` or `concurrency`.
 
 Use it when the two parts are separate applications, or separate
-enough to have their own paths. [Mounts](howto/mounts.md) is the
+enough to have their own paths. [Mounts](../howto/mounts.md) is the
 guide.
 
 ### Worker groups: processes of their own
@@ -751,7 +751,7 @@ can run in single-threaded processes while the rest share threaded
 ones.
 
 Use it when a part of the application needs different numbers, or must
-not hold the rest back. [Worker groups](howto/worker-groups.md) is the
+not hold the rest back. [Worker groups](../howto/worker-groups.md) is the
 guide.
 
 ### `sync_threads`: synchronous code under ASGI
@@ -761,13 +761,13 @@ on the `sync_threads` pool. Size the pool as `threads` would be sized
 for the same views. Where nearly every request runs on the pool, a
 `concurrency` near its size keeps a worker from holding more than it
 can run, and the rest wait in the edge's queue, where the wait is seen
-and the [autoscaler](howto/scaling.md) reads it. The same `concurrency`
+and the [autoscaler](../howto/scaling.md) reads it. The same `concurrency`
 counts the application's long-lived connections, so one that holds
 them keeps them apart from the pool's views, as the next section
 measures.
 
 Use it for an ASGI application with a small synchronous part.
-[ASGI applications](howto/asgi.md#one-event-loop-per-worker) is the
+[ASGI applications](../howto/asgi.md#one-event-loop-per-worker) is the
 guide.
 
 ### CPU views beside long-lived streams, measured
@@ -827,7 +827,7 @@ percentile of how long after that time it reached the client: one event
 in a hundred arrived later than this. "No load" is the streams alone,
 with no views sent. These too are the middle one of three starts.
 
-```{image} images/performance/mixed-stream-lateness.svg
+```{image} ../images/performance/mixed-stream-lateness.svg
 :alt: 99th percentile of how late events reached 2,000 open streams, for the five arrangements, with no CPU load and at 50, 75 and 90 percent
 :width: 100%
 ```
@@ -917,7 +917,7 @@ What the measurement shows:
   `concurrency`.** The streams it hands to the loop do not take the
   views' places. A request handed to the loop goes ahead even when the
   loop's places are full, as
-  [How handoffs are counted](howto/handoff.md#how-handoffs-are-counted)
+  [How handoffs are counted](../howto/handoff.md#how-handoffs-are-counted)
   says, so the streams past `concurrency` neither failed nor held up
   the views.
 
@@ -966,15 +966,15 @@ signs Muru gives are in the last column:
 | Async framework, mostly synchronous views | ASGI | `sync_threads` sized as `threads` would be, and `concurrency` near it unless it holds long-lived connections |
 
 Whichever is chosen, the request phases say whether it fits.
-[Reading the phases](howto/metrics.md#reading-the-phases) lists what a
+[Reading the phases](../howto/metrics.md#reading-the-phases) lists what a
 high value in each means, and the
-[scaling guide](howto/scaling.md#watching-and-overriding) lists the
+[scaling guide](../howto/scaling.md#watching-and-overriding) lists the
 diagnoses Muru gives a worker group.
 
 ## Where the figures come from
 
 The figures on this page are from the same machine and method as those
-of [Performance](performance.md#where-the-figures-come-from): Linux on 8
+of [Performance](throughput.md#where-the-figures-come-from): Linux on 8
 cores, the servers on 6 of them and the load generators on 2, with Muru
 0.1.0a50 under the daemon, gunicorn 27.0.1, uvicorn 0.56.0 with httptools,
 and Granian 2.8.10 on CPython 3.15.3. The 14 byte responses, the peaks of

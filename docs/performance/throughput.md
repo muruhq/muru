@@ -22,7 +22,7 @@ keep in mind:
   proxy what others do themselves, so the arrangement to compare is the
   one you would deploy.
 
-[Load balancing](load-balancing.md), [WSGI vs ASGI](wsgi-vs-asgi.md) and
+[Load balancing](load-balancing.md), [WSGI vs ASGI](wsgi-and-asgi.md) and
 [Free threading](free-threading.md) look in the same way at how requests are
 shared among workers, at the two interfaces, and at Python without the GIL.
 
@@ -101,7 +101,7 @@ How each server was run, here and in the rest of the page:
 
 Every ASGI server was told to use uvloop, so that they are compared alike.
 Muru runs on asyncio unless told otherwise. [Asyncio or
-uvloop](wsgi-vs-asgi.md#asyncio-or-uvloop) says how to choose, and how much
+uvloop](wsgi-and-asgi.md#asyncio-or-uvloop) says how to choose, and how much
 it changes.
 
 ## Adding workers
@@ -110,7 +110,7 @@ A second worker can only help if there is CPU left for it to use. The chart
 shows the cores each server used at its peak with 1 to 4 workers, against
 the 5 there were, and what that did to the requests it answered:
 
-```{image} images/performance/workers-cores.svg
+```{image} ../images/performance/workers-cores.svg
 :alt: Cores used of the 5 available, and requests a second compared with one worker, for six servers with 1, 2, 3 and 4 worker processes answering a 14 byte response
 :width: 100%
 ```
@@ -152,7 +152,7 @@ To take the workers out of the question, each server was then kept at 4 of
 them and given 3, 4, 5 and 6 cores. A bar shows how a server grew from what
 it did on 3 cores, and its label the requests a second it answered:
 
-```{image} images/performance/cores-peak.svg
+```{image} ../images/performance/cores-peak.svg
 :alt: Peak requests a second from 4 workers on 3, 4, 5 and 6 cores compared with 3 cores, for six servers, for a 14 byte response and for a handler that computes for 5 ms
 :width: 100%
 ```
@@ -228,7 +228,7 @@ A request to Muru goes through two processes. The edge accepts the
 connection, reads the request and chooses a worker, and sends the
 request to it over a Unix socket. The worker calls the application and
 sends the response back the same way.
-[The worker protocol](how-it-works/worker-protocol.md#what-the-hop-costs)
+[The worker protocol](../how-it-works/worker-protocol.md#what-the-hop-costs)
 describes the hop.
 
 ### What the second process is for
@@ -243,11 +243,11 @@ resilience. The edge does much of that work inside Muru:
 | --- | --- | --- |
 | Holding clients' connections, slow ones included, away from the workers | the edge | the proxy |
 | TLS | the edge | the proxy, or the server where it can |
-| [Static files](howto/static-files.md) and [compression](howto/compression.md), without Python | the edge | the proxy, mostly |
-| Virtual hosts, redirects and [rewrites](howto/rewrite-rules.md) | the edge | the proxy |
+| [Static files](../howto/static-files.md) and [compression](../howto/compression.md), without Python | the edge | the proxy, mostly |
+| Virtual hosts, redirects and [rewrites](../howto/rewrite-rules.md) | the edge | the proxy |
 | Giving each request to the worker with the fewest | the edge | nothing: the proxy sees one server, and [cannot choose among its processes](load-balancing.md#behind-nginx) |
 | Holding requests in one queue until a worker is free | the edge | nothing: they wait in the process that has their connection |
-| [Moving traffic between releases](how-it-works/releases-and-traffic.md) that run side by side | the edge | the proxy, with other tools to drive it |
+| [Moving traffic between releases](../how-it-works/releases-and-traffic.md) that run side by side | the edge | the proxy, with other tools to drive it |
 | Timing each phase of a request | the edge and the worker | split between the logs of two programs |
 
 So a fair comparison puts a proxy in front of the servers that would have
@@ -320,7 +320,7 @@ from waiting.
 
 Muru reports this cost for every request it serves. The `edge`,
 `transit`, `prepare` and `return` phases of
-[`muru_request_phase_seconds`](howto/metrics.md#where-a-requests-time-goes)
+[`muru_request_phase_seconds`](../howto/metrics.md#where-a-requests-time-goes)
 are Muru's own time, apart from the waits and from the application.
 
 ### What a request costs as the load grows
@@ -333,7 +333,7 @@ waking them costs CPU as well as time.
 The same 14 byte response was requested 300, 1,000, 3,000 and 10,000
 times a second, over 64 connections:
 
-```{image} images/performance/rates-cpu.svg
+```{image} ../images/performance/rates-cpu.svg
 :alt: CPU time for a 14 byte response at 300, 1,000, 3,000 and 10,000 requests a second and at peak, for each server
 :width: 100%
 ```
@@ -373,12 +373,12 @@ The cost at the peak promises too much.
 `muructl run` is the development command, and it is made for
 development alone. It does a good deal of work to help while an
 application is written: it reloads the application when its code
-changes, puts the [toolbar](howto/toolbar.md) into HTML pages, writes
+changes, puts the [toolbar](../howto/toolbar.md) into HTML pages, writes
 each request to the terminal, and can trace requests and report what
 each load of the application imports. Each of these can be turned off.
 
 One cannot. A development run keeps a record of every request it serves,
-which is what the [dashboard's](howto/dashboard.md) request pages, the
+which is what the [dashboard's](../howto/dashboard.md) request pages, the
 toolbar and `muructl debug request` show. For each request, the edge
 copies the request's headers into the record with secret values masked,
 notes where the request was routed and how long each part took, keeps
@@ -448,7 +448,7 @@ in front of every server, Muru's edge included, arranged four ways:
 nginx 1.28 ran 6 worker processes on the servers' cores, and its CPU is
 counted with the server's. gunicorn listened with `--bind unix:PATH`,
 uvicorn and Granian with `--uds PATH`, and Muru's daemon on a
-[Unix socket listener](howto/behind-a-proxy.md#a-proxy-on-a-unix-socket).
+[Unix socket listener](../howto/behind-a-proxy.md#a-proxy-on-a-unix-socket).
 
 ### Hello world behind nginx
 
@@ -465,7 +465,7 @@ where the load generator needed the sixth. So a peak behind nginx is
 flattered a little against one without it, and the CPU for each request is
 the fairer comparison.
 
-```{image} images/performance/proxy-peak.svg
+```{image} ../images/performance/proxy-peak.svg
 :alt: Peak requests a second for a 14 byte response, for each server with no proxy and behind nginx in four arrangements
 :width: 100%
 ```
@@ -561,7 +561,7 @@ on a connection of its own, so each TLS request carries a whole
 handshake. The chart and table give the CPU the server used for each
 request, nginx's included:
 
-```{image} images/performance/tls-cpu.svg
+```{image} ../images/performance/tls-cpu.svg
 :alt: CPU time for a 14 byte request on a connection of its own, for each server without and with TLS, with no proxy and behind nginx
 :width: 100%
 ```
@@ -588,7 +588,7 @@ from that setup and end at two ways a site is really deployed: the
 server doing its own TLS, and nginx doing it in front. From the second
 row down, every request came on a new connection:
 
-```{image} images/performance/tls-peak.svg
+```{image} ../images/performance/tls-peak.svg
 :alt: Peak requests a second for a 14 byte response for each server, from no TLS with connections kept open to TLS at the server and TLS at nginx with a new connection for each request
 :width: 100%
 ```
@@ -710,7 +710,7 @@ handler that returns at once it is two fifths of the response time. Added
 to a handler that takes a millisecond it is about 8%, to one that takes
 5 ms about 2.5%, and to one that takes 20 ms under 1%.
 
-```{image} images/performance/muru-share.svg
+```{image} ../images/performance/muru-share.svg
 :alt: Muru's own time as a percentage of the response time, by the handler's CPU time, for WSGI and ASGI at 50 percent of capacity
 :width: 80%
 ```
@@ -823,8 +823,8 @@ request that has waited too long is answered or left to hang, and
 whether the server recovers as soon as the load falls.
 
 Muru answers a request 503 when it has waited for a worker longer than
-its [queue timeout](howto/timeouts.md), and counts those answers in the
-[metrics](howto/metrics.md).
+its [queue timeout](../howto/timeouts.md), and counts those answers in the
+[metrics](../howto/metrics.md).
 
 ### Slow clients and large bodies
 
@@ -835,7 +835,7 @@ what holds a worker while a request body arrives or a response drains.
 
 Muru's edge reads the request head before a worker is involved, and
 holds what it can of a response for the client.
-[The client's part](howto/metrics.md#the-clients-part) says how each
+[The client's part](../howto/metrics.md#the-clients-part) says how each
 is measured.
 
 ### Deploying
@@ -846,7 +846,7 @@ seconds.
 
 In Muru a new release starts beside the running one and takes traffic
 when it is ready, and the old one finishes the requests it has.
-[Releases and traffic](how-it-works/releases-and-traffic.md) describes
+[Releases and traffic](../how-it-works/releases-and-traffic.md) describes
 it.
 
 ### Crashes, memory and recycling
@@ -855,8 +855,8 @@ Workers crash, and grow in memory over days. Look for what happens to
 the requests in a worker that dies, how a worker that has grown is
 replaced, and whether capacity dips while it is.
 
-The guides to [memory](howto/memory.md) and
-[recycling](howto/recycling.md) say what Muru does.
+The guides to [memory](../howto/memory.md) and
+[recycling](../howto/recycling.md) say what Muru does.
 
 ### Seeing where the time went
 
@@ -865,10 +865,10 @@ worked, and where. Look for what the server reports for each request
 besides its total time.
 
 Muru times each request through its phases, in the
-[metrics](howto/metrics.md#where-a-requests-time-goes), the
-[access log](howto/logging.md) and the
-[toolbar](howto/toolbar.md), and gives each worker group a
-[diagnosis](howto/scaling.md#watching-and-overriding) of what holds it
+[metrics](../howto/metrics.md#where-a-requests-time-goes), the
+[access log](../howto/logging.md) and the
+[toolbar](../howto/toolbar.md), and gives each worker group a
+[diagnosis](../howto/scaling.md#watching-and-overriding) of what holds it
 back.
 
 ## What to look for
@@ -883,8 +883,8 @@ looked for in your own application:
 | The peak falls by a third or more behind a proxy | the proxy costs more CPU than the server does | [Granian](#hello-world-behind-nginx) | measure with the proxy, over a Unix socket and with connections kept open |
 | Fast requests are sometimes slow, with CPU to spare | they wait in a busy worker while another is free | servers [whose processes accept connections](load-balancing.md#where-the-requests-went) | send 2 slow requests in 100 and read the 90th percentile |
 | It gets worse behind a proxy, or with connections kept open | the proxy's connections stay with some of the processes | [the same servers](load-balancing.md#behind-nginx) | compare visits that come and go with connections kept open |
-| Every request on a worker stalls at once | a handler computes on the event loop | [ASGI servers](wsgi-vs-asgi.md#asgi-with-handlers-that-compute) | look for requests that take as long as the slowest handler |
-| Requests wait with the CPU idle | every thread, or every place on the loop, is taken by one that waits | [WSGI with few threads](wsgi-vs-asgi.md#wsgi-with-requests-that-wait), and [ASGI with a low limit](wsgi-vs-asgi.md#enough-places-for-the-requests-in-flight) | raise the threads or the concurrency and measure again |
+| Every request on a worker stalls at once | a handler computes on the event loop | [ASGI servers](wsgi-and-asgi.md#asgi-with-handlers-that-compute) | look for requests that take as long as the slowest handler |
+| Requests wait with the CPU idle | every thread, or every place on the loop, is taken by one that waits | [WSGI with few threads](wsgi-and-asgi.md#wsgi-with-requests-that-wait), and [ASGI with a low limit](wsgi-and-asgi.md#enough-places-for-the-requests-in-flight) | raise the threads or the concurrency and measure again |
 | New connections are slow over HTTPS | full handshakes, or TLS done in the worker | [servers that do TLS in Python's process](#what-tls-adds) | measure with new connections, and count the sessions resumed |
 | More threads do not help without the GIL | threads share a lock or the same objects | [free-threaded builds](free-threading.md#threads-that-share-objects) | compare 1, 2 and 4 threads in one process |
 
@@ -959,9 +959,9 @@ any published figure, this page's included.
 With Muru, read the request phases for each run as well as the totals.
 `queue` rising says the workers were all busy, `gil` and `loop` say
 requests waited inside a worker, and `handler` is the application's own
-time. [Reading the phases](howto/metrics.md#reading-the-phases) lists
+time. [Reading the phases](../howto/metrics.md#reading-the-phases) lists
 what each means and what to change, and the
-[scaling guide](howto/scaling.md) covers the settings.
+[scaling guide](../howto/scaling.md) covers the settings.
 
 ## Where the figures come from
 

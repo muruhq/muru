@@ -15,7 +15,7 @@ traffic and badly with other traffic, and the measurements are there to
 show you which is which, so that you can tell which kind you have.
 
 These figures depend less on the machine than a
-[peak](performance.md#adding-workers) does. Each server had 4 worker
+[peak](throughput.md#adding-workers) does. Each server had 4 worker
 processes and 6 cores, and was sent at most three quarters of what the
 slowest server of its kind could answer. No server used more than 3.7 of
 the 6 cores at those rates, so a request that waited was waiting for a busy
@@ -45,10 +45,10 @@ Two differences follow from the table:
 
 | How the worker is chosen | What it does well | Where it runs into trouble |
 | --- | --- | --- |
-| One queue in front of the workers: Muru | shares requests by how many each worker has, whatever the connections do | every request [costs a second process some CPU](performance.md#what-muru-costs-a-request), and the count does not say that one of a worker's requests is a slow one |
+| One queue in front of the workers: Muru | shares requests by how many each worker has, whatever the connections do | every request [costs a second process some CPU](throughput.md#what-muru-costs-a-request), and the count does not say that one of a worker's requests is a slow one |
 | One listening socket that the processes share: gunicorn, uvicorn | a process that is busy computing leaves new connections to the others | a process whose requests wait goes on accepting, and [connections kept open](#connections-kept-open) stay where they are |
 | A listening socket for each process: Granian over TCP | every process gets the same number of connections | a connection goes to a process [whether or not it is busy](#where-the-requests-went) |
-| One socket shared by processes that hold many connections: Granian over a Unix socket | it is the cheapest way to [connect a proxy](performance.md#behind-a-proxy) | the process already at work [takes most of the connections](#where-the-requests-went-behind-nginx) |
+| One socket shared by processes that hold many connections: Granian over a Unix socket | it is the cheapest way to [connect a proxy](throughput.md#behind-a-proxy) | the process already at work [takes most of the connections](#where-the-requests-went-behind-nginx) |
 
 The rest of the page measures these one at a time.
 
@@ -71,7 +71,7 @@ were slow. Two handlers were measured:
   waits for the rest, as a view that queries a database does. A slow one
   takes 500 ms and computes for 50 ms of them.
 
-```{image} images/performance/sharing.svg
+```{image} ../images/performance/sharing.svg
 :alt: Share of requests given to a worker when another had fewer in progress, for six servers with nothing in front and behind nginx, for a handler that computes and one that waits, at 50 and 75 percent load
 :width: 100%
 ```
@@ -192,7 +192,7 @@ requests themselves, which take over 51 ms however a server handles them.
 The median and the 90th percentile are made of fast requests, so they show
 whether a fast request was held up behind a slow one:
 
-```{image} images/performance/uneven-p90.svg
+```{image} ../images/performance/uneven-p90.svg
 :alt: 90th percentile response time with 2 requests in 100 slow, for Muru, gunicorn and Granian serving WSGI and Muru, uvicorn and Granian serving ASGI, at 50 and 75 percent load
 :width: 100%
 ```
@@ -218,7 +218,7 @@ whether a fast request was held up behind a slow one:
   threads takes turns between a slow request and a fast one, so the fast
   one waits a few milliseconds. An event loop finishes the slow one first.
   [ASGI with handlers that
-  compute](wsgi-vs-asgi.md#asgi-with-handlers-that-compute) says what to
+  compute](wsgi-and-asgi.md#asgi-with-handlers-that-compute) says what to
   do about it.
 
 - **Granian's requests waited most.** A connection goes to a process
@@ -257,7 +257,7 @@ The chart and table show by how much. Each server was sent the same
 requests at the same rate twice: as visits of two requests, and over 256
 connections kept open for the whole run:
 
-```{image} images/performance/connections-p90.svg
+```{image} ../images/performance/connections-p90.svg
 :alt: 90th percentile response time with 2 requests in 100 slow at 75 percent load, for each server, sent as visits of two requests and over 256 connections kept open
 :width: 100%
 ```
@@ -325,7 +325,7 @@ visitors leave open, not only for the requests in progress.
 Behind nginx, a server sees nginx's connections and not the visitors'. So
 what matters is how nginx connects to the server: over a Unix socket or
 TCP, and whether it keeps a pool of connections open or opens one for each
-request. [Behind a proxy](performance.md#behind-a-proxy) lists the four
+request. [Behind a proxy](throughput.md#behind-a-proxy) lists the four
 arrangements, and what each costs a request.
 
 ### Where the requests went behind nginx
@@ -375,7 +375,7 @@ cost](#requests-of-uneven-cost), as the same visits at the same rates, in
 each arrangement. A fast request takes about 1.3 ms with nothing in its
 way:
 
-```{image} images/performance/proxy-uneven-p90.svg
+```{image} ../images/performance/proxy-uneven-p90.svg
 :alt: 90th percentile response time with 2 requests in 100 slow at 50 percent load, for each server with no proxy and behind nginx in four arrangements
 :width: 100%
 ```
@@ -405,7 +405,7 @@ way:
 
 - **A pool of connections therefore costs these servers something as well
   as saving something.** It [lowers the cost of each
-  request](performance.md#hello-world-behind-nginx), and shares requests
+  request](throughput.md#hello-world-behind-nginx), and shares requests
   less well when their costs differ.
 
 - **Granian did best over TCP with a pool of connections.** Its WSGI
@@ -425,8 +425,8 @@ Each of these can be looked for in your own application, on any server:
 | A benchmark finds long waits that visitors do not report, or the other way round | the load generator keeps its connections open, and visitors do not | run once with connections kept open and once with a new one for each request |
 | Response times got worse behind nginx, with no more traffic | nginx's connections stay with some of the processes | compare a pool of connections with one for each request, and a Unix socket with TCP |
 | New visitors wait for seconds, with little CPU in use | connections left idle have taken every place a process has | count the open connections against the server's limit, and look at `Recv-Q` for its port in `ss -ltn`, the connections waiting to be accepted |
-| Fast requests wait on an ASGI server however well they are shared | a slow request holds the worker's event loop | see [ASGI with handlers that compute](wsgi-vs-asgi.md#asgi-with-handlers-that-compute) |
-| On Muru, `queue` rises in the [request phases](howto/metrics.md#reading-the-phases) | every worker is full, so there is no free one to choose | add workers, if there are cores for them, or make the slow requests cheaper |
+| Fast requests wait on an ASGI server however well they are shared | a slow request holds the worker's event loop | see [ASGI with handlers that compute](wsgi-and-asgi.md#asgi-with-handlers-that-compute) |
+| On Muru, `queue` rises in the [request phases](../howto/metrics.md#reading-the-phases) | every worker is full, so there is no free one to choose | add workers, if there are cores for them, or make the slow requests cheaper |
 
 ## Choosing
 
@@ -434,8 +434,8 @@ Each of these can be looked for in your own application, on any server:
   enough, and this page need not decide anything.
 
 - **If you are choosing how many workers to run,** see [Adding
-  workers](performance.md#adding-workers) for what limits them, and
-  [Scaling](howto/scaling.md) for how to set the number.
+  workers](throughput.md#adding-workers) for what limits them, and
+  [Scaling](../howto/scaling.md) for how to set the number.
 
 - **If some requests take far longer than the rest,** prefer a server that
   chooses a worker for each request, as Muru does, or run well below
@@ -447,7 +447,7 @@ Each of these can be looked for in your own application, on any server:
   makes a full process stop accepting. For a handler that blocks for 20 ms
   on 8 threads, at three quarters load, setting it to 16 brought gunicorn's
   90th percentile from 1,719 ms to 34 ms. Muru's was 20 ms. [ASGI with
-  synchronous code](wsgi-vs-asgi.md#asgi-with-synchronous-code) has the
+  synchronous code](wsgi-and-asgi.md#asgi-with-synchronous-code) has the
   rest of that measurement.
 
 - **If gunicorn or uvicorn is behind nginx and costs differ,** compare a
@@ -458,13 +458,13 @@ Each of these can be looked for in your own application, on any server:
   connections that visitors leave open.
 
 - **Give slow requests workers of their own** where the path says which
-  they are. In Muru that is a [worker group](howto/worker-groups.md), and it
+  they are. In Muru that is a [worker group](../howto/worker-groups.md), and it
   keeps slow requests away from fast ones whatever the load.
 
 ## Where the figures come from
 
 The figures on this page are from the same machine, servers and method as
-those of [Performance](performance.md#where-the-figures-come-from). Every
+those of [Performance](throughput.md#where-the-figures-come-from). Every
 ASGI server ran on uvloop.
 
 The response times are from requests sent as visits, except where a table

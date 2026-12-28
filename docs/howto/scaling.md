@@ -146,7 +146,7 @@ the same share free at any size.
 A group that holds thousands of idle connections may not need more
 workers, only more slots: raise `concurrency` for it. [Long-lived
 connections and their
-places](../wsgi-vs-asgi.md#long-lived-connections-and-their-places) says
+places](../performance/wsgi-and-asgi.md#long-lived-connections-and-their-places) says
 what each costs.
 
 The CPU is that of the whole worker process. On a free-threaded
@@ -760,7 +760,7 @@ group](#scaling-an-asgi-group) describes.
 
 More processes make the waits rarer. To end them, keep the requests that
 compute off the event loop that serves the rest: [ASGI with handlers that
-compute](../wsgi-vs-asgi.md#asgi-with-handlers-that-compute) gives the
+compute](../performance/wsgi-and-asgi.md#asgi-with-handlers-that-compute) gives the
 ways to do that.
 
 Each worker counts the requests it has scheduled on its loop whose
