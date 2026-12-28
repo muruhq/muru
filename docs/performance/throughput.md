@@ -244,7 +244,8 @@ resilience. The edge does much of that work inside Muru:
 | --- | --- | --- |
 | Holding clients' connections, slow ones included, away from the workers | the edge | the proxy |
 | TLS | the edge | the proxy, or the server where it can |
-| [Static files](../howto/static-files.md) and [compression](../howto/compression.md), without Python | the edge | the proxy, mostly |
+| [Static files](../howto/static-files.md), without Python | the edge | the proxy, or Granian itself |
+| [Compression](../howto/compression.md), without Python | the edge | the proxy |
 | Virtual hosts, redirects and [rewrites](../howto/rewrite-rules.md) | the edge | the proxy |
 | Giving each request to the worker with the fewest | the edge | nothing: the proxy sees one server, and [cannot choose among its processes](load-balancing.md#behind-nginx) |
 | Holding requests in one queue until a worker is free | the edge | nothing: they wait in the process that has their connection |
