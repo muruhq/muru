@@ -43,7 +43,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
 | `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served, in buckets from 1 ms to 300 s |
 | `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 300 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
-| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker hands it to Python: a sign of contention, not the time lost to it; in buckets from 1 µs to 10 s; absent for workers without a GIL |
+| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) as its worker first handed it to Python: a sign of contention, not the time lost to it; in buckets from 1 µs to 10 s; absent for workers without a GIL |
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in buckets from 1 µs to 10 s |
 | `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in buckets from 1 µs to 10 s; absent for WSGI |
 | `muru_request_cpu_seconds` | histogram | app, release, group | the [CPU time](#the-cpu-time-of-requests), user and system, each finished request used on its application thread until the end of its response, in buckets from 1 µs to 300 s; absent for a group none of whose requests ran on a thread |
@@ -294,7 +294,7 @@ the edge with the end of the response:
 
 | Metric | Holds |
 | --- | --- |
-| `muru_request_gil_wait_seconds` | the request's waits for the GIL at the points the worker hands it to Python, summed: once for WSGI, as its thread picks the request up, which is also its `gil` phase; for ASGI at the start and at each wake of its task |
+| `muru_request_gil_wait_seconds` | the request's wait for the GIL as the worker hands it to Python, which is also its `gil` phase |
 | `muru_request_gc_pause_seconds` | the time of the garbage collections that ran in the worker while the request was in flight, each of which stops every thread of the worker |
 | `muru_request_loop_held_seconds` | the time an ASGI request waited for the event loop to run its task: as it started, which is also its `loop` phase, and each time the worker woke it, with more of the request body or with room to send more of the response |
 

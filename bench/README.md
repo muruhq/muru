@@ -64,10 +64,14 @@ Free threading pages of the documentation. For the first two it has the
 application (`pages_app.py`), the script that runs Muru, gunicorn, uvicorn
 and Granian through each scenario (`run.py`), and the script that draws
 the pages' charts and prints their tables from the results (`charts.py`).
+`records.py` works out from the visits' records how a server shared its
+requests out.
 
 `run.py`'s docstring describes each scenario. Between them they measure
 a hello world and Muru's share of a longer response, requests of uneven
-cost, a blocking handler on a pool of threads, gunicorn and uvicorn with
+cost, how evenly each server shares requests among its workers, the peak
+with 1 to 4 workers, what a request costs as the load grows, a blocking
+handler on a pool of threads, gunicorn and uvicorn with
 their connections spread among their processes, every server behind nginx
 in four arrangements, TLS, idle connections, and CPU views beside
 long-lived event streams (`mixed_app.py`). Muru runs under the daemon,
@@ -82,6 +86,33 @@ the cost of a request or a server's peak is what is measured. Two clients
 written in Rust are in `held/`: `visits` sends the visits, and `held`
 holds the event streams open.
 
+Every response but the hello world's says in a header which process
+answered it, when, and with how much CPU, and the visits client keeps a
+line for each request. From those a run of visits reports, under `served`:
+
+- how many requests each worker took;
+
+- how many were given to a worker when another had more room, against how
+  many chance would have, as `sharing`: 1 is every request given to the
+  worker with the most room, 0 is chance, and below 0 is worse than it;
+
+- how long requests waited while another worker was free;
+
+- the CPU each worker used for the same work. About one process in a
+  hundred runs the same Python much slower than the rest for as long as it
+  lives, and a cell with such a worker is printed as `SLOW WORKER` and
+  should be measured again.
+
+`--records DIR` keeps the line of every request, compressed, for other
+uses. `python bench/pages/records.py FILE` summarizes one. Each cell also
+has the CPU a request takes in the edge, the workers and nginx, by thread,
+and how late the client was in sending (`late`), which is no fault of the
+server's.
+
+Every ASGI server runs on uvloop, and is told to rather than left to find
+it, so that they are compared alike. Muru's default is asyncio, and the
+`loops` scenario measures it on both.
+
 What a millisecond of Python is, in loop iterations, is measured once at
 the start of a run and shared by every server, so that each does the same
 work for a request. A cell printed as `DISTURBED` had another process in
@@ -94,6 +125,11 @@ only those:
 
     just vm-bench-pages --server-cpus 0-5 --load-cpus 6-7
     uv run python bench/pages/charts.py bench/results/pages-<time>
+
+A load generator on two CPUs holds back the fastest servers at the peak of
+a hello world, which then measures the client. `--peak-server-cpus` and
+`--peak-load-cpus` divide the CPUs another way for those peaks alone, such
+as 0-4 and 5-7.
 
 The first leaves its results in the VM, under `~/muru/bench/results/`; copy
 the directory to the host before drawing the charts.
@@ -112,7 +148,7 @@ free-threaded one, with three starts of each server, and its docstring
 describes them. The handlers are in `free_app.py` and a Django page in
 `django_app.py`, and `free_charts.py` draws the charts and prints the
 tables. The VM recipe installs the free-threaded Python, and builds Muru
-for it. The whole run takes just under three hours:
+for it. The whole run takes about four and a half hours:
 
     just vm-bench-free-threading --server-cpus 0-5 --load-cpus 6-7
     uv run python bench/pages/free_charts.py bench/pages/results

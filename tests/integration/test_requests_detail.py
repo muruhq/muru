@@ -106,6 +106,12 @@ async def looping(scope, receive, send):
     if scope["path"].endswith("/to-thread"):
         return scope["extensions"]["muru"]["asgi_to_wsgi"].handoff(application)
 
+    if scope["path"].endswith("/listen"):
+        while (await receive())["type"] != "http.disconnect":
+            pass
+
+        return
+
     if scope["path"].endswith("/sync"):
         await asyncio.to_thread(time.sleep, seconds(query))
     elif scope["path"].endswith("/block"):
@@ -290,6 +296,31 @@ def test_a_request_that_holds_the_gil_has_its_thread_told(detail: Detail) -> Non
 
     assert detail.record(held.target)["thread"] == held.thread
     assert detail.record(behind.target)["thread"] == behind.thread
+    detail.settle()
+
+
+def test_a_worker_takes_requests_while_word_for_another_waits_for_the_gil(
+    detail: Detail,
+) -> None:
+    # Issue 1486: a request on the event loop waits to hear that its client
+    # has gone, which takes the GIL to tell it, and another request has that.
+
+    if detail.server.get("/gil").body != b"True":
+        pytest.skip("this Python has no GIL")
+
+    with socket.create_connection(("127.0.0.1", detail.server.port), timeout=20) as listener:
+        listener.sendall(b"GET /loop/listen HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        detail.once("/loop/listen", lambda row: row.stage == "handler")
+        detail.send("/hold?seconds=3")
+        detail.once("/hold?seconds=3", lambda row: row.stage == "handler")
+
+    # Once the worker has been told of that, it still takes the next one.
+
+    time.sleep(0.3)
+    detail.send("/next?seconds=0")
+    taken = detail.once("/next?seconds=0", lambda row: row.HasField("thread"))
+    assert taken.stage == "gil" and not taken.HasField("gil_ms")
+    assert "/hold?seconds=3" not in detail.finishing.targets()
     detail.settle()
 
 

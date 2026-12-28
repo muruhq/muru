@@ -7,6 +7,7 @@ import asyncio
 import os
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -55,6 +56,27 @@ def test_a_loop_of_another_kind_is_named_by_its_class() -> None:
         assert _asgi.loop_name(loop) == f"{__name__}.{Own.__qualname__}"
     finally:
         loop.close()
+
+
+def test_a_loop_that_cannot_watch_a_descriptor_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Blind(asyncio.SelectorEventLoop):
+        """A loop without the part of asyncio that a worker wakes it by."""
+
+        def add_reader(self, fd: Any, callback: Any, *args: Any) -> None:
+            raise NotImplementedError
+
+    made: list[Blind] = []
+
+    def make() -> Blind:
+        made.append(Blind())
+        return made[-1]
+
+    monkeypatch.setattr(asyncio, "new_event_loop", make)
+
+    with pytest.raises(RuntimeError, match=r"Blind, .* does not support add_reader\(\)"):
+        _asgi.new_event_loop()
+
+    assert made[0].is_closed()
 
 
 def test_without_uvloop_the_error_says_what_to_install(monkeypatch: pytest.MonkeyPatch) -> None:

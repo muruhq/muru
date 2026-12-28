@@ -139,8 +139,11 @@ class ImportTally:
     def __call__(self, ms: float) -> None:
         """Add one outermost load's milliseconds."""
 
-def resolve_future(future: Any, value: Any) -> None:
-    """Complete an asyncio future with a value unless it is already done."""
+class Wakes:
+    """What the link has for the event loop to do, called when its descriptor is readable."""
+
+    def __call__(self) -> None:
+        """Complete the futures of the requests that wait."""
 
 class Channel:
     """The link side of one ASGI request: receive and send for the application."""

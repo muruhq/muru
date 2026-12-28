@@ -180,7 +180,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "muru_request_gil_wait_seconds",
         kind: Kind::Histogram,
-        help: "How long each request waited for the GIL at the points its worker hands it to Python: as a thread picks it up, and for ASGI at each wake of its task. A sign of contention, not the time lost to it. Buckets from 1 microsecond.",
+        help: "How long each request waited for the GIL as its worker first handed it to Python. A sign of contention, not the time lost to it. Buckets from 1 microsecond.",
         modes: Modes::All,
     },
     Family {

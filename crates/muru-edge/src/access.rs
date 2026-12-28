@@ -603,10 +603,9 @@ pub const DELAY_SHOWN: Duration = Duration::from_micros(100);
 /// made, one cut short, or a worker from before the totals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Waits {
-    /// The request's waits for the GIL where the worker hands it to
-    /// Python, summed: as a thread picks it up (its `gil` phase), and
-    /// for ASGI at each wake of its task. A wait in the middle of the
-    /// application's own Python is not in it.
+    /// The request's wait for the GIL as the worker hands it to Python
+    /// (its `gil` phase). A wait in the middle of the application's own
+    /// Python is not in it.
     pub gil_wait: Option<Duration>,
     /// How many times it waited.
     pub gil_waits: Option<u32>,

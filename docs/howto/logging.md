@@ -407,12 +407,11 @@ or a request whose application failed before any response.
 
 Four more say what the worker measured the request waiting for up to
 its end, not only before the application was called: `gil_wait_ms` is
-its waits for the GIL at the points the worker hands the request to
-Python, added up, and `gil_waits` how many there were: one for a WSGI
-request, as its thread picks it up, and for an ASGI request one at its
-start and one at each wake of its task. A thread that loses the GIL
-while the application runs waits too, and that is not in the figure:
-it is a sign of contention, not the time lost to it. `gc_pause_ms` is
+its wait for the GIL as the worker hands the request to Python, and
+`gil_waits` how many such waits there were, which is one. What an ASGI
+task waits each time it is to run again is in `loop_held_ms`. A thread
+that loses the GIL while the application runs waits too, and that is
+not in the figure: it is a sign of contention, not the time lost to it. `gc_pause_ms` is
 the time of the garbage collections that ran while it was in the
 worker, and `loop_held_ms` is its waits for an ASGI worker's event
 loop. `gil_wait_ms` and `gil_waits` are null on an interpreter without

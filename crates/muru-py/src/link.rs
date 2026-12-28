@@ -132,8 +132,14 @@ impl Lifecycle {
 /// Bind the socket and serve link connections until SIGTERM or SIGINT, then
 /// let the application threads finish their work.
 pub fn serve(socket_path: &str, shared: Arc<Shared>, lifecycle: Lifecycle) -> Result<(), BoxError> {
+    // One thread does the link's work: with two, each request has them wake
+    // each other to share out what one can do (issue 1486). Nothing on it may
+    // wait for the GIL, which would stop the whole link (issue 1488): what
+    // the event loop has to be told goes through `wakes`, and what needs the
+    // interpreter runs on a blocking thread.
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(1)
         .thread_name("muru-link")
         .enable_all()
         .build()?;

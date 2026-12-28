@@ -11,6 +11,11 @@ environment has the same packages:
     shared    one free-threaded process of 1, 2, 4 and 6 threads, whose
               requests compute, read objects of their own, read shared
               ones, share a lock, or render the Django page
+    locks     16 threads split four ways, whose requests hold a lock that
+              the threads of a process share for 0, 0.1, 1 or 5 ms: of 10 ms
+              of computing, and of 3 ms of computing and 7 of waiting; and
+              one that waits with the lock held. The peak of each, then
+              their times at rates that every split can serve
     memory    the Django page at its peak for each split, and the memory
               the processes hold after it
     cost      the uneven mix as visits, 4 processes of 4 threads and 1 of 16
@@ -233,6 +238,59 @@ def shared(logs: Path) -> Cells:
     return each_start(tested, logs, work)
 
 
+# The handlers whose requests hold a lock: the work they do, and how long
+# they hold it for as they compute, or as they wait.
+
+LOCKED: dict[str, dict[float, str]] = {
+    "computes": {lock: f"/hold?cpu=10&lock={lock:g}" for lock in (0, 0.1, 1, 5)},
+    "both": {lock: f"/hold?cpu=3&wait=7&lock={lock:g}" for lock in (0, 0.1, 1)},
+    "waits-locked": {5: "/hold?cpu=3&wait=7&lock=0.5&within=4.5"},
+}
+
+
+def locks(logs: Path) -> Cells:
+    """Sixteen threads split four ways, taking turns at a lock for longer and longer."""
+
+    tested = [on(build, wsgi(*split)) for build in BUILDS for split in SPLITS]
+    cases = [
+        (handler, lock, path) for handler, paths in LOCKED.items() for lock, path in paths.items()
+    ]
+    peaks = each_start(
+        tested,
+        logs,
+        lambda server: [
+            peak(server, path, handler=handler, lock_ms=lock) for handler, lock, path in cases
+        ],
+    )
+
+    # The longest a lock is held leaves some split with the least, so three
+    # fifths of that is a rate all can serve.
+
+    least = {
+        handler: min(float(found["rps"]) for found in peaks if found["handler"] == handler)
+        for handler in LOCKED
+    }
+
+    def rated(server: Running) -> Cells:
+        return [
+            cell(
+                server,
+                path,
+                0,
+                least[handler] * 0.6,
+                15,
+                1,
+                visit=VISIT,
+                handler=handler,
+                lock_ms=lock,
+                load="light",
+            )
+            for handler, lock, path in cases
+        ]
+
+    return peaks + each_start(tested, logs, rated)
+
+
 def django_memory(logs: Path) -> Cells:
     """A Django page at its peak for each split, then what its processes hold."""
 
@@ -395,6 +453,7 @@ SCENARIOS = {
     "thread": thread,
     "split": split,
     "shared": shared,
+    "locks": locks,
     "memory": django_memory,
     "cost": cost,
     "asgi": asgi,
