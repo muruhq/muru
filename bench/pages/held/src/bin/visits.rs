@@ -52,6 +52,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::ring::kx_group;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -241,9 +242,15 @@ impl ServerCertVerifier for Unverified {
 /// 0024), which rustls now marks deprecated for its lack of post-quantum
 /// key exchange (Muru issue 1316), so the client offers what the edge can
 /// answer; with or without resuming earlier sessions.
+///
+/// The key exchange is X25519 where the server has it, as a browser's is.
+/// rustls would put P-384 first, which takes ring over 2 ms a connection.
 #[allow(deprecated)]
 fn connector(resume: bool) -> TlsConnector {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+
+    let provider = Arc::new(provider);
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("the provider supports the default versions")

@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-from charts import NOTE, Cells, bar_panel, document, legend, pick
+from charts import HIGHER, LOWER, NOTE, Cells, bar_panel, document, legend, pick
 
 # Each build, with the color it has on the charts that compare the two.
 
@@ -41,9 +41,9 @@ def split(cells: Cells, out: Path) -> None:
     """Each handler's peak, then its response times at two rates, for every split."""
 
     handlers = {
-        "computes": ("2 ms of Python", 2000),
+        "computes": ("2 ms of Python", 2800),
         "waits": ("2 ms of Python, 20 ms wait", 800),
-        "both": ("10 ms of Python, 20 ms wait", 400),
+        "both": ("10 ms of Python, 20 ms wait", 600),
     }
     body = legend(20, 70, NAMES, SHADES)
 
@@ -60,7 +60,7 @@ def split(cells: Cells, out: Path) -> None:
         )
 
     title = "Requests a second, peak, by how 16 threads are split into processes x threads"
-    (out / "free-split-peak.svg").write_text(document(960, 345, title, STARTS, body))
+    (out / "free-split-peak.svg").write_text(document(960, 345, title, STARTS, body, HIGHER))
     print("SPLIT handler load build | " + ", ".join(SPLIT_NAMES))
 
     for handler in handlers:
@@ -117,10 +117,64 @@ def shared(cells: Cells, out: Path) -> None:
     shades = ["#a9cbf4", "#6ba6ec", "#257de0", "#124d94"]
     body = legend(20, 70, ["1 thread", "2 threads", "4 threads", "6 threads"], shades)
     body += bar_panel(
-        62, 112, 860, 190, list(kinds.values()), shades, values, 4, "Times what one thread serves"
+        62, 112, 860, 190, list(kinds.values()), shades, values, 6, "Times what one thread serves"
     )
     title = "What one free-threaded process serves as it is given more threads"
-    (out / "free-thread-scaling.svg").write_text(document(960, 345, title, STARTS, body))
+    (out / "free-thread-scaling.svg").write_text(document(960, 345, title, STARTS, body, HIGHER))
+
+
+def locks(cells: Cells, out: Path) -> None:
+    """Peaks and response times by how long each request holds a lock its process shares."""
+
+    times = (0, 0.1, 1, 5)
+    parts = {"computes": times, "both": times[:3], "waits-locked": (5,)}
+    print("LOCKS handler build | rps, p50/p90/p99 at the steady rate for " + ", ".join(SPLIT_NAMES))
+
+    for handler, held in parts.items():
+        for build in BUILDS:
+            for lock in held:
+                shown = []
+
+                for n in SPLITS:
+                    most = pick(
+                        cells, handler=handler, build=build, lock_ms=lock, processes=n, load="peak"
+                    )
+                    steady = [
+                        c
+                        for c in cells
+                        if (c["handler"], c["build"], c["lock_ms"], c["processes"])
+                        == (handler, build, lock, n)
+                        and c["load"] != "peak"
+                    ]
+                    shown.append(
+                        f"{most['rps']:.0f}"
+                        + "".join(
+                            f" {c['p50_ms']:.1f}/{c['p90_ms']:.1f}/{c['p99_ms']:.1f}"
+                            f" at {c['rate']:.0f}"
+                            for c in steady
+                        )
+                    )
+
+                print(f"{handler} {build} {lock:g} ms | " + " | ".join(shown))
+
+    shades = ["#a9cbf4", "#6ba6ec", "#257de0", "#124d94"]
+    body = legend(20, 70, SPLIT_NAMES, shades)
+
+    for position, (build, (heading, _)) in enumerate(BUILDS.items()):
+        values = [
+            [
+                pick(
+                    cells, handler="computes", build=build, lock_ms=lock, processes=n, load="peak"
+                )["rps"]
+                for n in SPLITS
+            ]
+            for lock in times
+        ]
+        groups = ["No lock"] + [f"{lock:g} ms" for lock in times[1:]]
+        body += bar_panel(62 + position * 470, 112, 420, 190, groups, shades, values, 600, heading)
+
+    title = "Requests a second, peak, by how long a request of 10 ms holds a shared lock"
+    (out / "free-locks.svg").write_text(document(960, 345, title, STARTS, body, HIGHER))
 
 
 def memory(cells: Cells, out: Path) -> None:
@@ -146,13 +200,29 @@ def memory(cells: Cells, out: Path) -> None:
     held = [[rows[build][n]["memory"]["python"] for build in BUILDS] for n in range(len(SPLITS))]
     body = legend(20, 70, NAMES, SHADES)
     body += bar_panel(
-        62, 112, 400, 190, SPLIT_NAMES, SHADES, served, 1600, "Requests a second, peak"
+        62,
+        112,
+        400,
+        190,
+        SPLIT_NAMES,
+        SHADES,
+        served,
+        600,
+        "Requests a second, peak. Higher is better",
     )
     body += bar_panel(
-        532, 112, 400, 190, SPLIT_NAMES, SHADES, held, 500, "Memory of the Python processes, MB"
+        532,
+        112,
+        400,
+        190,
+        SPLIT_NAMES,
+        SHADES,
+        held,
+        500,
+        "Memory of the Python processes, MB. Lower is better",
     )
     title = "A Django page, by how 16 threads are split into processes x threads"
-    (out / "free-django.svg").write_text(document(960, 345, title, STARTS, body))
+    (out / "free-django.svg").write_text(document(960, 345, title, STARTS, body, ""))
 
 
 def cost(cells: Cells, out: Path) -> None:
@@ -196,11 +266,11 @@ def cost(cells: Cells, out: Path) -> None:
         [f"{load:.0%} load" for load in loads],
         colors,
         values,
-        20,
+        40,
         "Milliseconds",
     )
     title = "90th percentile response time when 2 requests in 100 are slow"
-    (out / "free-uneven-p90.svg").write_text(document(660, 345, title, STARTS, body))
+    (out / "free-uneven-p90.svg").write_text(document(660, 345, title, STARTS, body, LOWER))
 
 
 def asgi(cells: Cells) -> None:
@@ -256,7 +326,7 @@ def streams(cells: Cells, out: Path) -> None:
     title = (
         "How late events reach 2,000 open streams, 99th percentile, as views compute beside them"
     )
-    (out / "free-stream-lateness.svg").write_text(document(960, 365, title, STARTS, body))
+    (out / "free-stream-lateness.svg").write_text(document(960, 365, title, STARTS, body, LOWER))
 
 
 def servers(cells: Cells, out: Path) -> None:
@@ -314,7 +384,7 @@ def servers(cells: Cells, out: Path) -> None:
         body
     )
     title = "90th percentile response time when 2 requests in 100 are slow, Muru and Granian"
-    (out / "free-servers-p90.svg").write_text(document(960, 345, title, STARTS, body))
+    (out / "free-servers-p90.svg").write_text(document(960, 345, title, STARTS, body, LOWER))
 
 
 def main() -> int:
@@ -334,6 +404,7 @@ def main() -> int:
     thread(load("thread"))
     split(load("split"), out)
     shared(load("shared"), out)
+    locks(load("locks"), out)
     memory(load("memory"), out)
     cost(load("cost"), out)
     asgi(load("asgi"))

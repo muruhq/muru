@@ -83,9 +83,10 @@ loop's lag, and a loop stalled for 10 seconds gets its worker
 
 ## Choosing processes and threads
 
-The table is a summary. [WSGI vs ASGI](../wsgi-vs-asgi.md) goes through
-which model suits which application, and how the wrong fit shows. [Free
-threading](../free-threading.md) covers the last row.
+The table is a summary. [WSGI and ASGI under
+load](../performance/wsgi-and-asgi.md) measures which model suits which load
+and how the wrong fit shows, and [Free
+threading](../performance/free-threading.md) covers the last row.
 
 | Model | Settings | Suits |
 | --- | --- | --- |

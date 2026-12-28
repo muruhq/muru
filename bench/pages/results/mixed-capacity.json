@@ -12,48 +12,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 20002,
-   "mean_ms": 0.8201769323067694,
-   "p50_ms": 0.781,
-   "p90_ms": 1.327,
-   "p99_ms": 2.2390000000000003,
-   "max_ms": 4.159999999999999
+   "events": 20000,
+   "mean_ms": 0.36138015,
+   "p50_ms": 0.34299999999999997,
+   "p90_ms": 1.176,
+   "p99_ms": 1.84,
+   "max_ms": 2.841
   },
   "idle": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 118.10546875,
-    "fds": 94
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 81.08203125,
+    "rss_mb": 96.10546875,
     "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 126.62890625,
+    "fds": 121
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 28.09765625,
-    "fds": 29
+    "rss_mb": 34.75390625,
+    "fds": 32
    }
   },
   "footprint": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 148.65234375,
-    "fds": 1080
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 81.28515625,
+    "rss_mb": 96.54296875,
     "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 158.97265625,
+    "fds": 1104
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 66.11328125,
+    "rss_mb": 70.921875,
     "fds": 2015
    }
   },
-  "cpu_share": 0.07899971747499414
+  "cpu_share": 0.1454993443637828
  },
  {
   "variant": "muru-asgi-streams",
@@ -68,48 +68,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 100000,
-   "mean_ms": 0.73098082,
-   "p50_ms": 0.712,
-   "p90_ms": 1.158,
-   "p99_ms": 1.984,
-   "max_ms": 4.682
+   "events": 99999,
+   "mean_ms": 0.12998321983219832,
+   "p50_ms": 0.14100000000000001,
+   "p90_ms": 0.791,
+   "p99_ms": 1.271,
+   "max_ms": 3.9779999999999998
   },
   "idle": {
    "other": {
     "processes": 3,
-    "rss_mb": 81.1015625,
+    "rss_mb": 96.7734375,
     "fds": 76
-   },
-   "edge": {
-    "processes": 1,
-    "rss_mb": 28.16015625,
-    "fds": 22
    },
    "worker": {
     "processes": 4,
-    "rss_mb": 117.9921875,
-    "fds": 87
+    "rss_mb": 126.7265625,
+    "fds": 113
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 34.0078125,
+    "fds": 24
    }
   },
   "footprint": {
    "other": {
     "processes": 3,
-    "rss_mb": 81.28515625,
+    "rss_mb": 97.08203125,
     "fds": 76
-   },
-   "edge": {
-    "processes": 1,
-    "rss_mb": 210.484375,
-    "fds": 10015
    },
    "worker": {
     "processes": 4,
-    "rss_mb": 268.5,
-    "fds": 5080
+    "rss_mb": 281.51171875,
+    "fds": 5104
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 199.0859375,
+    "fds": 10015
    }
   },
-  "cpu_share": 0.2929989311972505
+  "cpu_share": 0.3574984615213322
  },
  {
   "variant": "muru-asgi-streams",
@@ -124,48 +124,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 200004,
-   "mean_ms": 0.7158841773164536,
-   "p50_ms": 0.703,
-   "p90_ms": 1.168,
-   "p99_ms": 1.635,
-   "max_ms": 5.005
+   "events": 200005,
+   "mean_ms": 0.14139851503712408,
+   "p50_ms": 0.15100000000000002,
+   "p90_ms": 0.8260000000000001,
+   "p99_ms": 1.251,
+   "max_ms": 5.436
   },
   "idle": {
-   "other": {
-    "processes": 3,
-    "rss_mb": 81.140625,
-    "fds": 76
-   },
    "edge": {
     "processes": 1,
-    "rss_mb": 28.11328125,
-    "fds": 23
+    "rss_mb": 34.4609375,
+    "fds": 24
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 93.6640625,
+    "fds": 76
    },
    "worker": {
     "processes": 4,
-    "rss_mb": 118.08984375,
-    "fds": 88
+    "rss_mb": 126.21875,
+    "fds": 113
    }
   },
   "footprint": {
-   "other": {
-    "processes": 3,
-    "rss_mb": 81.3203125,
-    "fds": 76
-   },
    "edge": {
     "processes": 1,
-    "rss_mb": 392.68359375,
+    "rss_mb": 361.4765625,
     "fds": 20015
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 94.03515625,
+    "fds": 76
    },
    "worker": {
     "processes": 4,
-    "rss_mb": 428.30078125,
-    "fds": 10080
+    "rss_mb": 443.890625,
+    "fds": 10104
    }
   },
-  "cpu_share": 0.5339981857599861
+  "cpu_share": 0.639497667237685
  },
  {
   "variant": "muru-asgi-streams",
@@ -180,48 +180,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 400000,
-   "mean_ms": 0.7637608475,
-   "p50_ms": 0.739,
-   "p90_ms": 1.229,
-   "p99_ms": 1.943,
-   "max_ms": 11.4
+   "events": 399999,
+   "mean_ms": 0.16949839374598435,
+   "p50_ms": 0.17300000000000001,
+   "p90_ms": 0.8310000000000001,
+   "p99_ms": 1.314,
+   "max_ms": 9.536
   },
   "idle": {
+   "worker": {
+    "processes": 4,
+    "rss_mb": 126.63671875,
+    "fds": 116
+   },
    "other": {
     "processes": 3,
-    "rss_mb": 81.13671875,
+    "rss_mb": 97.05078125,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 27.59765625,
-    "fds": 21
-   },
-   "worker": {
-    "processes": 4,
-    "rss_mb": 118.15625,
-    "fds": 86
+    "rss_mb": 34.8828125,
+    "fds": 27
    }
   },
   "footprint": {
+   "worker": {
+    "processes": 4,
+    "rss_mb": 773.01953125,
+    "fds": 20104
+   },
    "other": {
     "processes": 3,
-    "rss_mb": 81.31640625,
+    "rss_mb": 97.51171875,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 754.65625,
+    "rss_mb": 687.03515625,
     "fds": 40015
-   },
-   "worker": {
-    "processes": 4,
-    "rss_mb": 751.67578125,
-    "fds": 20080
    }
   },
-  "cpu_share": 0.8209928065572641
+  "cpu_share": 1.0954962780900088
  },
  {
   "variant": "muru-asgi-streams",
@@ -236,48 +236,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 800028,
-   "mean_ms": 0.8402904685835997,
-   "p50_ms": 0.8170000000000001,
-   "p90_ms": 1.345,
-   "p99_ms": 2.111,
-   "max_ms": 9.781
+   "events": 800008,
+   "mean_ms": 0.24404158208417914,
+   "p50_ms": 0.20900000000000002,
+   "p90_ms": 0.933,
+   "p99_ms": 1.436,
+   "max_ms": 16.687
   },
   "idle": {
-   "other": {
-    "processes": 3,
-    "rss_mb": 81.0234375,
-    "fds": 76
-   },
    "worker": {
     "processes": 4,
-    "rss_mb": 118.0546875,
-    "fds": 92
+    "rss_mb": 126.984375,
+    "fds": 115
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 96.56640625,
+    "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 28.1953125,
-    "fds": 27
+    "rss_mb": 34.68359375,
+    "fds": 26
    }
   },
   "footprint": {
-   "other": {
-    "processes": 3,
-    "rss_mb": 81.328125,
-    "fds": 76
-   },
    "worker": {
     "processes": 4,
-    "rss_mb": 1399.625,
-    "fds": 40080
+    "rss_mb": 1431.36328125,
+    "fds": 40104
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 97.0703125,
+    "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 1473.0546875,
+    "rss_mb": 1326.3125,
     "fds": 80015
    }
   },
-  "cpu_share": 1.3559923056085412
+  "cpu_share": 1.8909950632105013
  },
  {
   "variant": "muru-asgi-streams",
@@ -292,48 +292,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 79999,
-   "mean_ms": 0.7857906598832485,
-   "p50_ms": 0.757,
-   "p90_ms": 1.238,
-   "p99_ms": 2.162,
-   "max_ms": 7.447
+   "events": 79988,
+   "mean_ms": 0.20465654848227233,
+   "p50_ms": 0.157,
+   "p90_ms": 0.867,
+   "p99_ms": 1.439,
+   "max_ms": 16.189
   },
   "idle": {
-   "other": {
-    "processes": 3,
-    "rss_mb": 81.109375,
-    "fds": 76
-   },
    "worker": {
     "processes": 4,
-    "rss_mb": 118.12109375,
-    "fds": 85
+    "rss_mb": 126.87890625,
+    "fds": 116
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 97.0,
+    "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 28.22265625,
-    "fds": 20
+    "rss_mb": 34.76953125,
+    "fds": 27
    }
   },
   "footprint": {
-   "other": {
-    "processes": 3,
-    "rss_mb": 81.51953125,
-    "fds": 76
-   },
    "worker": {
     "processes": 4,
-    "rss_mb": 1327.28515625,
-    "fds": 40080
+    "rss_mb": 1358.20703125,
+    "fds": 40104
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 97.53125,
+    "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 1483.3203125,
+    "rss_mb": 1351.4765625,
     "fds": 80015
    }
   },
-  "cpu_share": 0.2559989105270975
+  "cpu_share": 0.3219990134984675
  },
  {
   "variant": "muru-asgi-streams",
@@ -350,47 +350,47 @@
    "errors": {}
   },
   "lateness": {
-   "events": 131071,
-   "mean_ms": 0.7491917434062455,
-   "p50_ms": 0.73,
-   "p90_ms": 1.1900000000000002,
-   "p99_ms": 1.9620000000000002,
-   "max_ms": 10.387
+   "events": 131073,
+   "mean_ms": 0.31581234121443774,
+   "p50_ms": 0.156,
+   "p90_ms": 0.8899999999999999,
+   "p99_ms": 7.43,
+   "max_ms": 25.503999999999998
   },
   "idle": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 118.08984375,
-    "fds": 94
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 81.12890625,
+    "rss_mb": 97.05859375,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 28.21875,
-    "fds": 29
+    "rss_mb": 35.51953125,
+    "fds": 27
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 127.14453125,
+    "fds": 116
    }
   },
   "footprint": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 2099.44921875,
-    "fds": 65616
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 81.37109375,
+    "rss_mb": 97.79296875,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 2404.7421875,
+    "rss_mb": 2171.72265625,
     "fds": 131087
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 2142.125,
+    "fds": 65640
    }
   },
-  "cpu_share": 0.4044981676423107
+  "cpu_share": 0.49549825749413995
  }
 ]

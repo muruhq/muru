@@ -229,6 +229,13 @@ def idle_elsewhere(requests: list[Request], workers: list[int]) -> dict[str, Any
     }
 
 
+# The least CPU, in milliseconds, that a quick request must take for the speeds
+# of the workers to be compared. A hello world takes about 0.02, where a few
+# microseconds of anything else look like a slow worker.
+
+LEAST_CPU = 0.2
+
+
 def speeds(requests: list[Request]) -> dict[str, Any]:
     """The CPU each worker's quick requests took, and how far apart the workers were.
 
@@ -236,7 +243,8 @@ def speeds(requests: list[Request]) -> dict[str, Any]:
     next, for as long as the process lives, by chance of how it was laid out
     in memory. A server with such a worker is not measured fairly, and
     nothing else shows it: `slowest` is that worker's time over the
-    fastest's, which is close to 1 where all is well.
+    fastest's, which is close to 1 where all is well, or None where the
+    requests take too little CPU to tell.
     """
 
     seen: dict[int, list[float]] = {}
@@ -248,7 +256,7 @@ def speeds(requests: list[Request]) -> dict[str, Any]:
     each = sorted(statistics.median(times) for times in seen.values() if len(times) >= 20)
     return {
         "cpu_ms": [round(time, 4) for time in each],
-        "slowest": round(each[-1] / each[0], 3) if each else None,
+        "slowest": round(each[-1] / each[0], 3) if each and each[0] >= LEAST_CPU else None,
     }
 
 

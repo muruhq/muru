@@ -1,6 +1,6 @@
-"""The measurements behind the documentation's Performance and WSGI vs ASGI pages.
+"""The measurements behind the documentation's Performance page and those under it.
 
-Fourteen scenarios, each run against Muru and against gunicorn, uvicorn and
+Sixteen scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -18,6 +18,8 @@ Granian where the comparison applies:
              after uneven
     workers  the peak of the hello, of 5 ms of Python, and of 3 ms in a
              request of 30 ms, with 1, 2, 3 and 4 workers
+    cores    the peak of the hello and of 5 ms of Python with 4 workers, as
+             the server is given from 3 cores to all of --server-cpus
     rates    the hello at 300, 1000, 3000 and 10000 requests a second, for
              what a request costs as the load grows
     loops    Muru ASGI alone, on asyncio and on uvloop: the hello, 1 ms of
@@ -38,6 +40,13 @@ Granian where the comparison applies:
              terminating it itself and behind nginx terminating it, with a
              self-signed ECDSA certificate; and the peak with a connection
              for each request, with TLS and without; after uneven
+    sites    each server with TLS as its documentation has it deployed, with 1
+             worker and with 4: Muru and Granian terminating it themselves,
+             gunicorn and uvicorn behind nginx on a Unix socket, with a
+             connection for each request and with connections kept open; the
+             peak of the hello, of 5 ms of Python and of 3 ms in a request of
+             30 ms; and the uneven visits for the arrangement that tls
+             leaves out; after uneven
     idle     the uneven visits at half load, each leaving its connection
              open for 5 seconds after its last request; after uneven
     mixed    CPU views beside long-lived event streams (mixed_app.py): a
@@ -57,7 +66,7 @@ held/ (visits.rs), which resumes TLS sessions as a returning browser does.
 Connections a load generator keeps for a whole run stay with the worker
 process that accepted them, which no browser's do, and make a server whose
 processes accept connections themselves queue requests behind a busy
-process; only hello, proxy, workers, rates and the peaks use them.
+process; only hello, proxy, workers, cores, rates and the peaks use them.
 
 Each run of visits says how the server shared the requests out, from what
 the application answers of each (records.py), and --records keeps a line
@@ -79,7 +88,8 @@ whose workers do. The server, and nginx in front of it, are kept to some
 CPUs and the load generator to others with taskset, when --server-cpus and
 --load-cpus are given. A load generator can hold back the fastest servers
 at the peak of a hello, so --peak-server-cpus and --peak-load-cpus give
-hello, workers and the peaks of tls another division, with more for it.
+hello, workers, cores and the peaks of tls another division, with more for
+it, as far as the CPUs go.
 
 Results go to bench/results/pages-<time>/ as one JSON file a scenario and
 a manifest. charts.py draws the pages' charts and prints their tables from
@@ -148,9 +158,9 @@ UNVERIFIED.check_hostname = False
 UNVERIFIED.verify_mode = ssl.CERT_NONE
 
 # nginx in front of a server: over loopback TCP or a Unix socket, and
-# either a new connection to the server for each request (nginx's default,
-# and what gunicorn's and uvicorn's examples configure) or a pool of
-# connections it keeps open.
+# either a new connection to the server for each request (nginx's default
+# before 1.29.7, and what uvicorn's example configures with any version) or a
+# pool of connections it keeps open.
 
 FRONTS = ("nginx-unix-keepalive", "nginx-unix-close", "nginx-tcp-keepalive", "nginx-tcp-close")
 
@@ -1500,6 +1510,51 @@ def workers(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+def cores(logs: Path) -> list[dict[str, Any]]:
+    """The peak of two handlers from the same workers as they are given more cores.
+
+    The load generator has its larger share of the CPUs for as long as the
+    server's leave it free.
+    """
+
+    usual = OPTIONS["server_cpus"].split(",")
+    peak = (OPTIONS["peak_server_cpus"] or OPTIONS["server_cpus"]).split(",")
+
+    if len(usual) <= 3:
+        raise SystemExit("cores needs --server-cpus with a list of more than 3 CPUs")
+
+    results = []
+
+    for variant in deployed(variants(4)):
+        for given in range(3, len(usual) + 1):
+            division = peak_cpus() if given <= len(peak) else nullcontext()
+
+            with division:
+                before = OPTIONS["server_cpus"]
+                OPTIONS["server_cpus"] = ",".join(usual[:given])
+
+                try:
+                    with Running(variant, logs) as server:
+                        for kind in ("hello", "computes"):
+                            results.append(
+                                cell(
+                                    server,
+                                    KINDS[kind],
+                                    64,
+                                    0,
+                                    5,
+                                    2,
+                                    kind=kind,
+                                    cores=given,
+                                    load="peak",
+                                )
+                            )
+                finally:
+                    OPTIONS["server_cpus"] = before
+
+    return results
+
+
 def rates(logs: Path) -> list[dict[str, Any]]:
     """What a hello costs each server as the load grows, short of its peak."""
 
@@ -1743,6 +1798,51 @@ def tls(logs: Path) -> list[dict[str, Any]]:
 
         (logs / f"tls-{front or 'none'}.json").write_text(json.dumps(measured, indent=1) + "\n")
         results += measured
+
+    return results
+
+
+def sites(logs: Path) -> list[dict[str, Any]]:
+    """Every server with TLS, as it would be deployed.
+
+    gunicorn and uvicorn have nginx in front, as their documentation
+    recommends, and Muru and Granian take connections themselves. All of
+    them have the same CPUs, nginx's included, so the peaks can be read
+    beside each other.
+    """
+
+    rates = rates_measured(logs)
+    results = []
+
+    for variant in deployed(variants(4)):
+        proxied = variant.server in ("gunicorn", "uvicorn")
+
+        for front in ("nginx-unix-close", "nginx-unix-keepalive") if proxied else ("",):
+            placed = behind(variant, front) if front else variant
+            secured = replace(placed, key=f"{placed.key}+tls", tls=True)
+
+            for processes in (1, WORKERS):
+                with peak_cpus(), Running(replace(secured, processes=processes), logs) as server:
+                    results.append(cell(server, "/hello", 64, 0, 5, 3, kind="hello", load="peak"))
+
+                    for kind, path in KINDS.items():
+                        results.append(
+                            cell(
+                                server,
+                                path,
+                                64,
+                                0,
+                                5,
+                                3,
+                                reuse=False,
+                                kind=kind,
+                                load="peak, new connections",
+                            )
+                        )
+
+            if front == "nginx-unix-close":
+                with Running(secured, logs) as server:
+                    results += visit_loads(server, rates)
 
     return results
 
@@ -2299,6 +2399,7 @@ SCENARIOS = {
     "uneven": uneven,
     "sharing": sharing,
     "workers": workers,
+    "cores": cores,
     "rates": rates,
     "loops": loops,
     "pool": pool,
@@ -2306,6 +2407,7 @@ SCENARIOS = {
     "proxy": proxy,
     "proxy-visits": proxy_visits,
     "tls": tls,
+    "sites": sites,
     "idle": idle,
     "mixed": mixed,
 }
