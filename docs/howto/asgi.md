@@ -102,9 +102,10 @@ It never runs on asyncio's loop instead. `muructl check` finds this before a
 deploy does.
 
 uvloop takes a roughly fixed amount of CPU time off each request, whatever
-the application does with it. So the gain is large for a handler that mostly
-waits, and small for one that computes. Measure with your own application
-before you settle on it.
+the application does with it. So the gain is large for a handler that does
+little but wait, and small for one that computes for a few milliseconds.
+[Asyncio or uvloop](../wsgi-vs-asgi.md#asyncio-or-uvloop) has some
+figures. Measure with your own application before you settle on it.
 
 `muructl debug inspect` shows the loop each worker runs on. With `asyncio`
 the loop comes from `asyncio.new_event_loop()`, so an event loop policy that

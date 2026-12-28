@@ -61,10 +61,12 @@ Muru and developing with it, and 1.0.0 the first for production. The
   command that reports something prints JSON for agents that work
   through a shell.
 
-Comparing Muru with other servers?
-[Performance](performance.md) says what server
-benchmarks measure, what Muru costs a request and how to measure a
-server with your own application.
+Comparing Muru with other servers? [Performance](performance.md) says what
+server benchmarks measure, what Muru costs a request and how to measure a
+server with your own application. [Load balancing](load-balancing.md)
+measures how each server shares requests among its workers. Neither ranks
+the servers: they show where each design meets its limits, and what to look
+for in your own application.
 
 ## How it works
 
@@ -94,9 +96,10 @@ builds of 3.14 and 3.15.
   and goes on to processes, preload, configuration, releases, scaling
   and the worker protocol.
 
-- [Performance](performance.md), [WSGI vs ASGI](wsgi-vs-asgi.md) and
-  [Free threading](free-threading.md) help with three early choices:
-  which server, which interface, and which build of Python.
+- [Performance](performance.md), [Load balancing](load-balancing.md), [WSGI
+  vs ASGI](wsgi-vs-asgi.md) and [Free threading](free-threading.md) help
+  with early choices: which server, how many workers, which interface, and
+  which build of Python.
 
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
@@ -127,6 +130,7 @@ Muru is developed with extensive use of AI coding agents;
 learning-path
 how-it-works/index
 performance
+load-balancing
 wsgi-vs-asgi
 free-threading
 tutorials/index

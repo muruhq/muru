@@ -1,6 +1,6 @@
 """The measurements behind the documentation's Performance and WSGI vs ASGI pages.
 
-Fourteen scenarios, each run against Muru and against gunicorn, uvicorn and
+Fifteen scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -18,6 +18,8 @@ Granian where the comparison applies:
              after uneven
     workers  the peak of the hello, of 5 ms of Python, and of 3 ms in a
              request of 30 ms, with 1, 2, 3 and 4 workers
+    cores    the peak of the hello and of 5 ms of Python with 4 workers, as
+             the server is given from 3 cores to all of --server-cpus
     rates    the hello at 300, 1000, 3000 and 10000 requests a second, for
              what a request costs as the load grows
     loops    Muru ASGI alone, on asyncio and on uvloop: the hello, 1 ms of
@@ -57,7 +59,7 @@ held/ (visits.rs), which resumes TLS sessions as a returning browser does.
 Connections a load generator keeps for a whole run stay with the worker
 process that accepted them, which no browser's do, and make a server whose
 processes accept connections themselves queue requests behind a busy
-process; only hello, proxy, workers, rates and the peaks use them.
+process; only hello, proxy, workers, cores, rates and the peaks use them.
 
 Each run of visits says how the server shared the requests out, from what
 the application answers of each (records.py), and --records keeps a line
@@ -79,7 +81,8 @@ whose workers do. The server, and nginx in front of it, are kept to some
 CPUs and the load generator to others with taskset, when --server-cpus and
 --load-cpus are given. A load generator can hold back the fastest servers
 at the peak of a hello, so --peak-server-cpus and --peak-load-cpus give
-hello, workers and the peaks of tls another division, with more for it.
+hello, workers, cores and the peaks of tls another division, with more for
+it, as far as the CPUs go.
 
 Results go to bench/results/pages-<time>/ as one JSON file a scenario and
 a manifest. charts.py draws the pages' charts and prints their tables from
@@ -1500,6 +1503,51 @@ def workers(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+def cores(logs: Path) -> list[dict[str, Any]]:
+    """The peak of two handlers from the same workers as they are given more cores.
+
+    The load generator has its larger share of the CPUs for as long as the
+    server's leave it free.
+    """
+
+    usual = OPTIONS["server_cpus"].split(",")
+    peak = (OPTIONS["peak_server_cpus"] or OPTIONS["server_cpus"]).split(",")
+
+    if len(usual) <= 3:
+        raise SystemExit("cores needs --server-cpus with a list of more than 3 CPUs")
+
+    results = []
+
+    for variant in deployed(variants(4)):
+        for given in range(3, len(usual) + 1):
+            division = peak_cpus() if given <= len(peak) else nullcontext()
+
+            with division:
+                before = OPTIONS["server_cpus"]
+                OPTIONS["server_cpus"] = ",".join(usual[:given])
+
+                try:
+                    with Running(variant, logs) as server:
+                        for kind in ("hello", "computes"):
+                            results.append(
+                                cell(
+                                    server,
+                                    KINDS[kind],
+                                    64,
+                                    0,
+                                    5,
+                                    2,
+                                    kind=kind,
+                                    cores=given,
+                                    load="peak",
+                                )
+                            )
+                finally:
+                    OPTIONS["server_cpus"] = before
+
+    return results
+
+
 def rates(logs: Path) -> list[dict[str, Any]]:
     """What a hello costs each server as the load grows, short of its peak."""
 
@@ -2299,6 +2347,7 @@ SCENARIOS = {
     "uneven": uneven,
     "sharing": sharing,
     "workers": workers,
+    "cores": cores,
     "rates": rates,
     "loops": loops,
     "pool": pool,

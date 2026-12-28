@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 import sys
 from pathlib import Path
 from typing import Any
@@ -47,8 +48,14 @@ FRONTS = {
     "nginx-tcp-keepalive": ("nginx, TCP, keepalive", "#f2a600"),
     "nginx-tcp-close": ("nginx, TCP, connection per request", "#ee7fac"),
 }
+WORKER, EDGE = "#257de0", "#b35309"
 SERVERS = ["muru-wsgi", "gunicorn", "granian-wsgi", "muru-asgi", "uvicorn", "granian-asgi"]
-NOTE = "Linux VM, servers on 6 CPUs, load generator on 2."
+NOTE = "Linux, servers and load generator on separate cores."
+
+# Which way is better goes at the top right of every chart, so that nobody
+# has to work it out from the title.
+
+HIGHER, LOWER = "Higher is better", "Lower is better"
 Cells = list[dict[str, Any]]
 
 
@@ -76,8 +83,10 @@ def short(value: float) -> str:
     return f"{value:.1f}" if value >= 1 else f"{value:.2f}"
 
 
-def document(width: int, height: int, title: str, subtitle: str, body: list[str]) -> str:
-    """The SVG document: a white card with a title and a line under it."""
+def document(
+    width: int, height: int, title: str, subtitle: str, body: list[str], better: str
+) -> str:
+    """The SVG document: a white card with a title, which way is better, and a line under them."""
 
     return "\n".join(
         [
@@ -85,6 +94,7 @@ def document(width: int, height: int, title: str, subtitle: str, body: list[str]
             f'width="{width}" height="{height}" {FONT} role="img" aria-label="{title}">',
             f'<rect width="{width}" height="{height}" rx="8" fill="{SURFACE}" stroke="{GRID}"/>',
             text(20, 28, title, 14, INK, weight="600"),
+            text(width - 20, 28, better, 12, INK, "end", "600"),
             text(20, 46, subtitle, 12, MUTED),
             *body,
             "</svg>",
@@ -348,7 +358,7 @@ def share(cells: Cells, out: Path) -> None:
     )
     title = "Muru's own time as a percentage of the response time"
     (out / "muru-share.svg").write_text(
-        document(520, 360, title, f"At 50% of capacity. Log scale. {NOTE}", body)
+        document(520, 360, title, f"At 50% of capacity. Log scale. {NOTE}", body, LOWER)
     )
 
 
@@ -388,7 +398,7 @@ def uneven(cells: Cells, out: Path) -> None:
             ["50% load", "75% load"],
             [COLOR[m] for m in members],
             values,
-            120,
+            80,
             interface.upper(),
         )
 
@@ -405,7 +415,7 @@ def uneven(cells: Cells, out: Path) -> None:
 
     title = "90th percentile response time when 2 requests in 100 are slow, ms"
     subtitle = f"Every request 1 ms of Python, 2% of them 50 ms more; 4 processes each. {NOTE}"
-    (out / "uneven-p90.svg").write_text(document(900, 345, title, subtitle, body))
+    (out / "uneven-p90.svg").write_text(document(900, 345, title, subtitle, body, LOWER))
 
     values = [
         [
@@ -419,11 +429,321 @@ def uneven(cells: Cells, out: Path) -> None:
         20, 70, ["2 requests a connection", "256 connections kept open for the run"], shades
     )
     body += bar_panel(
-        62, 112, 800, 190, [names[key] for key in SERVERS], shades, values, 160, "Milliseconds"
+        62, 112, 800, 190, [names[key] for key in SERVERS], shades, values, 120, "Milliseconds"
     )
     title = "90th percentile response time when 2 requests in 100 are slow, by how clients connect"
     subtitle = f"The same requests at the same rate, at 75% load. {NOTE}"
-    (out / "connections-p90.svg").write_text(document(900, 345, title, subtitle, body))
+    (out / "connections-p90.svg").write_text(document(900, 345, title, subtitle, body, LOWER))
+
+
+def rates(cells: Cells, peaks: Cells, out: Path) -> None:
+    """The CPU a hello world takes at four rates and at each server's peak."""
+
+    names = {c["variant"]: c["label"] for c in cells}
+    colors = [COLOR[key] for key in SERVERS]
+    steps = (300, 1000, 3000, 10000)
+    rows = [[pick(cells, variant=key, rate=rate) for key in SERVERS] for rate in steps]
+    rows.append([pick(peaks, variant=key, load="peak") for key in SERVERS])
+    print("RATES rate | cpu ms, mean ms; cpu by part | " + ", ".join(SERVERS))
+
+    for rate, row in zip([*steps, "peak"], rows, strict=True):
+        print(
+            f"{rate} | "
+            + " | ".join(
+                f"{c['cpu_ms_per_request']:.3f}, {c['mean_ms']:.2f}; "
+                + ", ".join(f"{part} {ms:.3f}" for part, ms in c["cpu_ms_by_part"].items())
+                for c in row
+            )
+        )
+
+    values = [[c["cpu_ms_per_request"] for c in row] for row in rows]
+    groups = [f"{rate:,} a second" for rate in steps] + ["Peak"]
+    body = legend(20, 70, [names[key] for key in SERVERS], colors)
+    body += bar_panel(62, 112, 860, 190, groups, colors, values, 0.6, "Milliseconds")
+    title = "CPU time for a 14 byte response, by the requests sent a second"
+    (out / "rates-cpu.svg").write_text(document(960, 345, title, NOTE, body, LOWER))
+
+
+def served(cell: dict[str, Any], *names: str) -> float:
+    """A figure of how a server shared requests out: the median of the cell's runs."""
+
+    found = []
+
+    for run in cell["runs"]:
+        value = run["served"]
+
+        for name in names:
+            value = value[name]
+
+        found.append(float(value))
+
+    return statistics.median(found)
+
+
+def sharing(cells: Cells, out: Path) -> None:
+    """How often each server gave a request to a worker when another had fewer."""
+
+    names = {c["variant"]: c["label"] for c in cells}
+    colors = [COLOR[key] for key in SERVERS]
+    body = legend(20, 70, [names[key] for key in SERVERS], colors)
+    groups = [
+        "Computing, 50% load",
+        "Computing, 75% load",
+        "Waiting, 50% load",
+        "Waiting, 75% load",
+    ]
+    print("SHARING front mix load | busier worker %, chance %, sharing; busiest %; p50/p90/p99")
+
+    for position, (front, heading) in enumerate(
+        (("", "Nothing in front, percent"), ("nginx-unix-keepalive", "Behind nginx, percent"))
+    ):
+        values = []
+
+        for mix in ("computes", "waits"):
+            for load in (0.5, 0.75):
+                row = [
+                    pick(cells, variant=key, front=front, mix=mix, utilization=load)
+                    for key in SERVERS
+                ]
+                values.append([100 * served(c, "placement", "misplaced") for c in row])
+                print(
+                    f"{front or 'none'} {mix} {load} | "
+                    + " | ".join(
+                        f"{100 * served(c, 'placement', 'misplaced'):.1f},"
+                        f" {100 * served(c, 'placement', 'by_chance'):.0f},"
+                        f" {served(c, 'placement', 'sharing'):.2f};"
+                        f" {100 * served(c, 'busiest_share'):.0f};"
+                        f" {served(c, 'quick', 'p50'):.1f}/{served(c, 'quick', 'p90'):.1f}"
+                        f"/{served(c, 'quick', 'p99'):.0f}"
+                        for c in row
+                    )
+                )
+
+        body += bar_panel(62, 112 + position * 250, 860, 170, groups, colors, values, 100, heading)
+
+    title = "Requests given to a worker when another had fewer in progress"
+    subtitle = f"4 worker processes each; visits arriving at random moments. {NOTE}"
+    (out / "sharing.svg").write_text(document(960, 580, title, subtitle, body, LOWER))
+
+
+def workers(cells: Cells) -> None:
+    """Each server's peak with 1 to 4 worker processes, for the pages' tables."""
+
+    print("WORKERS path | rps with 1 to 4 workers, times one | " + ", ".join(SERVERS))
+
+    for path in ("/hello", "/cpu?ms=5", "/wait?ms=30&cpu=3"):
+        rows = [
+            [pick(cells, variant=key, path=path, processes=n)["rps"] for n in (1, 2, 3, 4)]
+            for key in SERVERS
+        ]
+        print(
+            f"{path} | "
+            + " | ".join(
+                " ".join(f"{rps:.0f}" for rps in row) + f" x{row[-1] / row[0]:.2f}" for row in rows
+            )
+        )
+
+
+def counted_panel(
+    x0: float,
+    y0: float,
+    width: float,
+    height: float,
+    groups: list[str],
+    counts: tuple[int, ...],
+    bars: list[list[tuple[float, float, str]]],
+    high: float,
+    heading: str,
+    unit: str = "",
+    cap: tuple[float, str] | None = None,
+) -> list[str]:
+    """Grouped bars for a count that rises within each group: (value, edge's part, label) each.
+
+    The count is under each bar and the group under those, and a dashed
+    line marks the most there could be, where there is a `cap`.
+    """
+
+    def sy(value: float) -> float:
+        return y0 + height - value / high * height
+
+    out = [text(x0, y0 - 14, heading, 12, INK, weight="600")]
+    group_width = width / len(groups)
+    bar = 27.0
+
+    for tick in range(int(high) + 1):
+        out.append(
+            f'<line x1="{x0}" x2="{x0 + width}" y1="{sy(tick):.1f}" y2="{sy(tick):.1f}" '
+            f'stroke="{GRID}"/>'
+        )
+        out.append(text(x0 - 6, sy(tick) + 4, f"{tick}{unit}", 11, MUTED, "end"))
+
+    for g, group in enumerate(groups):
+        left = x0 + g * group_width + (group_width - len(counts) * (bar + 3)) / 2
+        middle = x0 + (g + 0.5) * group_width
+        out.append(text(middle, y0 + height + 33, group, 12, INK, "middle"))
+
+        for n, count in enumerate(counts):
+            value, edge, label = bars[g][n]
+            x, bottom = left + n * (bar + 3), y0 + height
+            top = sy(value)
+
+            if edge:
+                out.append(
+                    f'<rect x="{x:.1f}" y="{sy(edge):.1f}" width="{bar}" '
+                    f'height="{bottom - sy(edge):.1f}" fill="{EDGE}"/>'
+                )
+                bottom = sy(edge) - 1.5
+
+            out.append(
+                f'<path d="M{x:.1f},{bottom:.1f} V{top + 4:.1f} Q{x:.1f},{top:.1f} '
+                f"{x + 4:.1f},{top:.1f} H{x + bar - 4:.1f} Q{x + bar:.1f},{top:.1f} "
+                f'{x + bar:.1f},{top + 4:.1f} V{bottom:.1f} Z" fill="{WORKER}"/>'
+            )
+            out.append(text(x + bar / 2, y0 + height + 15, str(count), 11, MUTED, "middle"))
+
+            # Under a cap there may be no room above a bar for its label.
+
+            if cap:
+                out.append(text(x + bar / 2, top + 14, label, 10, SURFACE, "middle", "600"))
+            else:
+                out.append(text(x + bar / 2, top - 4, label, 10, INK, "middle"))
+
+    if cap:
+        most, name = cap
+        out.append(
+            f'<line x1="{x0}" x2="{x0 + width}" y1="{sy(most):.1f}" y2="{sy(most):.1f}" '
+            f'stroke="{INK}" stroke-width="1.5" stroke-dasharray="6 4"/>'
+        )
+        out.append(text(x0 + width, sy(most) - 5, name, 11, INK, "end", "600"))
+
+    return out
+
+
+def used(cell: dict[str, Any], part: str = "") -> float:
+    """The cores a server kept busy, or one part of it did."""
+
+    each = cell["cpu_ms_by_part"].get(part, 0.0) if part else cell["cpu_ms_per_request"]
+    return float(cell["rps"] * each / 1000)
+
+
+def rate_label(rps: float) -> str:
+    return f"{rps / 1000:.0f}k" if rps >= 9950 else f"{rps / 1000:.1f}k"
+
+
+def capped(cells: Cells, given: Cells, out: Path) -> None:
+    """The cores each server used as it was given more workers, and then more cores."""
+
+    names = {c["variant"]: c["label"] for c in cells}
+    groups = [names[key] for key in SERVERS]
+    counts = (1, 2, 3, 4)
+    print("CAPPED workers | rps, cores used, of which the edge | " + ", ".join(SERVERS))
+    rows = [
+        [pick(cells, variant=key, path="/hello", processes=n) for n in counts] for key in SERVERS
+    ]
+
+    for n, row in zip(counts, zip(*rows, strict=True), strict=True):
+        print(
+            f"{n} | "
+            + " | ".join(f"{c['rps']:.0f}, {used(c):.2f}, {used(c, 'edge'):.2f}" for c in row)
+        )
+
+    body = legend(20, 70, ["Worker processes", "Muru's edge"], [WORKER, EDGE])
+    body += counted_panel(
+        62,
+        118,
+        880,
+        150,
+        groups,
+        counts,
+        [[(used(c), used(c, "edge"), f"{used(c):.1f}") for c in row] for row in rows],
+        5,
+        "Cores used, by the number of workers",
+        cap=(5, "5 cores available"),
+    )
+    body += counted_panel(
+        62,
+        352,
+        880,
+        150,
+        groups,
+        counts,
+        [[(c["rps"] / row[0]["rps"], 0, rate_label(c["rps"])) for c in row] for row in rows],
+        4,
+        "Requests a second compared with 1 worker, by the number of workers. Higher is better",
+        unit="x",
+    )
+    title = "Cores used and requests answered at the peak, as workers are added"
+    subtitle = f"A 14 byte response. {NOTE}"
+    (out / "workers-cores.svg").write_text(document(960, 555, title, subtitle, body, ""))
+
+    counts = (3, 4, 5, 6)
+    print("CORES kind cores | rps, cores used, client's CPUs | " + ", ".join(SERVERS))
+    body = []
+
+    for position, (kind, heading) in enumerate(
+        (("hello", "A 14 byte response"), ("computes", "5 ms of Python"))
+    ):
+        rows = [[pick(given, variant=key, kind=kind, cores=n) for n in counts] for key in SERVERS]
+
+        for n, row in zip(counts, zip(*rows, strict=True), strict=True):
+            print(
+                f"{kind} {n} | "
+                + " | ".join(f"{c['rps']:.0f}, {used(c):.2f}, {client(c):.2f}" for c in row)
+            )
+
+        bars = [
+            [
+                (
+                    c["rps"] / row[0]["rps"],
+                    0.0,
+                    rate_label(c["rps"]) if kind == "hello" else f"{c['rps']:.0f}",
+                )
+                for c in row
+            ]
+            for row in rows
+        ]
+        body += counted_panel(
+            62,
+            90 + position * 215,
+            880,
+            130,
+            groups,
+            counts,
+            bars,
+            2.2,
+            f"{heading}: requests a second compared with 3 cores, by the number of cores",
+            unit="x",
+        )
+
+    title = "Peak requests a second from 4 workers, as the server is given more cores"
+    (out / "cores-peak.svg").write_text(document(960, 485, title, NOTE, body, HIGHER))
+
+
+def client(cell: dict[str, Any]) -> float:
+    """The CPUs the load generator kept busy, counting a hardware thread as one."""
+
+    busy = statistics.median(float(run["client_cpu_s"]) for run in cell["runs"])
+    return busy / float(cell["seconds"])
+
+
+def loops(cells: Cells) -> None:
+    """Muru's ASGI workers on asyncio and on uvloop."""
+
+    print("LOOPS path load | asyncio, uvloop: rps, mean ms, cpu ms")
+
+    for path, load in (
+        ("/hello", "peak"),
+        ("/hello", "idle"),
+        ("/cpu?ms=1", "peak"),
+        ("/wait?ms=30&cpu=3", "peak"),
+    ):
+        row = [pick(cells, path=path, load=load, loop=loop) for loop in ("asyncio", "uvloop")]
+        print(
+            f"{path} {load} | "
+            + " | ".join(
+                f"{c['rps']:.0f}, {c['mean_ms']:.3f}, {c['cpu_ms_per_request']:.3f}" for c in row
+            )
+        )
 
 
 def pool(cells: Cells, out: Path) -> None:
@@ -463,7 +783,7 @@ def pool(cells: Cells, out: Path) -> None:
         "4 processes of 8 threads each, every server at the same request rates;"
         f" bars over 200 ms are cut off and labeled. {NOTE}"
     )
-    (out / "sync-pool-p90.svg").write_text(document(960, 580, title, subtitle, body))
+    (out / "sync-pool-p90.svg").write_text(document(960, 580, title, subtitle, body, LOWER))
 
 
 def accept(cells: Cells) -> None:
@@ -518,11 +838,11 @@ def proxy(
     body += legend(20, 90, legend_names[3:], colors[3:])
     values = [[cell(front, key, load="peak")["rps"] / 1000 for front in FRONTS] for key in SERVERS]
     body += bar_panel(
-        62, 130, 860, 200, groups, colors, values, 300, "Thousands of requests a second"
+        62, 130, 860, 200, groups, colors, values, 200, "Thousands of requests a second"
     )
     title = "Peak requests a second for a 14 byte response, with and without nginx in front"
     subtitle = f"64 connections; nginx counted on the servers' CPUs. {NOTE}"
-    (out / "proxy-peak.svg").write_text(document(960, 375, title, subtitle, body))
+    (out / "proxy-peak.svg").write_text(document(960, 375, title, subtitle, body, HIGHER))
 
     body = legend(20, 70, legend_names[:3], colors[:3])
     body += legend(20, 90, legend_names[3:], colors[3:])
@@ -530,7 +850,7 @@ def proxy(
     body += bar_panel(62, 130, 860, 200, groups, colors, values, 100, "Milliseconds")
     title = "90th percentile response time when 2 requests in 100 are slow, with and without nginx"
     subtitle = f"At 50% load; bars over 100 ms are cut off at the top and labeled. {NOTE}"
-    (out / "proxy-uneven-p90.svg").write_text(document(960, 375, title, subtitle, body))
+    (out / "proxy-uneven-p90.svg").write_text(document(960, 375, title, subtitle, body, LOWER))
 
 
 def resumed(cell: dict[str, Any]) -> float:
@@ -605,11 +925,11 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
     series = ["No proxy, no TLS", "No proxy, TLS", "Behind nginx, no TLS", "Behind nginx, TLS"]
     body = legend(20, 70, series, shades)
     body += bar_panel(
-        62, 112, 860, 190, [names[key] for key in keys], shades, drawn, 0.8, "Milliseconds"
+        62, 112, 860, 190, [names[key] for key in keys], shades, drawn, 1.6, "Milliseconds"
     )
     title = "CPU time for a request on a connection of its own, without and with TLS"
     subtitle = f"A 14 byte response; nginx's CPU is counted with the server's. {NOTE}"
-    (out / "tls-cpu.svg").write_text(document(960, 345, title, subtitle, body))
+    (out / "tls-cpu.svg").write_text(document(960, 345, title, subtitle, body, LOWER))
 
     # From the figure a benchmark usually gives to the one a deployment sees.
 
@@ -630,14 +950,14 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
         list(setups),
         colors,
         list(setups.values()),
-        300,
+        200,
         "Thousands of requests a second",
     )
     title = (
         "Peak requests a second for a 14 byte response, from the headline setup to a deployed one"
     )
     subtitle = f"A new connection is made for each request, except in the first group. {NOTE}"
-    (out / "tls-peak.svg").write_text(document(960, 375, title, subtitle, body))
+    (out / "tls-peak.svg").write_text(document(960, 375, title, subtitle, body, HIGHER))
 
 
 def idle(cells: Cells) -> None:
@@ -707,12 +1027,12 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
     groups = ["No CPU load"] + [f"{round(share * 100)}% CPU load" for share in loads[1:]]
     body = legend(20, 70, [name for name, _ in list(ARRANGED.values())[:3]], colors[:3])
     body += legend(20, 90, [name for name, _ in list(ARRANGED.values())[3:]], colors[3:])
-    body += bar_panel(62, 130, 860, 200, groups, colors, values, 400, "Milliseconds")
+    body += bar_panel(62, 130, 860, 200, groups, colors, values, 280, "Milliseconds")
     title = (
         "How late events reach 2,000 open streams, 99th percentile, as CPU views load the workers"
     )
     subtitle = f"One event a second on each stream; the middle of three starts. {NOTE}"
-    (out / "mixed-stream-lateness.svg").write_text(document(960, 375, title, subtitle, body))
+    (out / "mixed-stream-lateness.svg").write_text(document(960, 375, title, subtitle, body, LOWER))
 
     print("MIXED limit: streams opened, CPU requests sent / answered 200 / other")
 
@@ -774,7 +1094,7 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
     )
     title = "Requests served at 90% of capacity, for a view that awaits 50 ms, by concurrency"
     subtitle = f"4 ASGI worker processes; concurrency is each worker's. {NOTE}"
-    (out / "concurrency-served.svg").write_text(document(960, 355, title, subtitle, body))
+    (out / "concurrency-served.svg").write_text(document(960, 355, title, subtitle, body, HIGHER))
 
     print("MIXED capacity: streams, every, opened, lateness p50/p99, cpu, edge and worker MB, fds")
 
@@ -810,7 +1130,12 @@ def main() -> int:
     modes(load("hello"), load("share"))
     hello(production(load("hello")))
     share(production(load("share")), out)
+    rates(production(load("rates")), production(load("hello")), out)
     uneven(production(load("uneven")), out)
+    sharing(production(load("sharing")), out)
+    workers(production(load("workers")))
+    capped(production(load("workers")), production(load("cores")), out)
+    loops(load("loops"))
     pool(production(load("pool")), out)
     accept(load("accept"))
     fronts = {front: production(load(f"proxy-{front}")) for front in FRONTS if front}
@@ -825,17 +1150,13 @@ def main() -> int:
     )
     idle(production(load("idle")))
 
-    # The mixed scenario's results are from a run of their own.
-
-    if (source / "mixed-load.json").exists():
-        mixed(
-            load("mixed-load"),
-            load("mixed-limit"),
-            load("mixed-concurrency"),
-            load("mixed-capacity"),
-            out,
-        )
-
+    mixed(
+        load("mixed-load"),
+        load("mixed-limit"),
+        load("mixed-concurrency"),
+        load("mixed-capacity"),
+        out,
+    )
     return 0
 
 

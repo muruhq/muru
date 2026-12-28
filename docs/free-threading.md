@@ -10,6 +10,15 @@ says what the free-threaded build changes for a web application, what it
 costs, how to set `processes` and `threads` on it, and when to stay with
 the usual build.
 
+It is also about where threads stop helping. Taking the GIL away does not
+make an application run on every core. It uncovers whatever its threads
+have to take turns for next: the objects they share, the locks they hold,
+or the one event loop of a worker. The measurements bring these out one at
+a time, so that you can look for them in your own application.
+
+The peaks here belong to a machine that gave the servers 6 cores. How the
+figures change from one column to the next says more than how high they are.
+
 ## The difference in brief
 
 **With the GIL**, threads help a worker that waits and not one that
@@ -37,6 +46,7 @@ process can work on at once.
 | To use every core | a process for each core | one process or several, as far as the code lets its threads run side by side |
 | Memory of one process | less | more |
 | An ASGI worker's event loop | one, on one core | one, on one core |
+| What limits a process that computes | one core, whatever the threads do | the cores, or what its threads [share](#threads-that-share-objects) and [lock](#how-long-a-lock-is-held) |
 
 ## Whether it suits an application
 
@@ -71,10 +81,14 @@ process can work on at once.
 ### What can go wrong
 
 - **The threads may hold each other up.** A page rendered by Django
-  gained much less from more threads than a plain loop did, and lost part
-  of the gain again past 4 threads. [A framework's
+  gained much less from more threads than a plain loop did. [A framework's
   page](#a-frameworks-page) has the figures. Measure your own application
   before you give one process all the work.
+
+- **A lock that is held for long becomes the limit.** With the GIL,
+  threads that compute take turns anyway, so nobody notices a lock around a
+  slow piece of work. Without it, that lock is what makes them take turns.
+  [How long a lock is held](#how-long-a-lock-is-held) measures it.
 
 - **An extension module can turn the GIL back on.** A compiled module
   that does not declare itself safe without the GIL turns it on for the
@@ -108,17 +122,17 @@ Here one process of one thread did five kinds of work, each as fast as
 it could. The last column is the change in requests a second from 3.15
 to 3.15t:
 
-| One process of one thread, requests a second | 3.15 | 3.15t | Change |
+| One process of one thread, requests a second (higher is better) | 3.15 | 3.15t | Change |
 | --- | --- | --- | --- |
-| A 14 byte response | 11,463 | 11,604 | +1% |
-| A plain loop of 2 ms | 491 | 474 | -4% |
-| Making, sorting and dropping 3,000 objects | 1,623 | 1,621 | none |
-| Encoding and decoding JSON | 679 | 600 | -12% |
-| A Django page with a table of 100 rows | 311 | 274 | -12% |
+| A 14 byte response | 11,567 | 11,349 | -2% |
+| A plain loop of 2 ms | 450 | 410 | -9% |
+| Making, sorting and dropping 3,000 objects | 811 | 784 | -3% |
+| Encoding and decoding JSON | 378 | 338 | -11% |
+| A Django page with a table of 100 rows | 97 | 83 | -15% |
 
-Most of what a view does cost little or nothing more. JSON and the
-Django page, which are closer to what real views do, served an eighth
-fewer requests.
+Making objects and answering a small request cost little more. The rest
+served a tenth or so fewer requests, and the Django page, which is closest
+to what real views do, 15% fewer.
 
 ## Processes or threads
 
@@ -127,11 +141,10 @@ anything between. With the GIL the split decides how many cores the
 application can use. These measurements take one total, spread it four
 ways, and compare the two builds. The servers had 6 CPUs.
 
-The first three handlers compute in a plain loop and touch nothing that
-another thread uses. They show the most that the free-threaded build can
-give. [Threads that share objects](#threads-that-share-objects) and [a
-framework's page](#a-frameworks-page) come after them, and are closer to
-a real application.
+The three handlers compute in a plain loop and touch nothing that another
+thread uses, so they show the most that the free-threaded build can give.
+[Where threads hold each other up](#where-threads-hold-each-other-up) comes
+after them, and is closer to a real application.
 
 ```{image} images/performance/free-split-peak.svg
 :alt: Peak requests a second for three handlers, for 16 threads split into 1, 2, 4 and 8 processes, with the GIL and free-threaded
@@ -143,73 +156,84 @@ a real application.
 Each request computes for 2 ms and waits for nothing. This is where the
 GIL matters most:
 
-| Requests a second, peak, 2 ms of Python | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| Requests a second, peak, 2 ms of Python (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 500 | 904 | 1,544 | 1,792 |
-| 3.15t | 1,829 | 1,751 | 1,690 | 1,898 |
+| 3.15 | 490 | 968 | 1,931 | 2,648 |
+| 3.15t | 2,362 | 2,427 | 2,430 | 2,443 |
 
-- **One process served 3.7 times as many requests without the GIL.**
+- **One process served 4.8 times as many requests without the GIL.**
   With it, the 16 threads had one core between them.
 
 - **The split hardly mattered without the GIL.** One free-threaded
-  process served as many requests as 8 processes with the GIL.
+  process served 9 in 10 of what 8 processes with the GIL did, and so did
+  every other split.
 
-- **Eight processes served about the same on either build.** Each
-  process has its own GIL, so there was little left to remove.
+- **With 8 processes, the build with the GIL served 8% more.** Each process
+  has its own GIL, so there was little left to remove, and its Python is a
+  little faster.
 
 A peak says how much a server can do. What a visitor notices is the
 response time at an ordinary load. The next table sends every split the
-same 1,344 requests a second, which is three quarters of what 8
+same 1,986 requests a second, which is three quarters of what 8
 processes with the GIL could serve:
 
-| 90th percentile at 1,344 requests a second, ms | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| 90th percentile at 1,986 requests a second, ms (lower is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | cannot serve it | cannot serve it | 3.2 | 3.8 |
-| 3.15t | 2.9 | 3.2 | 3.8 | 3.7 |
+| 3.15 | cannot serve it | cannot serve it | 185 | 3.8 |
+| 3.15t | 5.3 | 4.9 | 4.7 | 4.7 |
 
 Where the table says a split cannot serve the load, requests arrived
 faster than it could answer them, so the queue grew for as long as they
-were sent. Where the load could be served, the two builds answered in
-about the same time.
+were sent. Four processes with the GIL could only just not keep up, at a
+peak of 1,931 a second. Where the load could be served, the two builds
+answered within about a millisecond of each other.
 
 ### Handlers that wait
 
 Each request computes for 2 ms and then waits for 20 ms, as a view that
 queries a database does:
 
-| Requests a second, peak, 2 ms of Python and a 20 ms wait | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| Requests a second, peak, 2 ms of Python and a 20 ms wait (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 498 | 696 | 696 | 694 |
-| 3.15t | 699 | 697 | 692 | 697 |
+| 3.15 | 481 | 719 | 711 | 712 |
+| 3.15t | 704 | 704 | 704 | 705 |
 
 Sixteen threads that each spend about 22 ms on a request can serve about
 700 a second, and every arrangement but one did. The one that fell short
-was a single process with the GIL. At 2 ms of Python a request, one core
-can serve no more than 500 a second, however many threads are waiting.
-With 2 processes or more, the build made no difference.
+was a single process with the GIL. At over 2 ms of CPU a request, one core
+can serve no more than about 480 a second, however many threads are
+waiting. With 2 processes or more, the build made no difference.
 
 ### Handlers that compute and wait
 
 Most views do some of each. Here a request computes for 10 ms and waits
 for 20 ms:
 
-| Requests a second, peak, 10 ms of Python and a 20 ms wait | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| Requests a second, peak, 10 ms of Python and a 20 ms wait (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 98 | 176 | 294 | 355 |
-| 3.15t | 342 | 325 | 310 | 356 |
+| 3.15 | 103 | 199 | 392 | 511 |
+| 3.15t | 472 | 478 | 482 | 482 |
 
-The next table sends every split 266 requests a second, three quarters
+The next table sends every split 384 requests a second, three quarters
 of what 8 processes with the GIL could serve. A request with nothing in
-its way takes 30 ms:
+its way takes about 31 ms:
 
-| 90th percentile at 266 requests a second, ms | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| 90th percentile at 384 requests a second, ms (lower is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | cannot serve it | cannot serve it | 65 | 46 |
-| 3.15t | 33 | 36 | 35 | 37 |
+| 3.15 | cannot serve it | cannot serve it | 42 | 31 |
+| 3.15t | 35 | 35 | 34 | 34 |
 
-With the GIL, requests waited for each other's turns even where the
-server kept up. Without it, every split answered nine requests in ten in
-little more than the 30 ms that the work takes.
+With 8 processes the build with the GIL was as quick as the work allows.
+With 4 it was at the edge of what it could serve, and requests waited for
+each other's turns. Without the GIL, every split answered nine requests in
+ten within 35 ms.
+
+## Where threads hold each other up
+
+Without the GIL, a process is limited by what its threads still have to
+take turns for. Three cases follow: objects that every thread uses, a lock
+held for longer and longer, and a page from a real framework, which has
+both.
 
 ### Threads that share objects
 
@@ -229,25 +253,138 @@ served as with one thread, so with 4 threads the best possible is 4:
 :width: 100%
 ```
 
-| One free-threaded process, requests served compared with 1 thread | 2 threads | 4 threads | 6 threads |
+| One free-threaded process, requests served compared with 1 thread (higher is better) | 2 threads | 4 threads | 6 threads |
 | --- | --- | --- | --- |
-| A plain loop | 2.0 | 3.5 | 3.4 |
-| Reading 1,000 objects the thread made itself | 1.9 | 3.3 | 3.5 |
-| Reading 1,000 objects that every thread reads | 1.8 | 3.1 | 3.1 |
-| Computing, and taking a shared lock 100 times | 1.8 | 3.2 | 3.0 |
-| Rendering a Django page | 1.6 | 2.4 | 1.7 |
+| A plain loop | 2.1 | 4.1 | 4.7 |
+| Reading 1,000 objects the thread made itself | 2.0 | 3.9 | 4.4 |
+| Reading 1,000 objects that every thread reads | 1.6 | 2.5 | 2.6 |
+| Computing, and taking a shared lock 100 times | 2.0 | 3.7 | 4.4 |
+| Rendering a Django page | 1.6 | 2.5 | 3.2 |
 
-- **Simple sharing cost little.** Reading the same 1,000 objects from
-  every thread, or holding a lock for a moment 100 times in a request,
-  took a tenth or less off what 4 threads served.
+- **Threads that share nothing gained a full core each up to 4.** Past
+  that, 6 threads served 4.4 to 4.7 times what one did. The servers had 6
+  cores, and Muru's edge needs some of them too.
 
-- **The Django page was different.** Four threads served 2.4 times what
-  one did, and 6 threads served fewer requests than 4. Each request took
-  3.6 ms of CPU on one thread, 5.6 ms among 4 and 9.5 ms among 6.
+- **Reading the same objects cost much more than reading separate ones.**
+  With 4 threads reading the same 1,000 objects, the process served 2.5
+  times what one thread did, and with 6 hardly more. Reading objects of
+  their own, 4 threads served 3.9 times. The work is the same, but each
+  request took 2.1 ms of CPU among 4 threads instead of 1.4 ms alone,
+  since the threads kept taking the objects' reference counts from each
+  other.
 
-- **No work gained much past 4 threads here.** The computer has 4 fast
-  cores, and the rest are slower, so the fifth and sixth threads had less
-  to add on this machine than they may have on a server.
+- **A lock held for a moment cost little.** Taking a shared lock 100 times
+  in a request, each time for one update of a dictionary, took a tenth off
+  what 4 threads served.
+
+- **The Django page was held up as much as the shared objects.** Four
+  threads served 2.5 times what one did, and six 3.2 times. Each request
+  took 12 ms of CPU on one thread, 19 ms among 4 and 21 ms among 6.
+
+### How long a lock is held
+
+A lock lets one thread through at a time. Where threads sharing objects
+make each request dearer, a lock puts a ceiling on the whole process, and
+no number of threads or cores lifts it:
+
+> requests a second, at most = 1,000 ÷ the milliseconds each request holds
+> the lock
+
+A lock held for 5 ms in every request limits a process to 200 requests a
+second. Held for 0.1 ms, the limit is 10,000. Such locks are found around
+rebuilding a cache, around a library that is not safe to call from several
+threads, and in code that was made safe for threads by locking all of it.
+
+Here each request computed for 10 ms in all, and held a lock shared by the
+threads of its process for 0, 0.1, 1 or 5 ms of them. Every case does the
+same work, so what differs is the lock:
+
+```{image} images/performance/free-locks.svg
+:alt: Peak requests a second for a handler that computes for 10 ms, by how long it holds a shared lock, for 16 threads split into 1, 2, 4 and 8 processes, with the GIL and free-threaded
+:width: 100%
+```
+
+| Requests a second, peak, 10 ms of Python (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| --- | --- | --- | --- | --- |
+| 3.15t, no lock | 530 | 527 | 528 | 529 |
+| 3.15t, held for 0.1 ms | 527 | 526 | 529 | 529 |
+| 3.15t, held for 1 ms | 491 | 515 | 527 | 528 |
+| 3.15t, held for 5 ms | 182 | 359 | 503 | 526 |
+| 3.15, no lock | 103 | 201 | 393 | 570 |
+| 3.15, held for 0.1 ms | 101 | 201 | 391 | 573 |
+| 3.15, held for 1 ms | 101 | 199 | 390 | 575 |
+| 3.15, held for 5 ms | 101 | 199 | 390 | 575 |
+
+- **A lock held for 1 ms or less mattered little.** At 0.1 ms it made no
+  difference, and at 1 ms, a tenth of the request, one process of 16
+  threads served 7% less.
+
+- **Held for 5 ms, half the request, it took two thirds of what one process
+  served.** 182 requests a second is just under the ceiling of 200. The
+  other threads were waiting for the lock, and the cores were idle.
+
+- **More processes lifted the ceiling, since each has a lock of its own.**
+  Two served 359 requests a second, close to two ceilings of 200. With 4
+  the ceiling was above what the cores could do, and with 8 the lock made
+  no difference.
+
+- **With the GIL the lock changed nothing.** Threads that compute take
+  turns already, and holding a lock as well makes them wait no longer. So
+  an application can carry a costly lock for years, and show it only when
+  it moves to a free-threaded build.
+
+The ceiling shows only near it. At 61 requests a second, which every case
+could serve, nine requests in ten were answered in about 13 ms on 3.15t and
+12 ms on 3.15, whatever the lock and the split.
+
+A request that also waits lets each process serve more, so it meets the
+ceiling sooner. Here each request computed for 3 ms and waited for 7 ms,
+and held the lock only while computing:
+
+| Requests a second, peak, 3 ms of Python and a 7 ms wait (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| --- | --- | --- | --- | --- |
+| 3.15t, no lock | 1,364 | 1,369 | 1,389 | 1,391 |
+| 3.15t, held for 0.1 ms | 1,353 | 1,377 | 1,384 | 1,390 |
+| 3.15t, held for 1 ms | 884 | 1,347 | 1,380 | 1,388 |
+| 3.15, no lock | 324 | 648 | 1,257 | 1,445 |
+| 3.15, held for 0.1 ms | 324 | 645 | 1,253 | 1,453 |
+| 3.15, held for 1 ms | 325 | 648 | 1,254 | 1,452 |
+
+One free-threaded process stopped at 884 requests a second when the lock
+was held for 1 ms, where it served 1,364 with no lock. With the GIL one
+process served 324 either way, the most that one core computes.
+
+**Waiting while holding a lock is worse, and it is so on both builds.** In
+the last case the request waited for 4.5 of its 7 ms with the lock held, so
+it held it for 5 ms in all. A thread that waits lets go of the GIL but not
+of the lock:
+
+| Requests a second, peak, a wait of 4.5 ms with the lock held (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| --- | --- | --- | --- | --- |
+| 3.15t | 198 | 394 | 779 | 1,345 |
+| 3.15 | 182 | 382 | 761 | 1,387 |
+
+One process then served fewer than 200 requests a second on either build,
+with the cores nearly idle. A query or a call to another service made with a
+lock held does the same.
+
+What to do about a lock:
+
+- **Work out its ceiling** from how long it is held, and compare it with the
+  requests a second each process has to serve. A lock held for a tenth of
+  a request's CPU time or less is seldom the limit.
+
+- **Hold it for less.** Compute the new value first, and take the lock only
+  to put it in place. Never wait on a database or a service with it held.
+
+- **Split the threads between more processes,** which gives each lock less
+  to do.
+
+A lock covers one process. It does not protect a file, a row or anything
+else that the processes share, so state that has to be shared needs an
+answer that works between processes, such as the database's own locks. An
+application that has always run in one process may be relying on a lock
+that stops protecting it when a second process is added.
 
 ### A framework's page
 
@@ -261,64 +398,68 @@ database.
 :width: 100%
 ```
 
-| The Django page, requests a second, peak | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| The Django page, requests a second, peak (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 312 | 608 | 1,178 | 1,404 |
-| 3.15t | 446 | 732 | 934 | 1,186 |
+| 3.15 | 76 | 194 | 382 | 552 |
+| 3.15t | 230 | 301 | 375 | 439 |
 
-- **One free-threaded process served a third of what 8 processes with
-  the GIL did.** For the plain loop, it served as many.
+- **One free-threaded process served three times what one process with the
+  GIL did,** and two fifths of what 8 processes with the GIL did. For the
+  plain loop, it served nearly as many as 8.
 
-- **From 4 processes up, the build with the GIL served more.** Each of
-  its processes has few threads competing for the GIL, and its Python is
-  a little faster.
+- **From 4 processes up, the build with the GIL served as many or more.**
+  Each of its processes has few threads competing for the GIL, and its
+  Python is a little faster.
 
 - **On the free-threaded build, more processes still helped.** Eight
-  processes of 2 threads served 2.7 times what one process of 16 did.
+  processes of 2 threads served 1.9 times what one process of 16 did.
 
-The threads were held up by what the framework shares between them, and
-not by anything in the view. Two things were found:
+The threads were held up by what the framework shares between them. Two
+things were found:
 
 - **A lock that every thread takes.** Django keeps the current language
   in an object from the `asgiref` package, which takes a lock each time
   it is read, and the filters that format dates and numbers read it for
   each value. As a test, the same page was rendered outside a server
-  with that lock taken out. Four threads then rendered 3.2 times what one
-  did, where they had rendered 2.4 times with the lock.
+  with that lock taken out. Four threads then rendered 3.8 times what one
+  did, where they had rendered 3.3 times with the lock.
 
 - **The compiled template.** Every thread walks the same template
   objects, and the reference counts of those few objects are updated by
   every thread at once.
 
+Those are not the whole of it. The test left out the site's middleware
+and the server, and with them four threads served 2.5 times what one did.
+
 Other frameworks and templates share different things, so this is a
 reason to measure, and not a figure to expect. Later versions of the
 packages may do better too: these were Django 6.1.4 and `asgiref`
-3.13.0.
+3.14.0.
 
-### Memory
+## Memory
 
 This is the memory that the host and the workers held after 20 seconds
 of requests for the Django page. Memory shared between processes is
 counted once:
 
-| Memory of the Python processes, MB | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
+| Memory of the Python processes, MB (lower is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 93 | 106 | 132 | 181 |
-| 3.15t | 155 | 199 | 274 | 427 |
+| 3.15 | 102 | 115 | 138 | 184 |
+| 3.15t | 158 | 199 | 276 | 425 |
 
 - **The free-threaded build used more memory for the same processes.**
-  It was two thirds more for one process, and more than twice as much for
-  8.
+  It was half as much again for one process, and more than twice as much
+  for 8.
 
 - **Each extra process cost more.** Going from 4 processes to 8 added
-  about 12 MB for each one with the GIL, and 38 MB without it. Muru forks
+  about 12 MB for each one with the GIL, and 37 MB without it. Muru forks
   its workers from a host that has imported the application, and what was
   imported stays shared until something writes to it. Less of it stayed
   shared on the free-threaded build.
 
-- **One free-threaded process did not save memory here.** It held 155 MB
-  and served 446 requests a second. Four processes with the GIL held
-  132 MB and served 1,178.
+- **One free-threaded process did not save memory here.** It held 158 MB
+  and served 230 requests a second. Four processes with the GIL held
+  138 MB and served 382.
 
 The sum comes out differently for an application where each process loads
 a lot of data for itself. With 1 GB of data in each process, 4 processes
@@ -329,11 +470,11 @@ of it between processes.
 
 ## Requests of uneven cost
 
-Two requests in 100 that take far longer than the rest hold up the
-others. [Performance](performance.md#requests-of-uneven-cost) measures
-how servers differ in that. With the GIL, a fast request given to a
-worker that is running a slow one takes turns with it. Without the GIL
-it has a core of its own.
+Two requests in 100 that take far longer than the rest hold up the others.
+[Load balancing](load-balancing.md#requests-of-uneven-cost) measures how
+servers differ in that. With the GIL, a fast request given to a worker that
+is running a slow one takes turns with it. Without the GIL it has a core of
+its own.
 
 These are the requests of that page: each computes for 1 ms, and 2 in
 100 compute for 50 ms more. They were sent at half, three quarters and
@@ -344,21 +485,21 @@ nine tenths of what 4 processes of 4 threads with the GIL could serve:
 :width: 100%
 ```
 
-| 90th percentile, ms | 50% load | 75% load | 90% load |
+| 90th percentile, ms (lower is better) | 50% load | 75% load | 90% load |
 | --- | --- | --- | --- |
-| 3.15, 4 processes of 4 threads | 1.4 | 6.6 | 17 |
-| 3.15t, 4 processes of 4 threads | 1.3 | 2.7 | 5.1 |
-| 3.15t, 1 process of 16 threads | 1.2 | 2.6 | 5.4 |
+| 3.15, 4 processes of 4 threads | 1.4 | 6.4 | 36 |
+| 3.15t, 4 processes of 4 threads | 1.5 | 2.0 | 3.3 |
+| 3.15t, 1 process of 16 threads | 1.5 | 1.8 | 3.7 |
 | 3.15, 1 process of 16 threads | cannot serve it | cannot serve it | cannot serve it |
 
 At half load the two builds were alike, since a fast request seldom met
-a slow one. At nine tenths load, nine requests in ten were answered in 5
-ms without the GIL, and in 17 ms with it. One free-threaded process did
-as well as four.
+a slow one. At nine tenths load, nine requests in ten were answered
+within 4 ms without the GIL, and within 36 ms with it. One free-threaded
+process did as well as four.
 
 The [request phases](howto/metrics.md#reading-the-phases) show where the
 time went. With the GIL, a request waited on average 0.2 ms for it at
-half load, 0.8 ms at three quarters and 1.8 ms at nine tenths, before
+half load, 0.8 ms at three quarters and 2.7 ms at nine tenths, before
 its handler was called. On the free-threaded build that wait is always
 0.
 
@@ -380,29 +521,29 @@ requests of uneven cost above were served by ASGI workers in two ways:
 computed on the event loop, and computed through `asyncio.to_thread`.
 There were 16 `sync_threads` in all, however many workers there were:
 
-| Requests a second, peak | 3.15 | 3.15t |
+| Requests a second, peak (higher is better) | 3.15 | 3.15t |
 | --- | --- | --- |
-| 1 worker, on the event loop | 498 | 483 |
-| 1 worker, through `to_thread` | 493 | 1,651 |
-| 4 workers, on the event loop | 1,684 | 1,703 |
-| 4 workers, through `to_thread` | 1,533 | 1,761 |
+| 1 worker, on the event loop | 476 | 428 |
+| 1 worker, through `to_thread` | 457 | 1,911 |
+| 4 workers, on the event loop | 1,895 | 1,720 |
+| 4 workers, through `to_thread` | 1,800 | 2,046 |
 
 The next table has the response times at three quarters of what the event
-loops with the GIL could serve, which was 373 requests a second for 1
-worker and 1,263 for 4:
+loops with the GIL could serve, which was 357 requests a second for 1
+worker and 1,421 for 4:
 
-| 90th percentile at 75% load, ms | 3.15 | 3.15t |
+| 90th percentile at 75% load, ms (lower is better) | 3.15 | 3.15t |
 | --- | --- | --- |
-| 1 worker, on the event loop | 101 | 101 |
-| 1 worker, through `to_thread` | 83 | 1.6 |
-| 4 workers, on the event loop | 17 | 28 |
-| 4 workers, through `to_thread` | 29 | 7.1 |
+| 1 worker, on the event loop | 74 | 92 |
+| 1 worker, through `to_thread` | 66 | 1.8 |
+| 4 workers, on the event loop | 11 | 17 |
+| 4 workers, through `to_thread` | 15 | 3.4 |
 
-- **On the event loop, the build made no difference.** The figures for 4
-  workers differ by less than one start of the same server differed from
-  the next. More cores take more `processes` on either build.
+- **On the event loop, the build with the GIL was a little better.** It
+  served about a tenth more, as its Python is faster and the handlers take
+  turns on either build. More cores take more `processes`.
 
-- **On threads, one worker served 3.3 times as many requests.** With the
+- **On threads, one worker served 4.2 times as many requests.** With the
   GIL, moving the work to threads gained nothing, since the threads took
   turns with each other and with the loop.
 
@@ -426,25 +567,25 @@ client, so one event in a hundred was later than this:
 
 With the GIL:
 
-| How late events arrived on 3.15, 99th percentile, ms | No load | 50% load | 75% load | 90% load |
+| How late events arrived on 3.15, 99th percentile, ms (lower is better) | No load | 50% load | 75% load | 90% load |
 | --- | --- | --- | --- | --- |
-| Muru WSGI, streams handed to ASGI | 1.8 | 29 | 64 | 103 |
-| Muru ASGI, CPU through `to_thread` | 1.8 | 9.3 | 35 | 68 |
-| Muru ASGI, CPU handed to WSGI | 1.9 | 13 | 33 | 41 |
-| Muru WSGI, streams in a worker group | 1.9 | 1.3 | 2.3 | 2.9 |
+| Muru WSGI, streams handed to ASGI | 1.4 | 18 | 79 | 101 |
+| Muru ASGI, CPU through `to_thread` | 1.4 | 18 | 37 | 96 |
+| Muru ASGI, CPU handed to WSGI | 1.3 | 31 | 52 | 92 |
+| Muru WSGI, streams in a worker group | 1.7 | 1.4 | 1.5 | 1.7 |
 
 Free-threaded:
 
-| How late events arrived on 3.15t, 99th percentile, ms | No load | 50% load | 75% load | 90% load |
+| How late events arrived on 3.15t, 99th percentile, ms (lower is better) | No load | 50% load | 75% load | 90% load |
 | --- | --- | --- | --- | --- |
-| Muru WSGI, streams handed to ASGI | 2.0 | 1.8 | 4.3 | 6.3 |
-| Muru ASGI, CPU through `to_thread` | 2.0 | 1.9 | 6.9 | 11 |
-| Muru ASGI, CPU handed to WSGI | 1.8 | 2.4 | 5.9 | 13 |
-| Muru WSGI, streams in a worker group | 1.9 | 2.0 | 5.1 | 6.3 |
+| Muru WSGI, streams handed to ASGI | 1.4 | 1.4 | 2.5 | 3.4 |
+| Muru ASGI, CPU through `to_thread` | 1.3 | 1.4 | 4.4 | 6.6 |
+| Muru ASGI, CPU handed to WSGI | 1.4 | 1.5 | 3.2 | 7.0 |
+| Muru WSGI, streams in a worker group | 1.7 | 1.4 | 2.3 | 3.7 |
 
 - **Without the GIL, events were close to on time however they were
-  served.** At three quarters load, one event in a hundred was 4 to 7 ms
-  late, where it had been 33 to 64 ms in the arrangements that share
+  served.** At three quarters load, one event in a hundred was 2 to 4 ms
+  late, where it had been 37 to 79 ms in the arrangements that share
   their workers with the views.
 
 - **A worker group is no longer needed for that.** It kept events on time
@@ -454,8 +595,8 @@ Free-threaded:
   cores.
 
 The views beside the streams gained too. At three quarters load the 90th
-percentile of the views was 60 ms with the GIL where WSGI workers also
-held the streams, and 3.7 ms without it.
+percentile of the views was 8.7 ms with the GIL where WSGI workers also
+held the streams, and 2.5 ms without it.
 
 ## Granian on a free-threaded build
 
@@ -479,22 +620,22 @@ with the GIL could serve:
 
 With the GIL:
 
-| 90th percentile on 3.15, ms | 50% load | 75% load |
+| 90th percentile on 3.15, ms (lower is better) | 50% load | 75% load |
 | --- | --- | --- |
-| Muru WSGI, 4 processes of 4 threads | 1.4 | 9.9 |
-| Granian WSGI | 6.6 | 17 |
-| Muru ASGI | 1.4 | 6.2 |
-| Granian ASGI | 40 | 76 |
+| Muru WSGI, 4 processes of 4 threads | 1.4 | 10 |
+| Granian WSGI | 9.3 | 26 |
+| Muru ASGI | 1.5 | 10 |
+| Granian ASGI | 40 | 85 |
 
 Free-threaded:
 
-| 90th percentile on 3.15t, ms | 50% load | 75% load |
+| 90th percentile on 3.15t, ms (lower is better) | 50% load | 75% load |
 | --- | --- | --- |
-| Muru WSGI, 4 processes of 4 threads | 1.5 | 3.1 |
-| Muru WSGI, 1 process of 16 threads | 1.3 | 3.4 |
-| Granian WSGI | 1.1 | 2.8 |
-| Muru ASGI | 1.5 | 11 |
-| Granian ASGI | 28 | 71 |
+| Muru WSGI, 4 processes of 4 threads | 1.5 | 2.1 |
+| Muru WSGI, 1 process of 16 threads | 1.5 | 2.4 |
+| Granian WSGI | 1.5 | 1.7 |
+| Muru ASGI | 1.6 | 21 |
+| Granian ASGI | 44 | 96 |
 
 - **For WSGI, the two servers were alike on the free-threaded build.**
   With the GIL, Granian's fast requests were held up more, because a
@@ -502,40 +643,62 @@ Free-threaded:
   Without the GIL its workers are threads of one process, and a fast
   request no longer takes turns with a slow one.
 
-- **For ASGI, neither server gained much.** Both compute on event loops
-  here, and a loop runs one handler at a time on either build. The three
-  starts of Muru ASGI at three quarters load were 8, 11 and 60 ms on
-  3.15t, so its 11 ms is not a sign that the build made it slower.
+- **For ASGI, neither server gained.** Both compute on event loops here,
+  and a loop runs one handler at a time on either build. A handler takes a
+  little longer on the free-threaded one, so its loops were busier at the
+  same rate, and requests waited longer.
 
 The peak for a 14 byte response, over 64 connections kept open, measures
-the servers and not the application:
+the servers and the machine, and not the application:
 
-| Requests a second, peak, 14 byte response | 3.15 | 3.15t |
+| Requests a second, peak, 14 byte response (higher is better) | 3.15 | 3.15t |
 | --- | --- | --- |
-| Muru WSGI, 4 processes of 4 threads | 61,556 | 64,191 |
-| Muru WSGI, 1 process of 16 threads | 48,348 | 76,796 |
-| Granian WSGI | 239,592 | 330,777 |
-| Muru ASGI | 56,221 | 43,874 |
-| Granian ASGI | 216,386 | 170,248 |
+| Muru WSGI, 4 processes of 4 threads | 40,400 | 41,700 |
+| Muru WSGI, 1 process of 16 threads | 40,000 | 49,800 |
+| Granian WSGI | 171,300 | 180,100 |
+| Muru ASGI | 41,100 | 27,500 |
+| Granian ASGI | 154,600 | 126,900 |
 
-[Performance](performance.md#when-that-cost-matters) says why Granian's
-peak is higher, and when it matters.
+- **Muru's figures here say how many cores there were.** It used 5 or more
+  of the 6 in nearly every case. [Adding
+  workers](performance.md#adding-workers) explains that, and why Granian's
+  peak is higher, and [When that cost
+  matters](performance.md#when-that-cost-matters) says when it does.
+
+- **The ASGI peaks were lower on the free-threaded build,** Muru's by a
+  third and Granian's by a fifth. On Muru a request cost its worker almost
+  twice the CPU, and all of the increase was in the thread that passes
+  messages between the edge and the event loop, not in the loop. It is a few
+  hundredths of a millisecond for each request, which an application that
+  does some work does not notice.
 
 This is what each held after those runs, for an application that holds
 almost nothing itself. Muru's edge, a process of its own, is counted
 apart. Granian has no such process:
 
-| Memory, MB | Python processes, 3.15 | Edge, 3.15 | Python processes, 3.15t | Edge, 3.15t |
+| Memory, MB (lower is better) | Python processes, 3.15 | Edge, 3.15 | Python processes, 3.15t | Edge, 3.15t |
 | --- | --- | --- | --- | --- |
-| Muru WSGI, 4 processes of 4 threads | 76 | 23 | 115 | 23 |
-| Muru WSGI, 1 process of 16 threads | 63 | not comparable | 80 | 21 |
-| Granian WSGI | 112 | none | 70 | none |
-| Muru ASGI | 86 | 23 | 142 | 25 |
-| Granian ASGI | 110 | none | 61 | none |
+| Muru WSGI, 4 processes of 4 threads | 83 | 24 | 121 | 24 |
+| Muru WSGI, 1 process of 16 threads | 70 | not comparable | 86 | 24 |
+| Granian WSGI | 103 | none | 72 | none |
+| Muru ASGI | 95 | 28 | 143 | 29 |
+| Granian ASGI | 103 | none | 60 | none |
 
 One process with the GIL could not serve the load, so its edge held a
 queue of waiting requests, and its memory says nothing about an ordinary
 day.
+
+## What to look for
+
+| What you see | What can cause it | How to check |
+| --- | --- | --- |
+| More threads serve no more requests, and one core is in use | an extension module turned the GIL back on | [`muructl debug inspect`](#checking-that-the-gil-is-off), or `sys._is_gil_enabled()` in the application |
+| More threads serve few more requests, and the cores are full | the threads update the same objects, and each request costs more | compare the CPU time of a request with 1, 2 and 4 threads: it rises |
+| More threads serve no more requests, and the cores are idle | the threads wait for one lock | the CPU time of a request stays the same, and [the stacks](#checking-that-the-threads-run-side-by-side) show threads waiting in the same place |
+| Every figure is a little worse than with the GIL | the build's own cost, with too little computing in parallel to pay for it | compare one process of one thread on each build |
+| Memory went up after changing builds | the processes share less of what was imported | compare with the same number of processes, then with fewer |
+| An ASGI application gained nothing | its handlers compute on the event loop, which is one thread | move the computing [to threads](#synchronous-code-on-threads) and measure again |
+| Results are wrong now and then, and were not before | code that changes shared objects without a lock | send requests in parallel to one process of many threads, and check the answers |
 
 ## Choosing
 
@@ -558,7 +721,8 @@ On a free-threaded build, start from the `processes` and `threads` that
 the application has with the GIL, and then halve the processes and
 double the threads for as long as it serves as much. The plain loop
 could go down to one process that way. The Django page served less at
-each step.
+each step, and so does an application whose threads wait for [one
+lock](#how-long-a-lock-is-held).
 
 Run at least 2 processes where you can. If a worker crashes or is
 replaced, the other goes on serving.
@@ -598,7 +762,12 @@ the GIL is on.
 Threads that hold each other up have no wait of their own in Muru's
 metrics. What shows is the CPU time of a request: it rises as more
 requests are in progress, although each does the same work. The Django
-page took 3.6 ms of CPU on one thread and 9.5 ms among 6.
+page took 12 ms of CPU on one thread and 21 ms among 6.
+
+A lock shows the other way round. A thread waiting for it uses no CPU, so
+the CPU time of a request stays the same, the cores are not busy, and the
+requests still take longer. `muructl debug stacks` shows what each thread
+is waiting in.
 
 To find how many threads are worth having, send the application the same
 requests with `threads` at 1, 2, 4 and more, and stop where the requests
@@ -614,16 +783,16 @@ on your own requests.
 ## Where the figures come from
 
 The figures on this page are from the same machine as those of
-[Performance](performance.md#where-the-figures-come-from): a Linux
-virtual machine of 8 CPUs on a Mac mini M4, with the servers on 6 of
-them and the load generators on the other 2. Muru was version 0.1.0a48
-under the daemon, and Granian was 2.8.10. Both builds of Python were
-3.15.3, with the same versions of every package.
+[Performance](performance.md#where-the-figures-come-from): Linux on 8
+cores alike, with the servers on 6 of them and the load generators on the
+other 2. Muru was version 0.1.0a50 under the daemon, and Granian was
+2.8.10. Both builds of Python were 3.15.3, with the same versions of every
+package. The ASGI servers ran on uvloop.
 
 Every figure is the middle one of three. Each server was started three
 times, and the starts went round the servers in turn, since one start of
-the same server can run Python much slower than the next on this
-computer. Each measurement lasted 10 to 20 seconds.
+the same server can now and then run Python much slower than the next.
+Each measurement lasted 10 to 20 seconds.
 
 The peaks were measured over connections kept open: 16 for one process
 of one thread, 32 for ASGI, and 64 for the rest. The response times were
@@ -645,9 +814,9 @@ These are the limits of what was measured:
 - The processes were measured after seconds of work, and not days. Memory
   that grows with time does not show.
 
-- The virtual machine's CPUs are not all of one speed. A server with 8
-  or more cores alike may gain more from 6 threads and up than this one
-  did.
+- The servers had 6 cores. A server with more may gain more from 6 threads
+  and up than this one did, and an application whose threads hold each
+  other up may gain less.
 
 The applications, the script that ran the measurements and the script
 that drew the charts are in the `bench/pages` directory of Muru's
