@@ -18,6 +18,7 @@ mod queue;
 mod record;
 mod sendfile;
 mod signals;
+mod starts;
 mod startup_signals;
 mod timing;
 mod uploads;
@@ -167,6 +168,7 @@ fn serve(
             runner: runner.map(Arc::new),
             concurrency: concurrency.max(1),
             sync_threads,
+            starts: starts::Starts::new()?,
         }),
         (None, Some(_)) => {
             return Err(PyTypeError::new_err("a runner needs an event_loop"));

@@ -1754,7 +1754,7 @@ async fn write_record(writer: &mut Writer, record: &pb::WorkerRecord) -> io::Res
 /// the GIL (issue 842).
 enum Begun {
     /// The start finished, with the request's channel or why it failed.
-    Started(Result<Result<Py<asgi::Channel>, String>, tokio::task::JoinError>),
+    Started(Result<Result<Py<asgi::Channel>, String>, tokio::sync::oneshot::error::RecvError>),
     /// An item of output, or the output closing.
     Sent(Option<Outgoing>),
 }
@@ -1838,8 +1838,6 @@ async fn handle_asgi_request(
     }
 
     let aborted = AtomicBool::new(false);
-    let fds: Vec<RawFd> = uploads.iter().map(AsRawFd::as_raw_fd).collect();
-    let _uploads = uploads;
     let offer = asgi::Offer {
         enabled: mount.handoff,
         pool: mount.pool.clone(),
@@ -1847,37 +1845,31 @@ async fn handle_asgi_request(
     };
 
     // Issue 842: starting the task takes the GIL, which another thread
-    // may hold for as long as the worker lives, so it runs on a blocking
-    // thread while this task reads the request's output. The control
-    // thread gives up a request that cannot finish through that output,
-    // and an abort that comes before the task has started is written as
-    // the request's end at once.
+    // may hold for as long as the worker lives, so a thread of its own does
+    // it while this task reads the request's output. The control thread
+    // gives up a request that cannot finish through that output, and an
+    // abort that comes before the task has started is written as the
+    // request's end at once.
 
-    let mut start = tokio::task::spawn_blocking({
-        let shared = Arc::clone(shared);
-        let head = Arc::clone(&head);
-        let fds = fds.clone();
-        let trace = trace.clone();
-        let timing = Arc::clone(&timing);
-
-        move || {
-            let Some(asgi) = &shared.asgi else {
-                return Err("the worker has no event loop".to_owned());
-            };
-
-            asgi::start(
-                &shared,
-                asgi,
-                &runner,
-                &head,
-                &fds,
-                out_tx,
-                request_id,
-                offer,
-                trace.as_deref(),
-                &timing,
-            )
-        }
+    let Some(asgi) = &shared.asgi else {
+        shared.request_finished(request_id);
+        return Err(io::Error::other("the worker has no event loop"));
+    };
+    let (reply, mut start) = tokio::sync::oneshot::channel();
+    asgi.starts.put(asgi::Start {
+        request: asgi::Request {
+            shared: Arc::clone(shared),
+            runner,
+            head: Arc::clone(&head),
+            uploads: uploads.iter().map(AsRawFd::as_raw_fd).collect(),
+            tx: out_tx,
+            id: request_id,
+            offer,
+            trace: trace.clone(),
+            timing: Arc::clone(&timing),
+            runtime: tokio::runtime::Handle::current(),
+        },
+        reply,
     });
 
     // How far the request has got is told meanwhile, since the wait for

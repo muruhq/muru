@@ -829,6 +829,10 @@ impl Shared {
     /// Wait for the pools' threads to end, until `deadline`. A thread still
     /// running a request then is left to end with the process.
     pub fn join_pools(&self, deadline: Instant) {
+        if let Some(asgi) = &self.asgi {
+            asgi.starts.stop(deadline);
+        }
+
         self.pool.join(deadline);
 
         for mount in self.mounts.values() {

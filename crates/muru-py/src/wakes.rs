@@ -52,10 +52,16 @@ impl Wakes {
 
     /// Have the loop run a wake. Called with or without the GIL.
     pub(crate) fn push(&self, wake: Arc<dyn Wake>) {
+        self.push_all([wake]);
+    }
+
+    /// Have the loop run wakes, which it is told of once for all of them.
+    pub(crate) fn push_all(&self, wakes: impl IntoIterator<Item = Arc<dyn Wake>>) {
         let first = {
             let mut waiting = self.waiting.lock().expect("wakes poisoned");
-            waiting.push(wake);
-            waiting.len() == 1
+            let empty = waiting.is_empty();
+            waiting.extend(wakes);
+            empty && !waiting.is_empty()
         };
 
         // The loop takes the whole queue, so it has been told already of

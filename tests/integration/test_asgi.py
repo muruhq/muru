@@ -211,6 +211,16 @@ def test_each_request_has_its_own_context(server: support.Server) -> None:
     assert sorted(results) == sorted(f"m{index}".encode() for index in range(8))
 
 
+def test_a_request_starts_with_an_empty_context(server: support.Server) -> None:
+    """Neither what another request set, nor what the module did, is there."""
+
+    assert server.get("/context?mark=other").body == b"other"
+    results: list[bytes] = []
+    in_threads(40, lambda _: results.append(server.get("/context/start").body))
+
+    assert results == [b"none none"] * 40
+
+
 def test_concurrency_is_not_bounded_by_threads(server: support.Server) -> None:
     # Many slow requests at once, on one worker with one loop: they overlap.
 

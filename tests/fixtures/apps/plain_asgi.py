@@ -21,6 +21,14 @@ REQUEST_MARK: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "request_mark", default=None
 )
 
+# Set as the module is loaded: no request sees it, since each starts with a
+# context of its own.
+
+IMPORT_MARK: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "import_mark", default=None
+)
+IMPORT_MARK.set("imported")
+
 
 def hold_the_interpreter(seconds: int) -> None:
     """Sleep in C without letting go of the interpreter, as a stuck
@@ -435,6 +443,9 @@ async def application(scope: Scope, receive: Receive, send: Send) -> None:
         REQUEST_MARK.set(query.get("mark", "set"))
         await asyncio.sleep(0.05)
         await respond(send, 200, (REQUEST_MARK.get() or "none").encode())
+    elif path == "/context/start":
+        marks = [REQUEST_MARK.get() or "none", IMPORT_MARK.get() or "none"]
+        await respond(send, 200, " ".join(marks).encode())
     elif path == "/thread":
         name = await asyncio.to_thread(lambda: threading.current_thread().name)
         await respond(send, 200, name.encode())

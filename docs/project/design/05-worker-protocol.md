@@ -108,10 +108,10 @@ A connection is idle again when both directions have ended: the request directio
   | --- | --- | --- | --- |
   | edge | the request arriving, or for a sub-request or a later hop of an internal redirect, the hop beginning | the edge starting to wait for a slot, the first time | edge |
   | transit | the edge writing the request head (dispatched_mono_ns) | the worker having decoded it (`Shared::request_started`) | worker, from the edge's reading |
-  | pickup | the worker having decoded the head | a thread starting the request: the WSGI pool's thread taking the job, or the blocking thread starting `asgi::start` | worker |
-  | gil | that thread starting | the thread holding the GIL | worker |
-  | prepare | holding the GIL | the application being called (WSGI), or `call_soon_threadsafe` being called (ASGI) | worker |
-  | loop | `call_soon_threadsafe` | `_serve` first running on the loop, which calls the channel's `running()`; an ASGI request, and one handed from WSGI to ASGI (below) | worker |
+  | pickup | the worker having decoded the head | a thread starting the request: the WSGI pool's thread taking the job, or the thread that starts ASGI requests (section 6.6) being there for it, which it is as it wakes, as it goes back for more, and while it waits for the GIL already | worker |
+  | gil | that thread being there | the thread holding the GIL | worker |
+  | prepare | holding the GIL | the application being called (WSGI), or the scope being built (ASGI), those of the requests started with it included | worker |
+  | loop | the scope being built, for the loop's queue | `_serve` first running on the loop, which calls the channel's `running()`; an ASGI request, and one handed from WSGI to ASGI (below) | worker |
   | handler | the application being called | the application producing the head: for WSGI where PEP 3333 has the head go, at the first output or the iterable's end (`StartResponse::ensure_head_sent`), for ASGI the `http.response.start` message (`Channel::enqueue`) | worker |
   | return | the head being produced (head_sent_mono_ns) | the edge having read the RESPONSE frame | edge, from the worker's reading |
   | body | the edge having the response head | the request's total ending | edge |
@@ -140,7 +140,7 @@ A connection is idle again when both directions have ended: the request directio
       alt WSGI
         T->>A: call the application
       else ASGI
-        T->>L: call_soon_threadsafe
+        T->>L: put it in the loop's queue
         Note over L: loop
         L->>A: call the application
       end

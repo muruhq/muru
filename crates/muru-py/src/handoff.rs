@@ -326,7 +326,6 @@ pub struct AsgiToWsgi {
     interrupt: Arc<Interrupt>,
     /// The mount's own threads for handoffs, else the shared pool's.
     pool: Option<Arc<Pool>>,
-    runtime: tokio::runtime::Handle,
 }
 
 impl AsgiToWsgi {
@@ -352,7 +351,6 @@ impl AsgiToWsgi {
             request,
             interrupt,
             pool,
-            runtime: tokio::runtime::Handle::current(),
         }
     }
 }
@@ -413,7 +411,7 @@ impl AsgiToWsgi {
         let request = self.request;
         let interrupt = Arc::clone(&self.interrupt);
         let tx = channel.sender();
-        let runtime = self.runtime.clone();
+        let runtime = channel.runtime();
         let pool = self.pool.clone();
 
         // Section 7.3: how long the request waits for a thread, from now

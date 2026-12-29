@@ -33,7 +33,7 @@ pub struct Timing {
     /// When the worker decoded the request head.
     decoded: u64,
     /// When a thread started the request: the WSGI pool's thread taking
-    /// the job, or the blocking thread starting the ASGI task.
+    /// the job, or the thread that starts ASGI requests.
     picked: AtomicU64,
     /// When that thread held the GIL.
     held: AtomicU64,
