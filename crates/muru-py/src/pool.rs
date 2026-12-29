@@ -380,9 +380,11 @@ pub fn name_this_thread(name: &str) {
 pub fn native_thread_id() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: gettid has no preconditions.
+        // By its number, since glibc has a function for it only from 2.30
+        // and the wheels are for 2.28 (issue 1506).
+        // SAFETY: gettid takes no arguments and has no preconditions.
 
-        (unsafe { libc::gettid() }) as u64
+        (unsafe { libc::syscall(libc::SYS_gettid) }) as u64
     }
 
     #[cfg(target_os = "macos")]
