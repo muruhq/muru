@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::{
     CONNECTION, CONTENT_LENGTH, EXPECT, HOST, HeaderMap, HeaderName, HeaderValue, SERVER,
 };
@@ -3921,6 +3921,18 @@ pub(crate) fn server_port(local: SocketAddr, scheme: &str, forwarded: Option<u16
     }
 }
 
+/// Copies of the bytes a request head is made of, in one piece of memory
+/// for all of them. One of its own for each name and value was two, the
+/// second to share it with the frame the head is written to.
+struct Copies(BytesMut);
+
+impl Copies {
+    fn of(&mut self, bytes: &[u8]) -> Bytes {
+        self.0.extend_from_slice(bytes);
+        self.0.split().freeze()
+    }
+}
+
 pub(crate) fn request_head(
     parts: &http::request::Parts,
     context: &link::Context<'_>,
@@ -3934,6 +3946,18 @@ pub(crate) fn request_head(
         .and_then(|value| value.trim().parse::<u64>().ok());
     let named_in_connection = connection_options(&parts.headers);
 
+    let received = paths::received(parts);
+    let query = parts.uri.query().unwrap_or_default();
+    let mut copies = Copies(BytesMut::with_capacity(
+        received.len()
+            + query.len()
+            + parts
+                .headers
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.len())
+                .sum::<usize>(),
+    ));
+
     // HTTP/2 carries the host in :authority rather than a Host header, and
     // applications expect HTTP_HOST either way; a host forwarded by a
     // trusted proxy replaces what the proxy itself asked for.
@@ -3941,10 +3965,10 @@ pub(crate) fn request_head(
     let forwarded_host = context
         .forwarded_host
         .as_deref()
-        .map(|host| Bytes::copy_from_slice(host.as_bytes()));
+        .map(|host| copies.of(host.as_bytes()));
 
     let authority = match (parts.headers.get(HOST), parts.uri.authority()) {
-        (None, Some(authority)) => Some(Bytes::copy_from_slice(authority.as_str().as_bytes())),
+        (None, Some(authority)) => Some(copies.of(authority.as_str().as_bytes())),
         _ => None,
     };
 
@@ -3968,11 +3992,9 @@ pub(crate) fn request_head(
     // PATH_INFO (ASGI root_path and path) come out as the client sent
     // them; the mount's path joins it as SCRIPT_NAME (section 6.7).
 
-    let received = paths::received(parts);
-
     let raw_path = match &context.prefix {
         Some(prefix) => Bytes::from(format!("{prefix}{received}")),
-        None => Bytes::copy_from_slice(received.as_bytes()),
+        None => copies.of(received.as_bytes()),
     };
 
     // Section 4.5: what the route strips is the application's mount
@@ -3992,6 +4014,50 @@ pub(crate) fn request_head(
         context.mount_path
     );
 
+    let query = copies.of(query.as_bytes());
+    let mut headers = Vec::with_capacity(parts.headers.len() + 1);
+    headers.extend(host);
+    headers.extend(parts.headers.iter().filter_map(|(name, value)| {
+        // Section 4.7: a name with an underscore could masquerade as
+        // another header's HTTP_ key, so it never reaches the
+        // application, and neither does anything hop-by-hop.
+
+        let name = name.as_str();
+
+        if name.contains('_') || is_hop_by_hop(name, &named_in_connection) {
+            return None;
+        }
+
+        // Section 4.10: X-Muru headers are the edge's own; a
+        // client's never reach the application.
+
+        if name.starts_with("x-muru-") {
+            return None;
+        }
+
+        if replaces_host && name == "host" {
+            return None;
+        }
+
+        // Section 4.22: the preview header and cookie carry a
+        // release's secret, which the application never sees.
+
+        if preview::is_header(name) {
+            return None;
+        }
+
+        let value = if name == "cookie" {
+            preview::cookies_without(value.as_bytes())?
+        } else {
+            std::borrow::Cow::Borrowed(value.as_bytes())
+        };
+
+        Some(pb::Header {
+            name: copies.of(name.as_bytes()),
+            value: copies.of(&value),
+        })
+    }));
+
     pb::RequestHead {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         request_id: context.request_id.to_owned(),
@@ -4000,54 +4066,8 @@ pub(crate) fn request_head(
         raw_path,
         script_name,
         mount: context.mount.clone(),
-        query: parts
-            .uri
-            .query()
-            .map(|query| Bytes::copy_from_slice(query.as_bytes()))
-            .unwrap_or_default(),
-        headers: host
-            .into_iter()
-            .chain(parts.headers.iter().filter_map(|(name, value)| {
-                // Section 4.7: a name with an underscore could masquerade as
-                // another header's HTTP_ key, so it never reaches the
-                // application, and neither does anything hop-by-hop.
-
-                let name = name.as_str();
-
-                if name.contains('_') || is_hop_by_hop(name, &named_in_connection) {
-                    return None;
-                }
-
-                // Section 4.10: X-Muru headers are the edge's own; a
-                // client's never reach the application.
-
-                if name.starts_with("x-muru-") {
-                    return None;
-                }
-
-                if replaces_host && name == "host" {
-                    return None;
-                }
-
-                // Section 4.22: the preview header and cookie carry a
-                // release's secret, which the application never sees.
-
-                if preview::is_header(name) {
-                    return None;
-                }
-
-                let value = if name == "cookie" {
-                    preview::cookies_without(value.as_bytes())?
-                } else {
-                    std::borrow::Cow::Borrowed(value.as_bytes())
-                };
-
-                Some(pb::Header {
-                    name: Bytes::copy_from_slice(name.as_bytes()),
-                    value: Bytes::copy_from_slice(&value),
-                })
-            }))
-            .collect(),
+        query,
+        headers,
         client: Some(pb::Peer {
             address: peer.ip().to_string(),
             port: u32::from(peer.port()),
@@ -4157,7 +4177,7 @@ pub(crate) fn copy_headers(headers: &mut http::HeaderMap, from: Vec<pb::Header>)
 
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(&header.name),
-            HeaderValue::from_bytes(&header.value),
+            HeaderValue::from_maybe_shared(header.value),
         ) {
             headers.append(name, value);
         }

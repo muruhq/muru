@@ -426,7 +426,7 @@ impl<'a> Asked<'a> {
                 description: &problem.description,
                 request_id,
                 retry_after: problem.retry_after,
-                host: &crate::routing::host_only(host),
+                host: crate::routing::host_only(host),
                 path,
                 method: self.method.as_str(),
                 scheme,

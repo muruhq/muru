@@ -4227,7 +4227,7 @@ fn group_sockets_from(
                     matches
                         .host
                         .iter()
-                        .map(|host| muru_edge::routing::normalize(host))
+                        .map(|host| muru_edge::routing::normalize(host).into_owned())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -4332,7 +4332,7 @@ fn group_serves(group: &muru_config::Group) -> String {
             &matches
                 .host
                 .iter()
-                .map(|host| muru_edge::routing::normalize(host))
+                .map(|host| muru_edge::routing::normalize(host).into_owned())
                 .collect::<Vec<_>>(),
             &matches
                 .method
