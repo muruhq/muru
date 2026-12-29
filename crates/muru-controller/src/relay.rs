@@ -1184,9 +1184,9 @@ async fn read_loop(args: RelayArgs, shared: Arc<Shared>) -> anyhow::Result<bool>
             if let Some(path) = &args.connect
                 && Instant::now() >= next_attempt
             {
-                match UnixStream::connect(path).await {
-                    Ok(stream) => {
-                        connection = Some(Connection::new(stream));
+                match Connection::open(path).await {
+                    Ok(opened) => {
+                        connection = Some(opened);
                         connected_once = true;
                         continue;
                     }
@@ -1231,9 +1231,9 @@ async fn read_loop(args: RelayArgs, shared: Arc<Shared>) -> anyhow::Result<bool>
                     && !connected_once
                     && host_gone_at.is_none()
                     && let Some(path) = &args.connect
-                    && let Ok(stream) = UnixStream::connect(path).await
+                    && let Ok(opened) = Connection::open(path).await
                 {
-                    connection = Some(Connection::new(stream));
+                    connection = Some(opened);
                     connected_once = true;
                 }
 
@@ -1499,28 +1499,24 @@ struct HostFlushed {
 /// could lose part of it.
 struct Connection {
     offers: mpsc::Receiver<Offer>,
-    writer: tokio::net::unix::OwnedWriteHalf,
+    writer: muru_proto::socket::LinkWriter,
     /// The flushes asked of the host and not yet answered, by number.
     flushes: HashMap<u64, FlushAnswer>,
     next_flush: u64,
 }
 
 impl Connection {
-    fn new(stream: UnixStream) -> Self {
-        let (read, write) = stream.into_split();
+    async fn open(path: &Path) -> std::io::Result<Self> {
+        let (reader, writer) = muru_proto::socket::split(UnixStream::connect(path).await?)?;
         let (sender, offers) = mpsc::channel(64);
+        tokio::spawn(read_offers(BufReader::new(reader), sender));
 
-        tokio::spawn(read_offers(
-            BufReader::new(muru_proto::descriptors::FdReader::new(read)),
-            sender,
-        ));
-
-        Self {
+        Ok(Self {
             offers,
-            writer: write,
+            writer,
             flushes: HashMap::new(),
             next_flush: 0,
-        }
+        })
     }
 
     /// Tell the host a pipe has reached its end, so it closes its copy.
@@ -2286,7 +2282,7 @@ mod tests {
         // it, and wait for the relay to say it has read it to its end.
 
         let (host, _) = listener.accept().await.unwrap();
-        let (read_half, mut write_half) = host.into_split();
+        let (read_half, mut write_half) = muru_proto::socket::split(host).unwrap();
         let (read, mut write) = std::io::pipe().unwrap();
 
         muru_proto::descriptors::write_with_fd(
@@ -2412,7 +2408,7 @@ mod tests {
         // connects, so a flush can be asked for once it has.
 
         let (host, _) = listener.accept().await.unwrap();
-        let (read_half, mut write_half) = host.into_split();
+        let (read_half, mut write_half) = muru_proto::socket::split(host).unwrap();
         let mut from_relay = BufReader::new(read_half).lines();
         let flushing = tokio::spawn(async move { flush(&control).await });
 

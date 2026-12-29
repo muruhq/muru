@@ -13,6 +13,7 @@ pub mod buffers;
 pub mod clock;
 pub mod descriptors;
 pub mod frame;
+pub mod socket;
 
 /// The worker protocol, package `muru.worker.v1`.
 pub mod worker {

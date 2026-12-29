@@ -33,11 +33,11 @@ use hyper::body::{Body, Frame};
 use muru_proto::buffers;
 use muru_proto::descriptors::FdReader;
 use muru_proto::frame::{self, flag, kind};
+use muru_proto::socket::{self, LinkWriter};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::access::{AccessLog, Record};
@@ -83,7 +83,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BODY_SIZE: u64 = 10 * 1024 * 1024;
 
 pub(crate) type Reader = BufReader<FdReader>;
-pub(crate) type Writer = OwnedWriteHalf;
+pub(crate) type Writer = LinkWriter;
 
 /// One idle connection to a worker.
 pub(crate) struct Conn {
@@ -1531,9 +1531,8 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         tracing::warn!(%error, "the worker link kept the system's send buffer");
     }
 
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
-    let mut writer = write_half;
+    let (reader, mut writer) = socket::split(stream)?;
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
@@ -5313,8 +5312,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use muru_proto::descriptors::FdReader;
     use muru_proto::frame::{self, kind};
+    use muru_proto::socket;
     use muru_proto::worker::v1 as pb;
     use prost::Message;
     use tokio::io::BufReader;
@@ -5347,8 +5346,8 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 count.fetch_add(1, Ordering::SeqCst);
-                let (read_half, mut writer) = stream.into_split();
-                let mut reader = BufReader::new(FdReader::new(read_half));
+                let (reader, mut writer) = socket::split(stream).unwrap();
+                let mut reader = BufReader::new(reader);
                 let reply = hello.clone();
 
                 tokio::spawn(async move {
@@ -6113,8 +6112,8 @@ mod tests {
     /// A connection for an idle pool, with the worker's end of it.
     fn idle_conn() -> (Conn, std::os::unix::net::UnixStream) {
         let (edge, worker) = UnixStream::pair().unwrap();
-        let (read_half, writer) = edge.into_split();
-        let reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
+        let (reader, writer) = socket::split(edge).unwrap();
+        let reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
         let conn = Conn {
             reader,
             writer,

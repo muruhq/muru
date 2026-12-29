@@ -27,11 +27,11 @@ use prost::Message;
 use pyo3::prelude::*;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
 
 use muru_proto::buffers;
 use muru_proto::descriptors::FdReader;
+use muru_proto::socket::{self, LinkWriter};
 
 use crate::asgi;
 use crate::handoff;
@@ -56,7 +56,7 @@ const COALESCE_MAX_DELAY: Duration = Duration::from_millis(10);
 const SMALL_PAYLOAD: usize = 16 * 1024;
 
 type Reader = BufReader<FdReader>;
-type Writer = OwnedWriteHalf;
+type Writer = LinkWriter;
 
 /// Python callables run at points in the worker's life (section 6.3).
 pub struct Lifecycle {
@@ -1203,9 +1203,15 @@ impl Signals {
 static EDGE_HOLDS: AtomicBool = AtomicBool::new(false);
 
 async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
-    let mut writer = write_half;
+    let (reader, mut writer) = match socket::split(stream) {
+        Ok(halves) => halves,
+        Err(error) => {
+            eprintln!("muru: a connection from the edge could not be served: {error}");
+            return;
+        }
+    };
+
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
 
     // Whether the edge takes PROGRESS frames is kept for the connection:
     // while one edge takes the place of another both have requests here,

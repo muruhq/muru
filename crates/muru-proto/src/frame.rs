@@ -327,7 +327,7 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
-    use crate::descriptors::FdReader;
+    use crate::socket;
 
     #[tokio::test]
     async fn a_message_larger_than_a_piece_crosses_in_frames_and_is_put_together() {
@@ -371,9 +371,9 @@ mod tests {
     #[tokio::test]
     async fn a_payload_read_whole_in_pieces_or_skipped_arrives_intact_and_a_short_one_fails() {
         let (left, right) = UnixStream::pair().unwrap();
-        let (_, mut writer) = left.into_split();
-        let (read_half, _) = right.into_split();
-        let mut reader = BufReader::with_capacity(1024, FdReader::new(read_half));
+        let (_, mut writer) = socket::split(left).unwrap();
+        let (reader, _writer) = socket::split(right).unwrap();
+        let mut reader = BufReader::with_capacity(1024, reader);
         let payload: Bytes = (0..1_000_000u32)
             .map(|n| n as u8)
             .collect::<Vec<_>>()
