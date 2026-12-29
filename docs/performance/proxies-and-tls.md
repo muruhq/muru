@@ -61,58 +61,57 @@ the fairer comparison.
 
 | Requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy | 35,000 | 17,800 | 195,700 | 33,800 | 107,100 | 148,400 |
-| Unix socket, keepalive | 34,000 | 18,000 | 105,400 | 35,800 | 102,900 | 87,400 |
-| Unix socket, connection per request | 26,300 | 13,100 | 64,200 | 27,300 | 43,600 | 53,800 |
-| TCP, keepalive | 30,200 | 16,000 | 90,200 | 31,700 | 68,300 | 77,600 |
-| TCP, connection per request | 18,900 | 11,000 | 32,400 | 19,000 | 22,300 | 29,600 |
+| No proxy | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,200 |
+| Unix socket, keepalive | 40,200 | 18,000 | 104,600 | 49,300 | 103,200 | 87,600 |
+| Unix socket, connection per request | 30,100 | 13,100 | 64,200 | 35,700 | 43,800 | 53,900 |
+| TCP, keepalive | 37,100 | 16,000 | 91,100 | 44,600 | 68,500 | 77,900 |
+| TCP, connection per request | 21,400 | 11,100 | 32,500 | 23,300 | 22,200 | 29,700 |
 
 | Mean response time, back to back (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy | 0.14 ms | 0.18 ms | 0.06 ms | 0.17 ms | 0.08 ms | 0.07 ms |
-| Unix socket, keepalive | 0.17 ms | 0.19 ms | 0.09 ms | 0.20 ms | 0.09 ms | 0.10 ms |
-| Unix socket, connection per request | 0.21 ms | 0.26 ms | 0.14 ms | 0.25 ms | 0.15 ms | 0.15 ms |
-| TCP, keepalive | 0.19 ms | 0.23 ms | 0.11 ms | 0.23 ms | 0.13 ms | 0.12 ms |
-| TCP, connection per request | 0.29 ms | 0.34 ms | 0.22 ms | 0.32 ms | 0.24 ms | 0.23 ms |
+| No proxy | 0.12 ms | 0.19 ms | 0.06 ms | 0.14 ms | 0.08 ms | 0.07 ms |
+| Unix socket, keepalive | 0.15 ms | 0.19 ms | 0.09 ms | 0.18 ms | 0.09 ms | 0.10 ms |
+| Unix socket, connection per request | 0.20 ms | 0.26 ms | 0.14 ms | 0.22 ms | 0.15 ms | 0.15 ms |
+| TCP, keepalive | 0.17 ms | 0.23 ms | 0.11 ms | 0.19 ms | 0.13 ms | 0.12 ms |
+| TCP, connection per request | 0.27 ms | 0.34 ms | 0.22 ms | 0.29 ms | 0.23 ms | 0.23 ms |
 
 | CPU time for a request, peak (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy | 0.14 ms | 0.26 ms | 0.02 ms | 0.15 ms | 0.04 ms | 0.03 ms |
-| Unix socket, keepalive | 0.16 ms | 0.30 ms | 0.06 ms | 0.16 ms | 0.06 ms | 0.07 ms |
-| Unix socket, connection per request | 0.21 ms | 0.41 ms | 0.09 ms | 0.21 ms | 0.13 ms | 0.11 ms |
-| TCP, keepalive | 0.18 ms | 0.34 ms | 0.07 ms | 0.18 ms | 0.08 ms | 0.07 ms |
-| TCP, connection per request | 0.30 ms | 0.50 ms | 0.18 ms | 0.31 ms | 0.25 ms | 0.20 ms |
+| No proxy | 0.10 ms | 0.26 ms | 0.03 ms | 0.08 ms | 0.04 ms | 0.03 ms |
+| Unix socket, keepalive | 0.13 ms | 0.30 ms | 0.06 ms | 0.11 ms | 0.06 ms | 0.07 ms |
+| Unix socket, connection per request | 0.18 ms | 0.41 ms | 0.09 ms | 0.16 ms | 0.13 ms | 0.11 ms |
+| TCP, keepalive | 0.15 ms | 0.34 ms | 0.07 ms | 0.12 ms | 0.08 ms | 0.07 ms |
+| TCP, connection per request | 0.26 ms | 0.50 ms | 0.18 ms | 0.24 ms | 0.25 ms | 0.20 ms |
 
 What the tables show:
 
-- **nginx adds a cost to every request, so it takes the largest share
-  from the servers whose own cost is smallest.** Granian WSGI answered
-  195,700 requests a second with nothing in front of it, 105,400 behind
-  nginx over a Unix socket with connections kept open, and 32,400 over TCP
-  with a connection for each request. Muru WSGI answered 35,000, 34,000
-  and 18,900.
+- **nginx adds a cost to every request, so it takes the largest share from the
+  servers whose own cost is smallest.** Granian WSGI answered 194,900 requests
+  a second with nothing in front of it, 104,600 behind nginx over a Unix
+  socket with connections kept open, and 32,500 over TCP with a connection for
+  each request. Muru WSGI answered 45,600, 40,200 and 21,400.
 
-- **Keeping connections open to a Unix socket is the cheapest way to
-  connect, and a new TCP connection for each request the dearest.** With a
-  pool of connections over a Unix socket, a request took 0.01 to 0.03 ms
-  longer back to back than with no proxy. With a TCP connection opened for
-  each it took about 0.15 ms longer, on every server.
+- **Keeping connections open to a Unix socket is the cheapest way to connect,
+  and a new TCP connection for each request the dearest.** With a pool of
+  connections over a Unix socket, a request took at most 0.04 ms longer back
+  to back than with no proxy. With a TCP connection opened for each it took
+  about 0.15 ms longer, on every server.
 
-- **For Muru, a pool of connections is worth having.** Over a Unix socket
-  it took the peak from 26,300 to 34,000 requests a second under WSGI.
+- **For Muru, a pool of connections is worth having.** Over a Unix socket it
+  took the peak from 30,100 to 40,200 requests a second under WSGI.
 
-- **The gap at peak narrows.** With a TCP connection for each request,
-  Granian WSGI answered 1.7 times what Muru did, and uvicorn 1.2 times what
-  Muru ASGI did. With nothing in front it was 5.6 and 3.2 times.
+- **The gap at peak narrows.** With a TCP connection for each request, Granian
+  WSGI answered 1.5 times what Muru did, and uvicorn slightly fewer than Muru
+  ASGI. With nothing in front it was 4.3 and 1.8 times as many.
 
 ## Requests of uneven cost behind nginx
 
 A proxy also changes which worker a request goes to. Behind nginx a server
-sees nginx's connections and not the visitors'. A pool of them kept open
-is cheaper for each request, and on gunicorn and uvicorn it holds fast
-requests up more, because nginx sends a request on any idle connection
-whether or not the process behind it is busy. Granian over a Unix socket
-was slow at any load, and over TCP was not. Muru, whose edge chooses a
+sees nginx's connections and not the visitors'. A pool of them kept open is
+cheaper for each request, and on gunicorn and uvicorn it holds fast requests
+up more, because nginx sends a request on any idle connection whether or not
+the process behind it is busy. Granian over a Unix socket was slow, at three
+quarters load above all, and over TCP far less so. Muru, whose edge chooses a
 worker for each request, measured much the same in all four arrangements.
 
 [Behind nginx](load-balancing.md#behind-nginx) has the figures and what to
@@ -137,13 +136,13 @@ requests a second for the 14 byte response over 64 such connections:
 
 | Requests a second, peak, connections kept open (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy, no TLS | 35,000 | 17,800 | 195,700 | 33,800 | 107,100 | 148,400 |
-| No proxy, TLS | 33,000 | 15,900 | 177,300 | 31,300 | 75,400 | 136,400 |
-| Behind nginx, no TLS | 34,000 | 18,000 | 105,400 | 35,800 | 102,900 | 87,400 |
-| Behind nginx, TLS | 31,900 | 18,000 | 88,100 | 33,600 | 88,400 | 74,000 |
+| No proxy, no TLS | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,200 |
+| No proxy, TLS | 43,500 | 15,600 | 180,700 | 55,700 | 74,400 | 136,700 |
+| Behind nginx, no TLS | 40,200 | 18,000 | 104,600 | 49,300 | 103,200 | 87,600 |
+| Behind nginx, TLS | 36,900 | 18,200 | 88,300 | 44,800 | 88,900 | 74,200 |
 
-Muru's peak fell by 6 or 7%, and gunicorn's and Granian's by about a tenth.
-uvicorn's, with no proxy, fell by 30%, the largest change.
+With no proxy, Muru's peak fell by 5%, Granian's by 7% and gunicorn's by 12%.
+uvicorn's fell by 31%, the largest change.
 
 **Handshakes cost far more than the request.** Here every request came
 on a connection of its own, so each TLS request carries a whole
@@ -157,15 +156,15 @@ request, nginx's included:
 
 | CPU time for a request on its own connection (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy, no TLS | 0.18 ms | 0.37 ms | 0.09 ms | 0.20 ms | 0.15 ms | 0.09 ms |
-| No proxy, TLS | 0.42 ms | 1.31 ms | 0.27 ms | 0.47 ms | 0.68 ms | 0.27 ms |
-| Behind nginx, no TLS | 0.19 ms | 0.31 ms | 0.15 ms | 0.21 ms | 0.13 ms | 0.15 ms |
-| Behind nginx, TLS | 0.67 ms | 0.79 ms | 0.60 ms | 0.71 ms | 0.58 ms | 0.61 ms |
+| No proxy, no TLS | 0.15 ms | 0.36 ms | 0.09 ms | 0.13 ms | 0.14 ms | 0.09 ms |
+| No proxy, TLS | 0.36 ms | 1.31 ms | 0.27 ms | 0.38 ms | 0.67 ms | 0.27 ms |
+| Behind nginx, no TLS | 0.18 ms | 0.31 ms | 0.15 ms | 0.18 ms | 0.12 ms | 0.15 ms |
+| Behind nginx, TLS | 0.65 ms | 0.79 ms | 0.60 ms | 0.67 ms | 0.58 ms | 0.61 ms |
 
-- **A handshake cost Granian 0.18 ms of CPU, Muru 0.24 to 0.27 ms, uvicorn
-  0.53 ms and gunicorn 0.94 ms.** gunicorn sets up TLS afresh for each
-  connection, loading the certificate and key again, and the others set
-  it up once.
+- **A handshake cost Granian 0.18 ms of CPU, Muru 0.21 to 0.25 ms, uvicorn
+  0.53 ms and gunicorn 0.95 ms.** gunicorn sets up TLS afresh for each
+  connection, loading the certificate and key again, and the others set it up
+  once.
 
 - **Behind nginx a handshake cost 0.45 to 0.50 ms whatever the server,**
   because nginx does the work.
@@ -184,11 +183,11 @@ row down, every request came on a new connection:
 
 | Requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy, no TLS, connections kept open | 35,000 | 17,800 | 195,700 | 33,800 | 107,100 | 148,400 |
-| No proxy, no TLS, new connections | 25,800 | 12,300 | 44,900* | 24,600 | 23,000 | 44,400* |
-| Behind nginx, no TLS, new connections | 27,800 | 18,300 | 29,200* | 26,900 | 29,700* | 29,100* |
-| No proxy, TLS at the server, new connections | 11,600 | 3,800 | 14,100* | 10,500 | 5,900 | 13,700* |
-| Behind nginx, TLS at nginx, new connections | 8,100 | 7,600 | 8,200* | 8,000 | 8,300* | 8,200* |
+| No proxy, no TLS, connections kept open | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,200 |
+| No proxy, no TLS, new connections | 31,300 | 12,400 | 44,700* | 35,400 | 23,600 | 44,400* |
+| Behind nginx, no TLS, new connections | 28,800 | 18,400 | 29,200* | 28,600 | 29,700* | 29,100* |
+| No proxy, TLS at the server, new connections | 13,600 | 3,700 | 14,000* | 12,700 | 5,900 | 13,600 |
+| Behind nginx, TLS at nginx, new connections | 8,100 | 7,600 | 8,200* | 8,100 | 8,300* | 8,200* |
 
 \* The load generator held these back. It used nearly all of its CPUs,
 since it does its half of every connection and handshake, while the
@@ -196,25 +195,24 @@ server had one or more of its own to spare. The server could have answered
 more. The load generator had 3 cores for the rows with no proxy and 2 for
 those behind nginx.
 
-- **The last row is the one to expect of a server behind a proxy,** with
-  the proxy doing the TLS. All six figures are between 7,600 and 8,300. In
-  the first row Granian WSGI answered over five times what Muru WSGI did.
+- **The last row is the one to expect of a server behind a proxy,** with the
+  proxy doing the TLS. All six figures are between 7,600 and 8,300. In the
+  first row Granian WSGI answered over four times what Muru WSGI did.
 
 - **Those six are close because they mostly measure nginx.** It used 4.0 to
   4.3 of the 6 cores it shared with the server, most of that on handshakes,
   which cost it about the same whatever is behind it. The load generator was
   at its limit too, for every server but gunicorn.
 
-- **Muru does not need the proxy, so the row above is the one to expect
-  of it.** Its edge does the TLS itself, and it then answered 11,600
-  requests a second under WSGI and 10,500 under ASGI. Behind nginx
-  every server, Muru included, answered about 8,000.
+- **Muru does not need the proxy, so the row above is the one to expect of
+  it.** Its edge does the TLS itself, and it then answered 13,600 requests a
+  second under WSGI and 12,700 under ASGI. Behind nginx every server, Muru
+  included, answered about 8,000.
 
-- **Granian can do its own TLS too.** It answered about a fifth more than
-  Muru WSGI that way, and a third more than Muru ASGI. Those two figures
-  were held back by the load generator, so its lead is larger than they
-  show. It used 0.27 ms of CPU for each request where Muru used 0.42 and
-  0.47 ms.
+- **Granian can do its own TLS too.** It answered a little more than Muru that
+  way. The load generator was at or close to its limit for both of its
+  figures, and its server was not, so its lead is larger than they show. It
+  used 0.27 ms of CPU for each request where Muru used 0.36 and 0.38 ms.
 
 - **Even the last two rows have a handler that does nothing.** One that
   takes a few milliseconds limits every server to far fewer requests
@@ -234,7 +232,7 @@ an earlier session, at half load:
 
 | Share of visits, half load (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Sessions resumed, no proxy | 100% | none | 25% | 100% | 5% | 25% |
+| Sessions resumed, no proxy | 100% | none | 24% | 100% | 5% | 25% |
 | Sessions resumed, behind nginx | 100% | 100% | 100% | 100% | 100% | 100% |
 
 A ticket is good only where it can be read. Muru's edge is one process
@@ -247,33 +245,35 @@ usually still busy with the last visit, so another took the next one and
 few resumed. gunicorn's tickets are good for nothing, since it sets TLS up
 afresh for each connection.
 
-**With a handler that does some work, TLS is a small part of the
-response.** The last table is the measurement of [requests of uneven
-cost](load-balancing.md#requests-of-uneven-cost), as visits of two
-requests, with and without TLS. A visit's first request is timed from
-before it connects, so the handshake is in the figures:
+**With a handler that does some work, TLS is a small part of the response.**
+The last table is the measurement of [requests of uneven
+cost](load-balancing.md#requests-of-uneven-cost), as visits of two requests,
+with and without TLS. A visit's first request is timed from before it
+connects, so the handshake is in the figures. They are p90, the 90th
+percentile of the response time: 9 in 10 requests were answered within it:
 
-| 90th percentile, 2 in 100 slow (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90, 2 in 100 slow (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy, no TLS, 50% load | 1.4 ms | 1.4 ms | 6.5 ms | 1.4 ms | 1.4 ms | 39 ms |
-| No proxy, TLS, 50% load | 1.8 ms | 2.6 ms | 7.2 ms | 1.8 ms | 2.0 ms | 43 ms |
-| Behind nginx, no TLS, 50% load | 1.4 ms | 6.3 ms | 48 ms | 1.5 ms | 4.3 ms | 163 ms |
-| Behind nginx, TLS, 50% load | 1.9 ms | 3.7 ms | 50 ms | 2.0 ms | 6.7 ms | 162 ms |
-| No proxy, no TLS, 75% load | 2.4 ms | 7.9 ms | 22 ms | 9.3 ms | 11 ms | 70 ms |
-| No proxy, TLS, 75% load | 6.3 ms | 23 ms | 23 ms | 11 ms | 23 ms | 65 ms |
-| Behind nginx, no TLS, 75% load | 4.4 ms | 39 ms | 480 ms | 7.6 ms | 52 ms | 446 ms |
-| Behind nginx, TLS, 75% load | 6.5 ms | 30 ms | 519 ms | 9.4 ms | 54 ms | 435 ms |
+| No proxy, no TLS, 50% load | 1.4 ms | 1.5 ms | 7.4 ms | 1.4 ms | 1.4 ms | 33 ms |
+| No proxy, TLS, 50% load | 1.8 ms | 3.1 ms | 8.3 ms | 1.8 ms | 2.1 ms | 40 ms |
+| Behind nginx, no TLS, 50% load | 1.4 ms | 3.8 ms | 8.2 ms | 1.5 ms | 3.2 ms | 137 ms |
+| Behind nginx, TLS, 50% load | 1.9 ms | 4.2 ms | 46 ms | 1.9 ms | 4.3 ms | 235 ms |
+| No proxy, no TLS, 75% load | 6.3 ms | 8.2 ms | 19 ms | 5.5 ms | 8.7 ms | 73 ms |
+| No proxy, TLS, 75% load | 3.4 ms | 23 ms | 17 ms | 9.6 ms | 22 ms | 70 ms |
+| Behind nginx, no TLS, 75% load | 5.0 ms | 36 ms | 513 ms | 8.2 ms | 42 ms | 497 ms |
+| Behind nginx, TLS, 75% load | 6.5 ms | 40 ms | 497 ms | 7.5 ms | 52 ms | 447 ms |
 
-- **At half load, TLS added about 0.4 ms with Muru.** It added 0.6 ms with
-  uvicorn and 1.2 ms with gunicorn. That is the whole of what a visitor
-  would notice of a handshake here, apart from the time on the network,
-  which this machine does not have.
+- **At half load, TLS added about 0.4 ms with Muru.** It added 0.7 ms with
+  uvicorn and 1.6 ms with gunicorn. That is the whole of what a visitor would
+  notice of a handshake here, apart from the time on the network, which this
+  machine does not have.
 
 - **At 75% load, it added most where the worker does the TLS in Python's
-  process.** gunicorn went from 7.9 to 23 ms and uvicorn from 11 to 23.
-  The handshakes use CPU time that their workers needed for requests.
-  Muru's edge does them in a process of its own, and Muru went from 2.4 to
-  6.3 ms under WSGI and from 9.3 to 11 under ASGI.
+  process.** gunicorn went from 8.2 to 23 ms and uvicorn from 8.7 to 22. The
+  handshakes use CPU time that their workers needed for requests. Muru's edge
+  does them in a process of its own. Muru's figure with TLS was lower under
+  WSGI and higher under ASGI, and both by no more than one run differs from
+  another.
 
 - **Behind nginx, TLS changed little.** nginx does the handshakes, and how
   the requests were shared among the workers decided the rest, as it did
@@ -297,62 +297,62 @@ above had 6 and 2, so these are a little lower:
 
 | 14 byte response over HTTPS, requests a second, peak (higher is better) | Kept open, 1 worker | Kept open, 4 workers | New connections, 1 worker | New connections, 4 workers |
 | --- | --- | --- | --- | --- |
-| Muru WSGI | 23,800 | 31,900 | 9,800 | 11,300 |
-| Granian WSGI | 67,800 | 174,600 | 4,700 | 13,900* |
-| gunicorn behind nginx, a connection per request | 4,200 | 13,500 | 3,400 | 6,500 |
-| gunicorn behind nginx, connections kept open | 5,600 | 20,600 | 4,500 | 6,400 |
-| Muru ASGI | 29,700 | 31,400 | 11,000 | 10,300 |
-| Granian ASGI | 67,500 | 134,000 | 4,700 | 13,600* |
-| uvicorn behind nginx, a connection per request | 12,900 | 33,300 | 7,800 | 7,500 |
-| uvicorn behind nginx, connections kept open | 41,800 | 73,000 | 9,200 | 8,800 |
+| Muru WSGI | 30,300 | 42,500 | 11,000 | 13,500 |
+| Granian WSGI | 68,200 | 178,500 | 4,700 | 13,900* |
+| gunicorn behind nginx, a connection per request | 4,400 | 13,300 | 3,400 | 6,300 |
+| gunicorn behind nginx, connections kept open | 5,800 | 20,100 | 4,600 | 6,400 |
+| Muru ASGI | 53,300 | 55,200 | 13,400 | 12,700 |
+| Granian ASGI | 68,600 | 136,400 | 4,700 | 13,500* |
+| uvicorn behind nginx, a connection per request | 13,000 | 33,600 | 7,900 | 7,500 |
+| uvicorn behind nginx, connections kept open | 42,600 | 73,200 | 9,200 | 8,800 |
 
 \* The load generator held this back. It used 5.3 or more of its 6 CPUs, and
-the server 3.7 of its 5.
+the server no more than 3.7 of its 5.
 
 | 14 byte response over HTTPS, 4 workers, peak | CPU time for a request, kept open (lower is better) | CPU time for a request, new connections (lower is better) | Cores used of 5, kept open | Cores used of 5, new connections |
 | --- | --- | --- | --- | --- |
-| Muru WSGI | 0.14 ms | 0.43 ms | 4.6 | 4.9 |
-| Granian WSGI | 0.03 ms | 0.27 ms | 4.8 | 3.7 |
-| gunicorn behind nginx, a connection per request | 0.35 ms | 0.76 ms | 4.7 | 4.9 |
-| gunicorn behind nginx, connections kept open | 0.23 ms | 0.78 ms | 4.8 | 5.0 |
-| Muru ASGI | 0.15 ms | 0.47 ms | 4.8 | 4.9 |
-| Granian ASGI | 0.03 ms | 0.27 ms | 4.3 | 3.7 |
-| uvicorn behind nginx, a connection per request | 0.15 ms | 0.66 ms | 4.8 | 5.0 |
-| uvicorn behind nginx, connections kept open | 0.07 ms | 0.57 ms | 4.9 | 5.0 |
+| Muru WSGI | 0.10 ms | 0.36 ms | 4.4 | 4.8 |
+| Granian WSGI | 0.03 ms | 0.27 ms | 4.9 | 3.7 |
+| gunicorn behind nginx, a connection per request | 0.35 ms | 0.77 ms | 4.7 | 4.9 |
+| gunicorn behind nginx, connections kept open | 0.24 ms | 0.77 ms | 4.8 | 5.0 |
+| Muru ASGI | 0.08 ms | 0.38 ms | 4.6 | 4.8 |
+| Granian ASGI | 0.03 ms | 0.27 ms | 4.3 | 3.6 |
+| uvicorn behind nginx, a connection per request | 0.14 ms | 0.66 ms | 4.8 | 5.0 |
+| uvicorn behind nginx, connections kept open | 0.07 ms | 0.56 ms | 4.9 | 5.0 |
 
 nginx ran 6 worker processes, and they took their share of the 5 cores. So
 did Muru's edge, which does the same work. This is how each divided them:
 
 | 14 byte response over HTTPS, 4 workers, peak: cores used of 5 | Kept open, nginx or the edge | Kept open, the server's workers | New connections, nginx or the edge | New connections, the server's workers |
 | --- | --- | --- | --- | --- |
-| Muru WSGI | 2.7 | 1.9 | 4.0 | 0.8 |
-| Granian WSGI | none | 4.8 | none | 3.7 |
-| gunicorn behind nginx, a connection per request | 1.1 | 3.6 | 3.5 | 1.4 |
+| Muru WSGI | 2.2 | 2.2 | 4.0 | 0.8 |
+| Granian WSGI | none | 4.9 | none | 3.7 |
+| gunicorn behind nginx, a connection per request | 1.1 | 3.6 | 3.4 | 1.5 |
 | gunicorn behind nginx, connections kept open | 1.0 | 3.8 | 3.4 | 1.6 |
-| Muru ASGI | 2.3 | 2.4 | 3.6 | 1.2 |
-| Granian ASGI | none | 4.3 | none | 3.7 |
-| uvicorn behind nginx, a connection per request | 2.0 | 2.9 | 4.0 | 0.9 |
+| Muru ASGI | 2.4 | 2.2 | 3.7 | 1.1 |
+| Granian ASGI | none | 4.3 | none | 3.6 |
+| uvicorn behind nginx, a connection per request | 2.0 | 2.9 | 4.1 | 0.9 |
 | uvicorn behind nginx, connections kept open | 2.6 | 2.3 | 4.4 | 0.6 |
 
-- **Nearly all of these peaks were held back by the 5 cores.** Muru used 4.6
-  to 4.9 of them, gunicorn and uvicorn with nginx 4.7 to 5.0, and Granian
-  WSGI over connections kept open 4.8. The exceptions are the figures marked
-  above, where the load generator was the limit, and Granian ASGI over
-  connections kept open, which used 4.3.
+- **Nearly all of these peaks were held back by the 5 cores.** With 4 workers
+  Muru used 4.4 to 4.8 of them, gunicorn and uvicorn with nginx 4.7 to 5.0,
+  and Granian WSGI over connections kept open 4.9. The exceptions are the
+  figures marked above, where the load generator was the limit, and Granian
+  ASGI over connections kept open, which used 4.3.
 
 - **On Muru it shows most, since one worker nearly fills the machine.** One
-  ASGI worker and the edge used 4.2 cores over connections kept open, so 4
+  ASGI worker and the edge used 3.8 cores over connections kept open, so 4
   workers answered hardly more. [The same workers with more
   cores](throughput.md#the-same-workers-with-more-cores) shows what Muru does
   when it has them.
 
-- **With new connections, the figures behind nginx are close because they
-  are mostly nginx's.** It used 3.4 to 4.4 of the cores, most of that on
+- **With new connections, the figures behind nginx are close because they are
+  mostly nginx's.** It used 3.4 to 4.4 of the cores, most of that on
   handshakes, and the server's workers 0.6 to 1.6. A handshake costs nginx
   about the same whatever is behind it. More cores, which were not measured
   here, should raise these figures together until nginx passes on more than
   the server's workers can answer. gunicorn's would get there first, as a
-  request costs them 0.22 to 0.25 ms and uvicorn's 0.07 to 0.12 ms.
+  request costs them 0.24 to 0.25 ms and uvicorn's 0.07 to 0.12 ms.
 
 - **Over connections kept open they are not close,** though the cores were as
   full. There are few handshakes then, and what each server costs shows.
@@ -361,15 +361,16 @@ did Muru's edge, which does the same work. This is how each divided them:
   them uvicorn answered over twice as many small requests as with a
   connection for each. gunicorn answered half as many again.
 
-- **With a connection for each request, uvicorn and nginx together cost as
-  much CPU as Muru,** 0.15 ms a request, and answered about as many requests
-  with 4 workers.
+- **With a connection for each request, uvicorn and nginx together cost more
+  CPU than Muru,** 0.14 against 0.08 ms a request, and Muru answered 1.6 times
+  as many with 4 workers. With a pool they cost less, 0.07 ms, and answered a
+  third more than Muru.
 
 - **With new connections from clients, one worker can be enough to fill the
-  machine.** One Muru worker answered about as many as four did, and so did
-  one uvicorn worker behind nginx, since the handshakes, in the edge or in
-  nginx, had filled the cores. gunicorn needed more workers, as each of its
-  requests costs the worker more.
+  machine.** One Muru ASGI worker answered as many as four did, and so did one
+  uvicorn worker behind nginx, since the handshakes, in the edge or in nginx,
+  had filled the cores. gunicorn needed more workers, as each of its requests
+  costs the worker more.
 
 - **One Granian worker did few handshakes,** since unless told otherwise it
   does its networking on one thread. With 4 workers Granian used the least
@@ -379,14 +380,14 @@ With a handler that does some work the arrangement hardly shows:
 
 | Requests a second over HTTPS, new connections, peak (higher is better) | 5 ms of Python, 1 worker | 5 ms of Python, 4 workers | 3 ms of Python in 30 ms, 1 worker | 3 ms of Python in 30 ms, 4 workers |
 | --- | --- | --- | --- | --- |
-| Muru WSGI | 205 | 782 | 136 | 520 |
-| Granian WSGI | 202 | 715 | 142 | 518 |
-| gunicorn behind nginx, a connection per request | 195 | 718 | 142 | 440 |
-| gunicorn behind nginx, connections kept open | 196 | 705 | 141 | 500 |
-| Muru ASGI | 203 | 763 | 325 | 1,237 |
-| Granian ASGI | 190 | 753 | 320 | 1,182 |
-| uvicorn behind nginx, a connection per request | 204 | 765 | 317 | 1,213 |
-| uvicorn behind nginx, connections kept open | 205 | 754 | 319 | 1,194 |
+| Muru WSGI | 205 | 784 | 136 | 516 |
+| Granian WSGI | 202 | 725 | 142 | 518 |
+| gunicorn behind nginx, a connection per request | 196 | 720 | 142 | 412 |
+| gunicorn behind nginx, connections kept open | 194 | 721 | 141 | 408 |
+| Muru ASGI | 204 | 777 | 322 | 1,264 |
+| Granian ASGI | 186 | 765 | 325 | 1,203 |
+| uvicorn behind nginx, a connection per request | 204 | 769 | 318 | 1,214 |
+| uvicorn behind nginx, connections kept open | 205 | 771 | 322 | 1,211 |
 
 - **At 5 ms of Python, every arrangement answered about 200 requests a second
   for each worker.**
@@ -401,16 +402,16 @@ table is for requests of [uneven
 cost](load-balancing.md#requests-of-uneven-cost), as visits of two requests
 over HTTPS:
 
-| Time within which 9 in 10 requests were answered (lower is better) | Half load | Three quarters load |
+| p90 response time (lower is better) | Half load | Three quarters load |
 | --- | --- | --- |
-| Muru WSGI | 1.8 ms | 6.3 ms |
-| Granian WSGI | 7.2 ms | 23 ms |
-| gunicorn behind nginx, a connection per request | 2.0 ms | 12 ms |
-| gunicorn behind nginx, connections kept open | 3.7 ms | 30 ms |
-| Muru ASGI | 1.8 ms | 11 ms |
-| Granian ASGI | 43 ms | 65 ms |
-| uvicorn behind nginx, a connection per request | 2.0 ms | 16 ms |
-| uvicorn behind nginx, connections kept open | 6.7 ms | 54 ms |
+| Muru WSGI | 1.8 ms | 3.4 ms |
+| Granian WSGI | 8.3 ms | 17 ms |
+| gunicorn behind nginx, a connection per request | 2.0 ms | 9.4 ms |
+| gunicorn behind nginx, connections kept open | 4.2 ms | 40 ms |
+| Muru ASGI | 1.8 ms | 9.6 ms |
+| Granian ASGI | 40 ms | 70 ms |
+| uvicorn behind nginx, a connection per request | 1.9 ms | 9.7 ms |
+| uvicorn behind nginx, connections kept open | 4.3 ms | 52 ms |
 
 **A pool of connections to gunicorn or uvicorn answers more requests, and
 holds fast ones up behind slow ones.** Which is better depends on the

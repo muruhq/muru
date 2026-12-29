@@ -95,10 +95,9 @@ details{margin-top:8px}summary{cursor:pointer;font-size:14px;color:var(--soft)}.
     <div class="f"><label for="escale">Edge's CPU for a request, % of measured</label><input type="number" id="escale" min="1" max="1000" step="any"></div>
     <div class="f"><label for="base">Edge with nothing connected, MB</label><input type="number" id="base" min="0" step="any"></div>
     <div class="f"><label for="kidle">Idle connection, KB</label><input type="number" id="kidle" min="0" step="any"></div>
-    <div class="f"><label for="kwait">Request waiting, KB</label><input type="number" id="kwait" min="0" step="any"></div>
+    <div class="f"><label for="kwait">Request in progress, KB</label><input type="number" id="kwait" min="0" step="any"></div>
     <div class="f"><label for="ktls">TLS adds to either, KB</label><input type="number" id="ktls" min="0" step="any"></div>
     <div class="f"><label for="daemon">Daemon, host and log relay, MB</label><input type="number" id="daemon" min="0" step="any"></div>
-    <div class="f"><label for="queue">Queue timeout, seconds</label><input type="number" id="queue" min="0" step="any"></div>
   </details>
   <p style="margin:14px 0 0"><button type="button" id="reset">Reset</button></p>
 </form>
@@ -140,10 +139,7 @@ details{margin-top:8px}summary{cursor:pointer;font-size:14px;color:var(--soft)}.
     <h2>Memory at your traffic</h2>
     <p class="note" id="n3"></p>
     <div class="bar" id="mbar" role="img"></div><div class="key" id="k3"></div>
-    <h3>The edge's memory as traffic grows</h3>
-    <p class="note" id="n4"></p>
-    <div class="plot" id="p3"></div>
-    <details><summary>Chart as a table</summary><div class="scroll"><table id="t3"></table></div></details>
+    <p class="note warn" id="n4" style="margin:8px 0 0" hidden>Your traffic is over the peak, so requests wait in the edge and add to its memory, more of them the longer it goes on. The bar leaves them out.</p>
   </section>
 
   <details class="card"><summary>How it compares with the benchmarks</summary>
@@ -157,18 +153,18 @@ details{margin-top:8px}summary{cursor:pointer;font-size:14px;color:var(--soft)}.
 // ---- The model. Times in ms, rates in requests a second, memory in MB.
 // CPU a request costs outside the handler, by how many requests a second the whole server answers:
 // medians of the Muru runs in bench/pages/results, read between points on a log scale.
-const RATES=[100,200,400,800,1500,3000,7000,20000,35000];
-const COST={wsgi:{edge:[.21,.18,.165,.15,.137,.112,.09,.083,.079],worker:[.25,.22,.19,.16,.14,.105,.065,.06,.055]},
-  asgi:{edge:[.205,.185,.165,.142,.137,.12,.093,.076,.068],worker:[.33,.3,.26,.2,.17,.145,.1,.085,.073]}};
+const RATES=[100,300,1000,3000,10000,30000,60000];
+const COST={wsgi:{edge:[.2,.175,.095,.072,.059,.052,.052],worker:[.24,.205,.093,.066,.057,.051,.051]},
+  asgi:{edge:[.2,.172,.085,.072,.058,.0425,.0425],worker:[.33,.29,.12,.105,.065,.042,.039]}};
 // What a thread is held for beyond the handler, and what of a request beyond the handler needs the GIL or the event loop.
-const HOLD=.0775,GIL={wsgi:.024,asgi:.0104};
+const HOLD=.067,GIL={wsgi:.0224,asgi:.0052};
 // Extra CPU in the edge: a new connection, its TLS handshake, and TLS on a connection kept open.
-const CONNECT=.044,HANDSHAKE=.226,TLS=.006;
+const CONNECT=.055,HANDSHAKE=.213,TLS=.006;
 const along=(xs,ys,r)=>{if(r<=xs[0])return ys[0];for(let i=1;i<xs.length;i++)if(r<=xs[i]){
   const f=Math.log(r/xs[i-1])/Math.log(xs[i]/xs[i-1]);return ys[i-1]+(ys[i]-ys[i-1])*f}return ys[ys.length-1]};
 const read=(ys,r)=>along(RATES,ys,r);
 // As the cores fill, a request waits for one, so its thread or the loop is held for longer.
-const stretch=u=>u>=1?Infinity:1+.92*u*u/Math.pow(1-u,.55);
+const stretch=u=>u>=1?Infinity:1+1.045*u*u/Math.pow(1-u,.57);
 // CPU for one request at a rate: in the edge, and in the worker with the handler's own.
 const costs=(p,r)=>{const k=p.speed||1,per=p.perConn||Infinity;
   return{edge:(read(COST[p.type].edge,r)*(p.edgeScale||1)+(CONNECT+(p.tls?HANDSHAKE:0))/per+(p.tls?TLS:0))/k,
@@ -182,13 +178,13 @@ const peak=p=>{let lo=0,hi=1;while(hi<1e8&&least(limits(p,hi))>hi)hi*=2;
   for(let i=0;i<60;i++){const m=(lo+hi)/2;if(least(limits(p,m))>=m)lo=m;else hi=m}
   const l=limits(p,lo),u=lo*(l.edge+l.worker)/1000/p.cores;
   const plain={slots:p.workers*p.slots*1000/(p.time+HOLD/(p.speed||1)),lock:p.workers*1000/(p.time*p.cpu/100+GIL[p.type]/(p.speed||1)),cores:l.cores};
-  const by=Object.keys(plain).reduce((a,b)=>plain[b]<plain[a]?b:a);
+  const lowest=o=>['slots','lock','cores'].reduce((a,b)=>o[b]<o[a]?b:a),by=lowest(plain),first=lowest(l);
   // A few threads, or one event loop, can be used up while cores are still free, since each is held for longer
   // as the cores fill. What it is held for then is what sets the peak.
-  const lent=by==='cores'&&u<.85?l.slots<l.lock?'slots':'lock':null;if(lent)plain[lent]=l[lent];
+  const lent=by==='cores'?u<.85?l.slots<l.lock?'slots':'lock':null:first!==by?first:null;if(lent)plain[lent]=l[lent];
   return{rate:lo,by:lent||by,lent,held:p.time+HOLD*stretch(u)/(p.speed||1),plain,edge:lo*l.edge/1000,worker:lo*l.worker/1000,edgeMs:l.edge,workerMs:l.worker,used:u}};
 // Opening a connection as a client sees it, and what TLS adds to that with a session resumed.
-const OPENS=.14,OPENS_TLS=.33;
+const OPENS=.14,OPENS_TLS=.32;
 // What a request takes beyond its handler with cores to spare, at a rate: its parts in time, and its CPU.
 const adds=(p,r)=>{const k=p.speed||1,per=p.perConn||Infinity,at=n=>along(TIMES[p.type].map(t=>t[0]),TIMES[p.type].map(t=>t[n]),r)/k;
   const fresh=(CONNECT+(p.tls?HANDSHAKE:0))/per/k,c=costs(p,r);
@@ -198,102 +194,102 @@ const adds=(p,r)=>{const k=p.speed||1,per=p.perConn||Infinity,at=n=>along(TIMES[
 
 // Measured time of a hello world, by requests a second: in the edge, crossing to the worker, in the worker, crossing
 // back, and the rest of what the client saw, in ms.
-const TIMES={"wsgi":[[300,0.0299,0.1517,0.0954,0.0744,0.1671],[1000,0.0277,0.0268,0.0397,0.0385,0.0929],[3000,0.0225,0.0243,0.0306,0.0555,0.0886],[10000,0.0216,0.0507,0.0612,0.1025,0.1187]],"asgi":[[300,0.0442,0.0944,0.2219,0.0702,0.1968],[1000,0.025,0.0238,0.0664,0.0339,0.0916],[3000,0.0229,0.0241,0.0636,0.0538,0.0901],[10000,0.0217,0.0462,0.1322,0.0982,0.1196]]};
+const TIMES={"wsgi":[[300,0.0461,0.089,0.1024,0.0894,0.2115],[1000,0.016,0.0294,0.0421,0.0434,0.0884],[3000,0.0129,0.0201,0.0263,0.043,0.0726],[10000,0.0124,0.0412,0.0546,0.083,0.0894]],"asgi":[[300,0.0404,0.095,0.2006,0.0754,0.2002],[1000,0.0144,0.0224,0.0651,0.0313,0.0816],[3000,0.0134,0.0207,0.0542,0.0424,0.0758],[10000,0.0121,0.0375,0.0966,0.0854,0.0895]]};
 
 // Measured peaks: type, workers, threads, cores, handler ms, CPU ms, TLS, new connection for each, requests a second.
-const BENCH=[["wsgi",4,4,3,0,0,0,0,20122],
-  ["wsgi",4,4,4,0,0,0,0,27239],
-  ["wsgi",1,4,5,0,0,0,0,26088],
-  ["wsgi",2,4,5,0,0,0,0,30776],
-  ["wsgi",3,4,5,0,0,0,0,33628],
-  ["wsgi",4,4,5,0,0,0,0,33923],
-  ["wsgi",4,4,5,0,0,0,0,35014],
-  ["wsgi",4,4,5,0,0,0,0,35110],
-  ["wsgi",1,16,6,0,0,0,0,39969],
-  ["wsgi",1,1,6,0,0,0,0,11567],
-  ["wsgi",4,4,6,0,0,0,0,38994],
-  ["wsgi",4,4,6,0,0,0,0,40439],
-  ["wsgi",4,4,5,0,0,0,1,25780],
-  ["wsgi",1,4,5,0,0,1,0,23825],
-  ["wsgi",4,4,5,0,0,1,0,31947],
-  ["wsgi",4,4,5,0,0,1,0,32971],
-  ["wsgi",1,4,5,0,0,1,1,9813],
-  ["wsgi",4,4,5,0,0,1,1,11299],
-  ["wsgi",4,4,5,0,0,1,1,11610],
-  ["wsgi",1,16,6,2,2,0,0,490],
-  ["wsgi",1,1,6,2,2,0,0,450],
-  ["wsgi",2,8,6,2,2,0,0,968],
-  ["wsgi",4,4,6,2,2,0,0,1931],
-  ["wsgi",8,2,6,2,2,0,0,2648],
-  ["wsgi",4,4,3,5,5,0,0,559],
-  ["wsgi",4,4,4,5,5,0,0,739],
+const BENCH=[["wsgi",4,4,3,0,0,0,0,28998],
+  ["wsgi",4,4,4,0,0,0,0,38817],
+  ["wsgi",1,4,5,0,0,0,0,32208],
+  ["wsgi",2,4,5,0,0,0,0,39048],
+  ["wsgi",3,4,5,0,0,0,0,43108],
+  ["wsgi",4,4,5,0,0,0,0,45451],
+  ["wsgi",4,4,5,0,0,0,0,45634],
+  ["wsgi",4,4,5,0,0,0,0,45328],
+  ["wsgi",1,16,6,0,0,0,0,44688],
+  ["wsgi",1,1,6,0,0,0,0,14252],
+  ["wsgi",4,4,6,0,0,0,0,50746],
+  ["wsgi",4,4,6,0,0,0,0,51023],
+  ["wsgi",4,4,5,0,0,0,1,31309],
+  ["wsgi",1,4,5,0,0,1,0,30288],
+  ["wsgi",4,4,5,0,0,1,0,42512],
+  ["wsgi",4,4,5,0,0,1,0,43506],
+  ["wsgi",1,4,5,0,0,1,1,10971],
+  ["wsgi",4,4,5,0,0,1,1,13482],
+  ["wsgi",4,4,5,0,0,1,1,13580],
+  ["wsgi",1,16,6,2,2,0,0,492],
+  ["wsgi",1,1,6,2,2,0,0,439],
+  ["wsgi",2,8,6,2,2,0,0,975],
+  ["wsgi",4,4,6,2,2,0,0,1930],
+  ["wsgi",8,2,6,2,2,0,0,2683],
+  ["wsgi",4,4,3,5,5,0,0,570],
+  ["wsgi",4,4,4,5,5,0,0,747],
   ["wsgi",1,4,5,5,5,0,0,196],
-  ["wsgi",2,4,5,5,5,0,0,398],
-  ["wsgi",3,4,5,5,5,0,0,592],
-  ["wsgi",4,4,5,5,5,0,0,782],
-  ["wsgi",4,4,5,5,5,0,0,789],
-  ["wsgi",4,4,6,5,5,0,0,792],
+  ["wsgi",2,4,5,5,5,0,0,395],
+  ["wsgi",3,4,5,5,5,0,0,590],
+  ["wsgi",4,4,5,5,5,0,0,794],
+  ["wsgi",4,4,5,5,5,0,0,788],
+  ["wsgi",4,4,6,5,5,0,0,795],
   ["wsgi",1,4,5,5,5,1,1,205],
-  ["wsgi",4,4,5,5,5,1,1,782],
-  ["wsgi",1,16,6,10,3,0,0,324],
-  ["wsgi",2,8,6,10,3,0,0,648],
-  ["wsgi",4,4,6,10,3,0,0,1257],
-  ["wsgi",8,2,6,10,3,0,0,1445],
-  ["wsgi",1,16,6,22,2,0,0,481],
-  ["wsgi",2,8,6,22,2,0,0,719],
-  ["wsgi",4,4,6,22,2,0,0,711],
+  ["wsgi",4,4,5,5,5,1,1,784],
+  ["wsgi",1,16,6,10,3,0,0,326],
+  ["wsgi",2,8,6,10,3,0,0,647],
+  ["wsgi",4,4,6,10,3,0,0,1259],
+  ["wsgi",8,2,6,10,3,0,0,1463],
+  ["wsgi",1,16,6,22,2,0,0,479],
+  ["wsgi",2,8,6,22,2,0,0,725],
+  ["wsgi",4,4,6,22,2,0,0,712],
   ["wsgi",8,2,6,22,2,0,0,712],
-  ["wsgi",1,4,5,30,3,0,0,130],
-  ["wsgi",2,4,5,30,3,0,0,258],
-  ["wsgi",3,4,5,30,3,0,0,389],
-  ["wsgi",4,4,5,30,3,0,0,520],
-  ["wsgi",1,16,6,30,10,0,0,103],
-  ["wsgi",2,8,6,30,10,0,0,199],
-  ["wsgi",4,4,6,30,10,0,0,392],
-  ["wsgi",8,2,6,30,10,0,0,511],
+  ["wsgi",1,4,5,30,3,0,0,129],
+  ["wsgi",2,4,5,30,3,0,0,262],
+  ["wsgi",3,4,5,30,3,0,0,387],
+  ["wsgi",4,4,5,30,3,0,0,518],
+  ["wsgi",1,16,6,30,10,0,0,102],
+  ["wsgi",2,8,6,30,10,0,0,201],
+  ["wsgi",4,4,6,30,10,0,0,394],
+  ["wsgi",8,2,6,30,10,0,0,516],
   ["wsgi",1,4,5,30,3,1,1,136],
-  ["wsgi",4,4,5,30,3,1,1,520],
-  ["asgi",4,4,3,0,0,0,0,19546],
-  ["asgi",4,4,4,0,0,0,0,26892],
-  ["asgi",1,4,5,0,0,0,0,33200],
-  ["asgi",2,4,5,0,0,0,0,35760],
-  ["asgi",3,4,5,0,0,0,0,35553],
-  ["asgi",4,4,5,0,0,0,0,33857],
-  ["asgi",4,4,5,0,0,0,0,33811],
-  ["asgi",4,4,5,0,0,0,0,33691],
-  ["asgi",4,4,5,0,0,0,0,33980],
-  ["asgi",4,4,6,0,0,0,0,40178],
-  ["asgi",4,4,6,0,0,0,0,41089],
-  ["asgi",4,4,5,0,0,0,1,24568],
-  ["asgi",1,4,5,0,0,1,0,29683],
-  ["asgi",4,4,5,0,0,1,0,31445],
-  ["asgi",4,4,5,0,0,1,0,31290],
-  ["asgi",1,4,5,0,0,1,1,10985],
-  ["asgi",4,4,5,0,0,1,1,10307],
-  ["asgi",4,4,5,0,0,1,1,10453],
-  ["asgi",4,4,5,1,1,0,0,3645],
-  ["asgi",4,4,3,5,5,0,0,559],
-  ["asgi",4,4,4,5,5,0,0,722],
+  ["wsgi",4,4,5,30,3,1,1,516],
+  ["asgi",4,4,3,0,0,0,0,35766],
+  ["asgi",4,4,4,0,0,0,0,48869],
+  ["asgi",1,4,5,0,0,0,0,56840],
+  ["asgi",2,4,5,0,0,0,0,60248],
+  ["asgi",3,4,5,0,0,0,0,60223],
+  ["asgi",4,4,5,0,0,0,0,58587],
+  ["asgi",4,4,5,0,0,0,0,58628],
+  ["asgi",4,4,5,0,0,0,0,58478],
+  ["asgi",4,4,5,0,0,0,0,58521],
+  ["asgi",4,4,6,0,0,0,0,65009],
+  ["asgi",4,4,6,0,0,0,0,66131],
+  ["asgi",4,4,5,0,0,0,1,35353],
+  ["asgi",1,4,5,0,0,1,0,53275],
+  ["asgi",4,4,5,0,0,1,0,55187],
+  ["asgi",4,4,5,0,0,1,0,55688],
+  ["asgi",1,4,5,0,0,1,1,13421],
+  ["asgi",4,4,5,0,0,1,1,12673],
+  ["asgi",4,4,5,0,0,1,1,12712],
+  ["asgi",4,4,5,1,1,0,0,3792],
+  ["asgi",4,4,3,5,5,0,0,572],
+  ["asgi",4,4,4,5,5,0,0,753],
   ["asgi",1,4,5,5,5,0,0,199],
   ["asgi",2,4,5,5,5,0,0,392],
-  ["asgi",3,4,5,5,5,0,0,579],
+  ["asgi",3,4,5,5,5,0,0,586],
+  ["asgi",4,4,5,5,5,0,0,786],
   ["asgi",4,4,5,5,5,0,0,775],
-  ["asgi",4,4,5,5,5,0,0,772],
-  ["asgi",4,4,6,5,5,0,0,782],
-  ["asgi",1,4,5,5,5,1,1,203],
-  ["asgi",4,4,5,5,5,1,1,763],
-  ["asgi",1,4,5,30,3,0,0,322],
+  ["asgi",4,4,6,5,5,0,0,785],
+  ["asgi",1,4,5,5,5,1,1,204],
+  ["asgi",4,4,5,5,5,1,1,777],
+  ["asgi",1,4,5,30,3,0,0,321],
   ["asgi",2,4,5,30,3,0,0,644],
-  ["asgi",3,4,5,30,3,0,0,948],
-  ["asgi",4,4,5,30,3,0,0,1270],
-  ["asgi",4,4,5,30,3,0,0,1265],
-  ["asgi",1,4,5,30,3,1,1,325],
-  ["asgi",4,4,5,30,3,1,1,1237]];
+  ["asgi",3,4,5,30,3,0,0,966],
+  ["asgi",4,4,5,30,3,0,0,1283],
+  ["asgi",4,4,5,30,3,0,0,1273],
+  ["asgi",1,4,5,30,3,1,1,322],
+  ["asgi",4,4,5,30,3,1,1,1264]];
 // What it starts with is the first benchmark of the Performance page: one worker, hello world, connections kept open.
 const D={type:'wsgi',time:0,cpu:0,workers:1,threads:4,conc:1000,cores:5,traffic:400,open:500,per:1000,tls:false,shared:43,each:12,
-  single:1400,multi:6800,has:8,here:false,escale:100,base:21,kidle:17,kwait:44,ktls:13,daemon:47,queue:5,axis:'workers'};
+  single:1400,multi:6800,has:8,here:false,escale:100,base:21,kidle:17,kwait:44,ktls:13,daemon:47,axis:'workers'};
 const PRESETS=[['Hello world',0,0],['Quick API',5,40],['Database page',30,10],['Computes',20,100]];
-const NUM=['time','cpu','workers','threads','conc','cores','traffic','open','per','shared','each','single','multi','has','escale','base','kidle','kwait','ktls','daemon','queue'];
+const NUM=['time','cpu','workers','threads','conc','cores','traffic','open','per','shared','each','single','multi','has','escale','base','kidle','kwait','ktls','daemon'];
 const WHOLE=['single','multi','has','workers','threads','conc','per','open'];
 const $=i=>document.getElementById(i);
 let S={...D};
@@ -349,9 +345,10 @@ const chart=(id,{xs,series,stack,ref,vref,at,xname,fy,fx=tick,label})=>{const bo
   g.addEventListener('pointerleave',hide);g.addEventListener('blur',hide);
   g.addEventListener('keydown',e=>{const d={ArrowRight:1,ArrowLeft:-1}[e.key];if(d){e.preventDefault();show(Math.max(0,Math.min(xs.length-1,cur<0?(d>0?0:xs.length-1):cur+d)))}else if(e.key==='Escape')hide()})};
 const plural=(n,w)=>`${n.toLocaleString('en-US')} ${w}${n===1?'':'s'}`;
-// The edge's memory once traffic has been steady for a while: idle connections, requests in progress, and those that wait.
-const edgeMemory=(rate,top)=>{const over=rate>top,t=S.tls?S.ktls:0,going=over?rate*S.queue:rate*params().time/1000,waiting=Math.min(going,Math.max(0,65536-S.open));
-  return{mb:S.base+(S.open*(S.kidle+t)+waiting*(S.kwait+t))/1024,waiting,over}};
+// The edge's memory: its idle connections and the requests that are running, each on a connection of its own. Over the
+// peak others wait as well, which this leaves out.
+const holding=(rate,top)=>{const t=S.tls?S.ktls:0,n=Math.min(Math.max(0,65536-S.open),Math.min(rate,top)*params().time/1000);
+  return{n,mb:S.base+(S.open*(S.kidle+t)+n*(S.kwait+t))/1024,over:rate>top}};
 const draw=()=>{
   const wsgi=S.type==='wsgi',mine0=params(),ms=mine0.own,took=mine0.time,k=mine0.speed,hold=HOLD/k,lock=GIL[S.type]/k,mc=machine(S);if(!wsgi&&S.axis==='threads')S.axis='workers';
   for(const k of NUM)if(document.activeElement!==$(k))$(k).value=+S[k].toPrecision(6);
@@ -373,7 +370,7 @@ const draw=()=>{
     why=wsgi?(better({threads:S.threads*2})?Math.min(t,c)>100?'The threads are the limit: nearly all of a request is waiting. More threads would help for as long as memory allows, and ASGI suits requests like these better.':`The threads are the limit: all are busy${S.cpu<50?', though mostly waiting':''}. More threads would help, up to about ${Math.max(S.threads+1,Math.min(t,c))} a worker, when ${t<=c?'the GIL becomes the limit':'the cores run out'}.`:'The threads are the limit, with the cores close behind.')
       :'The concurrency is the limit: each worker takes no more requests at once. A higher one would help.'}
   $('say').textContent=`${plural(S.workers,'worker')}${of} on ${plural(S.cores,'core')} could answer up to about ${num(now.rate)} requests a second. ${why}`;
-  const held=edgeMemory(S.traffic,now.rate),total=held.mb+S.shared+S.workers*S.each+S.daemon,u=now.rate>0?S.traffic/now.rate:0,tiles=[['Peak, requests a second',num(now.rate),`your traffic is ${u>9.99?'over 10 times':Math.round(u*100)+'% of'} it`],['Limited by',names[now.by],now.by==='cores'?'edge and workers together':wsgi&&now.by==='slots'?'all busy, some waiting':'in each worker'],
+  const held=holding(S.traffic,now.rate),total=held.mb+S.shared+S.workers*S.each+S.daemon,u=now.rate>0?S.traffic/now.rate:0,tiles=[['Peak, requests a second',num(now.rate),`your traffic is ${u>9.99?'over 10 times':Math.round(u*100)+'% of'} it`],['Limited by',names[now.by],now.by==='cores'?'edge and workers together':wsgi&&now.by==='slots'?'all busy, some waiting':'in each worker'],
     ['Cores used at the peak',`${one(now.edge+now.worker)} of ${+S.cores.toFixed(2)}`,`edge ${one(now.edge)}, workers ${one(now.worker)}`],['Memory at your traffic',mb(total),`edge ${mb(held.mb)}`]];
   $('tiles').replaceChildren(...tiles.map(([a,b,c])=>{const d=el('div',null,'tile');d.append(el('span',a),el('b',b),el('span',c));return d}));
   const far=[];if(S.cores>6)far.push('6 cores');if(S.workers>8)far.push('8 workers');if(wsgi&&S.threads>16)far.push('16 threads in a worker');
@@ -413,14 +410,10 @@ const draw=()=>{
     ['Crossing to the worker',t5.out,null,'From the edge writing the request to the worker having read it'],['Worker',t5.worker,c5.worker,'Time: a thread or the loop starting it, and preparing the call. CPU: all the worker does'],['Crossing back',t5.back,null,'From the handler\u2019s response to the edge having read its head'],
     ['Not timed by Muru',t5.rest,null,'The test client, the network, and the edge reading the request and writing the response'],['All',tsum,csum,'']].map(([n,a,b,w],i)=>({on:i===6,cells:[n,m3(a),m3(b),w]})),{text:[3]});
   // Memory.
-  const e=edgeMemory(S.traffic,now.rate),parts=[['Edge','edge',e.mb],['Workers','worker',S.shared+S.workers*S.each],['Daemon, host and log relay','other',S.daemon]],sum=parts.reduce((t,p)=>t+p[2],0);
-  $('n3').textContent=`About ${mb(sum)} in all, ${mb(e.mb)} of it for the edge. `+(e.over?`Your traffic is over the peak, so about ${num(e.waiting)} requests wait in the edge, and many time out.`:`The edge holds ${plural(S.open,'idle connection')} and ${e.waiting<1?'less than one request':`about ${plural(Math.round(e.waiting),'request')}`} in progress at a time.`);
+  const e=holding(S.traffic,now.rate),parts=[['Edge','edge',e.mb],['Workers','worker',S.shared+S.workers*S.each],['Daemon, host and log relay','other',S.daemon]],sum=parts.reduce((t,p)=>t+p[2],0);
+  $('n3').textContent=`About ${mb(sum)} in all, ${mb(e.mb)} of it for the edge. The edge holds ${plural(S.open,'idle connection')} and ${e.n<1?'less than one request':`about ${plural(Math.round(e.n),'request')}`} in progress at a time.`;$('n4').hidden=!e.over;
   $('mbar').replaceChildren(...parts.map(([n,c,v])=>{const s=el('span',v/sum>.12?mb(v):'',c==='worker'?'w':'');s.style.cssText=`flex:${Math.max(v,.001)} 1 0;background:var(--${c})`;s.title=`${n}: ${mb(v)}`;return s}));
   $('mbar').setAttribute('aria-label',parts.map(([n,,v])=>`${n} ${mb(v)}`).join(', '));key('k3',parts.map(([n,c,v])=>[`${n}, ${mb(v)}`,c,1]));
-  const end=Math.max(now.rate*1.5,S.traffic*1.1)||1,mx=Array.from({length:61},(_,i)=>end*i/60);mx.push(now.rate*.9999,now.rate*1.0001);mx.sort((p,q)=>p-q);const my=mx.map(r=>edgeMemory(r,now.rate).mb);
-  $('n4').textContent=`In MB, and lower is better. Past the peak each request waits up to ${plural(S.queue,'second')} for a worker, and the edge holds all that wait.`;
-  chart('p3',{xs:mx,series:[{name:'in the edge',color:'edge',ys:my}],vref:{v:now.rate,name:`Peak, ${num(now.rate)}`},at:{x:S.traffic,ys:[{y:e.mb,color:'edge'}]},xname:'Requests arriving a second',fx:v=>num(v),fy:mb,label:'Memory of the edge, in MB, by requests arriving a second'});
-  table('t3',['Requests arriving a second','Edge\u2019s memory','Requests held'],[0,.25,.5,.75,.95,1.05,1.25,1.5,2].map(f=>{const r=now.rate*f,m=edgeMemory(r,now.rate);return{cells:[num(r),mb(m.mb),num(m.waiting)]}}));
   try{const q=new URLSearchParams();for(const k in D)if(S[k]!==D[k])q.set(k,S[k]);history.replaceState(null,'',q.size?'#'+q:location.pathname+location.search)}catch{}};
 const checks=()=>{const rows=BENCH.map(([type,w,t,c,time,cpu,tls,fresh,got])=>{const p=peak({type,workers:w,slots:type==='wsgi'?t:1000,cores:c,time,cpu:time?cpu/time*100:0,tls:!!tls,perConn:fresh?1:Infinity}),off=p.rate/got-1;
     return{off,cells:[`${type.toUpperCase()}, ${plural(w,'worker')}${type==='wsgi'?` of ${t}`:''}`,c,time?`${time} ms, ${cpu} of CPU`:'hello world',tls?fresh?'TLS, new':'TLS, kept open':fresh?'new':'kept open',num(got),num(p.rate),(off>0?'+':'')+Math.round(off*100)+'%']}});

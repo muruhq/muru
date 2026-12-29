@@ -269,7 +269,7 @@ def cost(cells: Cells, out: Path) -> None:
         40,
         "Milliseconds",
     )
-    title = "90th percentile response time when 2 requests in 100 are slow"
+    title = "p90 response time when 2 requests in 100 are slow"
     (out / "free-uneven-p90.svg").write_text(document(660, 345, title, STARTS, body, LOWER))
 
 
@@ -323,9 +323,7 @@ def streams(cells: Cells, out: Path) -> None:
             62 + position * 470, 132, 420, 190, groups, colors, values, 120, f"{heading}, ms"
         )
 
-    title = (
-        "How late events reach 2,000 open streams, 99th percentile, as views compute beside them"
-    )
+    title = "How late events reach 2,000 open streams, p99, as views compute beside them"
     (out / "free-stream-lateness.svg").write_text(document(960, 365, title, STARTS, body, LOWER))
 
 
@@ -376,14 +374,14 @@ def servers(cells: Cells, out: Path) -> None:
             [f"{load:.0%} load" for load in loads],
             [shown[key][1] for key in keys],
             values,
-            100,
+            140,
             f"{heading}, ms",
         )
 
     body = legend(20, 70, [name for name, _ in shown.values()], [c for _, c in shown.values()]) + (
         body
     )
-    title = "90th percentile response time when 2 requests in 100 are slow, Muru and Granian"
+    title = "p90 response time when 2 requests in 100 are slow, Muru and Granian"
     (out / "free-servers-p90.svg").write_text(document(960, 345, title, STARTS, body, LOWER))
 
 

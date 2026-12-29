@@ -363,7 +363,7 @@ def share(cells: Cells, out: Path) -> None:
 
 
 def shown_with_runs(row: Cells) -> str:
-    """Each cell's percentiles and CPU a request, with the 90th percentile of every run."""
+    """Each cell's percentiles and CPU a request, with the p90 of every run."""
 
     return " | ".join(
         f"{c['variant']}: {c['p50_ms']:.1f}/{c['p90_ms']:.1f}/{c['p99_ms']:.1f}"
@@ -413,7 +413,7 @@ def uneven(cells: Cells, out: Path) -> None:
             ]
             print("requests a visit", visit or "kept open", interface, shown_with_runs(row))
 
-    title = "90th percentile response time when 2 requests in 100 are slow, ms"
+    title = "p90 response time when 2 requests in 100 are slow, ms"
     subtitle = f"Every request 1 ms of Python, 2% of them 50 ms more; 4 processes each. {NOTE}"
     (out / "uneven-p90.svg").write_text(document(900, 345, title, subtitle, body, LOWER))
 
@@ -431,7 +431,7 @@ def uneven(cells: Cells, out: Path) -> None:
     body += bar_panel(
         62, 112, 800, 190, [names[key] for key in SERVERS], shades, values, 120, "Milliseconds"
     )
-    title = "90th percentile response time when 2 requests in 100 are slow, by how clients connect"
+    title = "p90 response time when 2 requests in 100 are slow, by how clients connect"
     subtitle = f"The same requests at the same rate, at 75% load. {NOTE}"
     (out / "connections-p90.svg").write_text(document(900, 345, title, subtitle, body, LOWER))
 
@@ -778,7 +778,7 @@ def pool(cells: Cells, out: Path) -> None:
             )
             print(mix, load, round(row[0]["rate"]), shown)
 
-    title = "90th percentile response time for a blocking handler on a pool of threads, ms"
+    title = "p90 response time for a blocking handler on a pool of threads, ms"
     subtitle = (
         "4 processes of 8 threads each, every server at the same request rates;"
         f" bars over 200 ms are cut off and labeled. {NOTE}"
@@ -848,7 +848,7 @@ def proxy(
     body += legend(20, 90, legend_names[3:], colors[3:])
     values = [[visited(front, key, 0.5)["p90_ms"] for front in FRONTS] for key in SERVERS]
     body += bar_panel(62, 130, 860, 200, groups, colors, values, 100, "Milliseconds")
-    title = "90th percentile response time when 2 requests in 100 are slow, with and without nginx"
+    title = "p90 response time when 2 requests in 100 are slow, with and without nginx"
     subtitle = f"At 50% load; bars over 100 ms are cut off at the top and labeled. {NOTE}"
     (out / "proxy-uneven-p90.svg").write_text(document(960, 375, title, subtitle, body, LOWER))
 
@@ -1163,10 +1163,8 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
     groups = ["No CPU load"] + [f"{round(share * 100)}% CPU load" for share in loads[1:]]
     body = legend(20, 70, [name for name, _ in list(ARRANGED.values())[:3]], colors[:3])
     body += legend(20, 90, [name for name, _ in list(ARRANGED.values())[3:]], colors[3:])
-    body += bar_panel(62, 130, 860, 200, groups, colors, values, 280, "Milliseconds")
-    title = (
-        "How late events reach 2,000 open streams, 99th percentile, as CPU views load the workers"
-    )
+    body += bar_panel(62, 130, 860, 200, groups, colors, values, 320, "Milliseconds")
+    title = "How late events reach 2,000 open streams, p99, as CPU views load the workers"
     subtitle = f"One event a second on each stream; the middle of three starts. {NOTE}"
     (out / "mixed-stream-lateness.svg").write_text(document(960, 375, title, subtitle, body, LOWER))
 

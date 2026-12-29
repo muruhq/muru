@@ -15,11 +15,11 @@ traffic and badly with other traffic, and the measurements are there to
 show you which is which, so that you can tell which kind you have.
 
 These figures depend less on the machine than a
-[peak](throughput.md#adding-workers) does. Each server had 4 worker
-processes and 6 cores, and was sent at most three quarters of what the
-slowest server of its kind could answer. No server used more than 3.7 of
-the 6 cores at those rates, so a request that waited was waiting for a busy
-worker, and not for a core.
+[peak](throughput.md#adding-workers) does. Each server had 4 worker processes
+and 6 cores, and was sent at most three quarters of what the slowest server of
+its kind could answer. No server used more than 3.4 of the 6 cores at those
+rates, so a request that waited was waiting for a busy worker, and not for a
+core.
 
 ## The difference in brief
 
@@ -80,10 +80,10 @@ With nothing in front of the servers:
 
 | Given to a busier worker (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Computing, 50% load | 0.5% | 7.9% | 42% | 0.8% | 8.2% | 48% |
-| Computing, 75% load | 1.2% | 26% | 59% | 2.6% | 31% | 65% |
-| Waiting, 50% load | 0.3% | 73% | 63% | 0.2% | 74% | 63% |
-| Waiting, 75% load | 0.5% | 78% | 69% | 0.4% | 71% | 65% |
+| Computing, 50% load | 0.4% | 7.9% | 41% | 0.5% | 8.1% | 47% |
+| Computing, 75% load | 1.1% | 25% | 58% | 1.3% | 30% | 64% |
+| Waiting, 50% load | 0.4% | 73% | 64% | 0.4% | 75% | 63% |
+| Waiting, 75% load | 0.4% | 78% | 70% | 0.4% | 71% | 66% |
 
 For comparison, this is how many would have gone to a busier worker if
 each request had gone to a worker picked at random. It is a baseline to read
@@ -92,12 +92,12 @@ how evenly loaded the workers already were:
 
 | Expected by chance | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Computing, 50% load | 37% | 38% | 42% | 41% | 38% | 47% |
-| Computing, 75% load | 47% | 51% | 58% | 52% | 50% | 64% |
+| Computing, 50% load | 37% | 38% | 42% | 41% | 38% | 46% |
+| Computing, 75% load | 47% | 51% | 58% | 51% | 50% | 64% |
 | Waiting, 50% load | 50% | 65% | 63% | 50% | 64% | 63% |
 | Waiting, 75% load | 53% | 69% | 69% | 53% | 67% | 66% |
 
-- **Muru gave a request to a busier worker at most 3 times in 100.** The
+- **Muru gave a request to a busier worker about 1 time in 100, or less.** The
   edge knows how many requests each worker has, and gives a new one to the
   worker with the fewest.
 
@@ -119,32 +119,31 @@ how evenly loaded the workers already were:
 
 ### What it did to response times
 
-The table gives the 90th percentile of the quick requests alone, the time
-within which nine in ten of them were answered. With nothing in its way, a
-quick request that computes takes about 1.3 ms, and one that waits about
-31 ms:
+The table gives p90, the 90th percentile of the response time, for the quick
+requests alone: 9 in 10 of them were answered within this time. With nothing
+in its way, a quick request that computes takes about 1.3 ms, and one that
+waits about 31 ms:
 
-| 90th percentile of the quick requests (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90 of the quick requests (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Computing, 50% load | 1.6 ms | 2.7 ms | 6.4 ms | 2.3 ms | 1.6 ms | 37 ms |
-| Computing, 75% load | 6.4 ms | 13 ms | 19 ms | 12 ms | 12 ms | 75 ms |
-| Waiting, 50% load | 32 ms | 71 ms | 43 ms | 32 ms | 33 ms | 34 ms |
-| Waiting, 75% load | 51 ms | 1,664 ms | 120 ms | 34 ms | 35 ms | 39 ms |
+| Computing, 50% load | 1.6 ms | 2.7 ms | 6.4 ms | 2.1 ms | 1.5 ms | 34 ms |
+| Computing, 75% load | 6.3 ms | 13 ms | 15 ms | 8.9 ms | 13 ms | 76 ms |
+| Waiting, 50% load | 32 ms | 72 ms | 44 ms | 32 ms | 33 ms | 34 ms |
+| Waiting, 75% load | 52 ms | 1,424 ms | 124 ms | 34 ms | 35 ms | 39 ms |
 
 - **Badly shared requests cost most when they compute.** On Granian ASGI, a
   quick request that landed behind a slow one waited for all of it, since
   an event loop runs one thing at a time.
 
 - **For requests that wait, sharing mattered little under ASGI.** An event
-  loop holds many waiting requests at once, so a worker with more of them
-  is not much slower. On all three ASGI servers nine in ten were answered
-  within 40 ms.
+  loop holds many waiting requests at once, so a worker with more of them is
+  not much slower. On all three ASGI servers p90 was within 40 ms.
 
-- **It mattered a great deal under WSGI, where each worker has 4 threads.**
-  A worker given more requests than it has threads makes the rest wait,
-  while other workers have threads free. gunicorn's 90th percentile at
-  three quarters load was over 1.6 seconds. Muru's was 51 ms, because at
-  that load all 16 threads were sometimes busy at once.
+- **It mattered a great deal under WSGI, where each worker has 4 threads.** A
+  worker given more requests than it has threads makes the rest wait, while
+  other workers have threads free. gunicorn's p90 at three quarters load was
+  over 1.4 seconds. Muru's was 52 ms, because at that load all 16 threads were
+  sometimes busy at once.
 
 ## Requests of uneven cost
 
@@ -168,65 +167,65 @@ the page needs, and the person then reads. [How clients
 connect](#how-clients-connect) below shows what difference this makes.
 
 The servers of an interface were all sent the same number of requests a
-second: half and then three quarters of the lowest capacity among them.
-The capacities were close together. With 2 requests in 100 slow, the
-three WSGI servers answered between 1,680 and 1,920 requests a second at
-most, and the three ASGI servers between 1,890 and 1,930.
+second: half and then three quarters of the lowest capacity among them. The
+capacities were close together. With 2 requests in 100 slow, the three WSGI
+servers answered between 1,680 and 1,940 requests a second at most, and the
+three ASGI servers between 1,850 and 1,920.
 
-With every request costing the same, there is little to wait behind.
-Muru, gunicorn and uvicorn answered nine requests in ten within 1.5 ms at
-both loads. Granian took up to 5.2 ms, because some connections landed on
-a process that already had others:
+With every request costing the same, there is little to wait behind. On Muru,
+gunicorn and uvicorn p90 was within 1.5 ms at both loads. On Granian it was up
+to 4.3 ms, because some connections landed on a process that already had
+others. In the table, p50 is the median, the time within which half the
+requests were answered, and p99 the time within which 99 in every 100 were:
 
 | Response time, even costs (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Median, 50% load | 1.3 ms | 1.4 ms | 1.2 ms | 1.3 ms | 1.2 ms | 1.3 ms |
-| 90th percentile, 50% load | 1.4 ms | 1.5 ms | 2.1 ms | 1.4 ms | 1.3 ms | 2.3 ms |
-| 99th percentile, 50% load | 1.4 ms | 2.6 ms | 3.2 ms | 1.9 ms | 1.3 ms | 4.2 ms |
-| Median, 75% load | 1.3 ms | 1.4 ms | 1.4 ms | 1.3 ms | 1.2 ms | 2.1 ms |
-| 90th percentile, 75% load | 1.4 ms | 1.5 ms | 3.1 ms | 1.4 ms | 1.3 ms | 5.2 ms |
-| 99th percentile, 75% load | 1.4 ms | 1.8 ms | 4.3 ms | 2.2 ms | 1.4 ms | 8.6 ms |
+| p50, 50% load | 1.3 ms | 1.4 ms | 1.2 ms | 1.3 ms | 1.2 ms | 1.3 ms |
+| p90, 50% load | 1.3 ms | 1.5 ms | 2.1 ms | 1.3 ms | 1.3 ms | 2.2 ms |
+| p99, 50% load | 1.4 ms | 2.7 ms | 3.2 ms | 1.4 ms | 1.3 ms | 3.3 ms |
+| p50, 75% load | 1.2 ms | 1.4 ms | 1.4 ms | 1.3 ms | 1.2 ms | 2.1 ms |
+| p90, 75% load | 1.3 ms | 1.5 ms | 3.1 ms | 1.3 ms | 1.3 ms | 4.3 ms |
+| p99, 75% load | 1.3 ms | 2.2 ms | 4.5 ms | 2.2 ms | 1.4 ms | 8.3 ms |
 
-With 2 requests in 100 slow, the 99th percentile is mostly the slow
-requests themselves, which take over 51 ms however a server handles them.
-The median and the 90th percentile are made of fast requests, so they show
-whether a fast request was held up behind a slow one:
+With 2 requests in 100 slow, p99 is mostly the slow requests themselves, which
+take over 51 ms however a server handles them. Both p50 and p90 are made of
+fast requests, so they show whether a fast request was held up behind a slow
+one:
 
 ```{image} ../images/performance/uneven-p90.svg
-:alt: 90th percentile response time with 2 requests in 100 slow, for Muru, gunicorn and Granian serving WSGI and Muru, uvicorn and Granian serving ASGI, at 50 and 75 percent load
+:alt: p90 response time with 2 requests in 100 slow, for Muru, gunicorn and Granian serving WSGI and Muru, uvicorn and Granian serving ASGI, at 50 and 75 percent load
 :width: 100%
 ```
 
 | Response time, 2 in 100 slow (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Median, 50% load | 1.3 ms | 1.4 ms | 1.3 ms | 1.3 ms | 1.3 ms | 1.3 ms |
-| 90th percentile, 50% load | 1.4 ms | 1.4 ms | 6.5 ms | 1.4 ms | 1.4 ms | 39 ms |
-| 99th percentile, 50% load | 53 ms | 52 ms | 73 ms | 52 ms | 52 ms | 83 ms |
-| Median, 75% load | 1.3 ms | 1.4 ms | 2.1 ms | 1.4 ms | 1.3 ms | 8.6 ms |
-| 90th percentile, 75% load | 2.4 ms | 7.9 ms | 22 ms | 9.3 ms | 11 ms | 70 ms |
-| 99th percentile, 75% load | 55 ms | 55 ms | 122 ms | 58 ms | 57 ms | 153 ms |
+| p50, 50% load | 1.3 ms | 1.4 ms | 1.3 ms | 1.3 ms | 1.3 ms | 1.3 ms |
+| p90, 50% load | 1.4 ms | 1.5 ms | 7.4 ms | 1.4 ms | 1.4 ms | 33 ms |
+| p99, 50% load | 52 ms | 52 ms | 81 ms | 52 ms | 52 ms | 79 ms |
+| p50, 75% load | 1.3 ms | 1.4 ms | 2.1 ms | 1.3 ms | 1.3 ms | 8.2 ms |
+| p90, 75% load | 6.3 ms | 8.2 ms | 19 ms | 5.5 ms | 8.7 ms | 73 ms |
+| p99, 75% load | 57 ms | 56 ms | 123 ms | 55 ms | 54 ms | 138 ms |
 
-- **At half load, Muru, gunicorn and uvicorn seldom held a fast request
-  up.** Nine requests in ten were answered within 1.5 ms on all of them.
+- **At half load, Muru, gunicorn and uvicorn seldom held a fast request up.**
+  On all of them p90 was within 1.5 ms.
 
-- **At three quarters load, every server held some fast requests up.**
-  With more workers busy at once there is less often a free one to choose.
-  Muru's 90th percentile was 2.4 ms under WSGI, the lowest of the six.
-  Under ASGI, Muru and uvicorn were level, at 9.3 and 11 ms.
+- **At three quarters load, every server held some fast requests up.** With
+  more workers busy at once there is less often a free one to choose. Muru,
+  gunicorn and uvicorn were close, with p90 between 5.5 and 8.7 ms.
 
-- **ASGI is held up more than WSGI on the same server.** A worker of 4
-  threads takes turns between a slow request and a fast one, so the fast
-  one waits a few milliseconds. An event loop finishes the slow one first.
-  [ASGI with handlers that
-  compute](wsgi-and-asgi.md#asgi-with-handlers-that-compute) says what to
-  do about it.
+- **A fast request behind a slow one waits longer under ASGI.** A worker of 4
+  threads takes turns between the two, so the fast one waits a few
+  milliseconds. An event loop finishes the slow one first. It shows most on
+  Granian, where fast requests land behind slow ones most often. [ASGI with
+  handlers that compute](wsgi-and-asgi.md#asgi-with-handlers-that-compute)
+  says what to do about it.
 
 - **Granian's requests waited most.** A connection goes to a process
   whether or not it is busy with a slow request.
 
 Each figure is the median of three runs of 15 seconds. Near capacity the
 figures vary from one run to the next. Muru ASGI's three runs at three
-quarters load gave 7.6, 9.3 and 11 ms, and uvicorn's 8.7, 11 and 13 ms, so
+quarters load gave 4.2, 5.5 and 7.4 ms, and gunicorn's 6.8, 8.2 and 14 ms, so
 differences of that size do not rank two servers.
 
 ## How clients connect
@@ -258,21 +257,21 @@ requests at the same rate twice: as visits of two requests, and over 256
 connections kept open for the whole run:
 
 ```{image} ../images/performance/connections-p90.svg
-:alt: 90th percentile response time with 2 requests in 100 slow at 75 percent load, for each server, sent as visits of two requests and over 256 connections kept open
+:alt: p90 response time with 2 requests in 100 slow at 75 percent load, for each server, sent as visits of two requests and over 256 connections kept open
 :width: 100%
 ```
 
-| 90th percentile, 2 in 100 slow, 75% load (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90, 2 in 100 slow, 75% load (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Visits of 2 requests | 2.4 ms | 7.9 ms | 22 ms | 9.3 ms | 11 ms | 70 ms |
-| 256 connections kept open | 6.3 ms | 85 ms | 33 ms | 30 ms | 101 ms | 102 ms |
+| Visits of 2 requests | 6.3 ms | 8.2 ms | 19 ms | 5.5 ms | 8.7 ms | 73 ms |
+| 256 connections kept open | 6.3 ms | 97 ms | 43 ms | 16 ms | 117 ms | 92 ms |
 
-Over kept-open connections gunicorn's 90th percentile was 11 times what it
-was with visits, and uvicorn's 9 times. Muru's rose too, to about 3 times.
-Its edge places each request either way, so the connections are unlikely
-to be the cause. Over 256 connections each request arrives on its own, and
-not straight after another, and Muru's figures are close to those for
-visits of one request in the next table.
+Over kept-open connections gunicorn's p90 was 12 times what it was with
+visits, and uvicorn's 13 times. Muru's was the same under WSGI, and rose to
+about 3 times under ASGI. Its edge places each request either way, so the
+connections are unlikely to be the cause. Over 256 connections each request
+arrives on its own, and not straight after another, and Muru's figures are
+nearer to those for visits of one request in the next table.
 
 ### How many requests a visit makes
 
@@ -282,11 +281,11 @@ site usually serves its static files from elsewhere, so the application
 itself sees few requests on each connection. To show how much the number
 matters, the same load was also sent as visits of one request and of six:
 
-| 90th percentile, 2 in 100 slow, 75% load (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90, 2 in 100 slow, 75% load (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Visits of 1 request | 6.4 ms | 21 ms | 41 ms | 35 ms | 23 ms | 88 ms |
-| Visits of 2 requests | 2.4 ms | 7.9 ms | 22 ms | 9.3 ms | 11 ms | 70 ms |
-| Visits of 6 requests | 2.3 ms | 3.8 ms | 8.6 ms | 3.5 ms | 3.4 ms | 56 ms |
+| Visits of 1 request | 6.4 ms | 22 ms | 39 ms | 11 ms | 23 ms | 88 ms |
+| Visits of 2 requests | 6.3 ms | 8.2 ms | 19 ms | 5.5 ms | 8.7 ms | 73 ms |
+| Visits of 6 requests | 2.1 ms | 4.0 ms | 10 ms | 3.2 ms | 3.8 ms | 51 ms |
 
 With more requests to a visit, the requests of one visit follow each
 other instead of arriving on their own. That evens out the load, and every
@@ -304,10 +303,10 @@ left its connection open for 5 seconds after its second request, or until
 the server closed it. That kept about 2,100 connections open on Muru under
 WSGI and 2,300 under ASGI:
 
-| 90th percentile, 2 in 100 slow, 50% load (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90, 2 in 100 slow, 50% load (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Connections closed at once | 1.4 ms | 1.5 ms | 8.2 ms | 1.4 ms | 1.4 ms | 39 ms |
-| Connections left open for 5 seconds | 1.4 ms | 1.5 ms | 10,589 ms | 1.5 ms | 1.4 ms | 14,323 ms |
+| Connections closed at once | 1.4 ms | 1.4 ms | 7.3 ms | 1.4 ms | 1.4 ms | 36 ms |
+| Connections left open for 5 seconds | 1.4 ms | 1.5 ms | 10,501 ms | 1.4 ms | 1.4 ms | 13,972 ms |
 
 Idle connections cost Muru, gunicorn and uvicorn next to nothing.
 Granian limits how many connections a process holds, idle ones included:
@@ -336,17 +335,17 @@ over a Unix socket, keeping connections open between requests:
 
 | Given to a busier worker (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Computing, 50% load | 0.5% | 43% | 89% | 0.8% | 49% | 89% |
-| Computing, 75% load | 1.2% | 67% | 86% | 2.4% | 68% | 86% |
-| Waiting, 50% load | 0.2% | 76% | 100% | 0.3% | 64% | 100% |
-| Waiting, 75% load | 0.3% | 84% | 90% | 0.2% | 68% | 93% |
+| Computing, 50% load | 0.4% | 41% | 83% | 0.4% | 46% | 78% |
+| Computing, 75% load | 1.1% | 65% | 87% | 1.2% | 67% | 84% |
+| Waiting, 50% load | 0.3% | 74% | 97% | 0.3% | 69% | 100% |
+| Waiting, 75% load | 0.4% | 81% | 92% | 0.3% | 64% | 92% |
 
-| 90th percentile of the quick requests (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90 of the quick requests (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Computing, 50% load | 1.8 ms | 13 ms | 157 ms | 2.3 ms | 13 ms | 152 ms |
-| Computing, 75% load | 6.4 ms | 38 ms | 528 ms | 12 ms | 53 ms | 424 ms |
-| Waiting, 50% load | 32 ms | 61 ms | 1,059 ms | 32 ms | 33 ms | 81 ms |
-| Waiting, 75% load | 50 ms | 692 ms | 2,367 ms | 34 ms | 38 ms | 694 ms |
+| Computing, 50% load | 1.7 ms | 11 ms | 205 ms | 2.2 ms | 7.7 ms | 343 ms |
+| Computing, 75% load | 6.4 ms | 42 ms | 481 ms | 8.7 ms | 51 ms | 503 ms |
+| Waiting, 50% load | 32 ms | 61 ms | 1,666 ms | 32 ms | 33 ms | 109 ms |
+| Waiting, 75% load | 50 ms | 810 ms | 2,478 ms | 34 ms | 38 ms | 581 ms |
 
 - **Muru shared requests as it did with nothing in front.** Its edge puts
   the requests nginx sends into one queue, whichever connection each came
@@ -376,43 +375,42 @@ each arrangement. A fast request takes about 1.3 ms with nothing in its
 way:
 
 ```{image} ../images/performance/proxy-uneven-p90.svg
-:alt: 90th percentile response time with 2 requests in 100 slow at 50 percent load, for each server with no proxy and behind nginx in four arrangements
+:alt: p90 response time with 2 requests in 100 slow at 50 percent load, for each server with no proxy and behind nginx in four arrangements
 :width: 100%
 ```
 
-| 90th percentile, 2 in 100 slow (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90, 2 in 100 slow (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy, 50% load | 1.4 ms | 1.4 ms | 6.5 ms | 1.4 ms | 1.4 ms | 39 ms |
-| Unix socket, keepalive, 50% load | 1.4 ms | 6.3 ms | 48 ms | 1.5 ms | 4.3 ms | 163 ms |
-| Unix socket, connection per request, 50% load | 1.5 ms | 1.5 ms | 227 ms | 1.5 ms | 1.4 ms | 488 ms |
-| TCP, keepalive, 50% load | 1.5 ms | 5.3 ms | 2.8 ms | 1.5 ms | 6.8 ms | 22 ms |
-| TCP, connection per request, 50% load | 1.5 ms | 1.6 ms | 11 ms | 1.6 ms | 1.5 ms | 49 ms |
-| No proxy, 75% load | 2.4 ms | 7.9 ms | 22 ms | 9.3 ms | 11 ms | 70 ms |
-| Unix socket, keepalive, 75% load | 4.4 ms | 39 ms | 480 ms | 7.6 ms | 52 ms | 446 ms |
-| Unix socket, connection per request, 75% load | 6.4 ms | 9.9 ms | 602 ms | 9.8 ms | 9.2 ms | 626 ms |
-| TCP, keepalive, 75% load | 4.5 ms | 36 ms | 8.3 ms | 8.9 ms | 56 ms | 64 ms |
-| TCP, connection per request, 75% load | 4.4 ms | 14 ms | 37 ms | 12 ms | 18 ms | 126 ms |
+| No proxy, 50% load | 1.4 ms | 1.5 ms | 7.4 ms | 1.4 ms | 1.4 ms | 33 ms |
+| Unix socket, keepalive, 50% load | 1.4 ms | 3.8 ms | 8.2 ms | 1.5 ms | 3.2 ms | 137 ms |
+| Unix socket, connection per request, 50% load | 1.4 ms | 1.5 ms | 149 ms | 1.5 ms | 1.4 ms | 573 ms |
+| TCP, keepalive, 50% load | 1.5 ms | 3.9 ms | 6.2 ms | 1.5 ms | 10 ms | 5.3 ms |
+| TCP, connection per request, 50% load | 1.5 ms | 1.6 ms | 8.5 ms | 1.5 ms | 1.6 ms | 47 ms |
+| No proxy, 75% load | 6.3 ms | 8.2 ms | 19 ms | 5.5 ms | 8.7 ms | 73 ms |
+| Unix socket, keepalive, 75% load | 5.0 ms | 36 ms | 513 ms | 8.2 ms | 42 ms | 497 ms |
+| Unix socket, connection per request, 75% load | 4.1 ms | 11 ms | 623 ms | 11 ms | 13 ms | 624 ms |
+| TCP, keepalive, 75% load | 6.0 ms | 37 ms | 8.4 ms | 6.3 ms | 51 ms | 52 ms |
+| TCP, connection per request, 75% load | 4.3 ms | 18 ms | 25 ms | 8.0 ms | 17 ms | 111 ms |
 
-- **Muru's 90th percentile at half load was 1.4 to 1.6 ms in every
-  arrangement,** as with nothing in front of it. At three quarters load it
-  was under 10 ms in every arrangement under WSGI, and at most 12 ms under
-  ASGI.
+- **Muru's p90 at half load was 1.4 to 1.5 ms in every arrangement,** as with
+  nothing in front of it. At three quarters load it was 4 to 6 ms in every
+  arrangement under WSGI, and at most 11 ms under ASGI.
 
-- **gunicorn and uvicorn did better with a connection for each request.**
-  A process that is free accepts each one, much as with nothing in front.
-  With a pool kept open, their 90th percentile at three quarters load was
-  36 to 56 ms, against 9 to 18 ms.
+- **gunicorn and uvicorn did better with a connection for each request.** A
+  process that is free accepts each one, much as with nothing in front. With a
+  pool kept open, their p90 at three quarters load was 36 to 51 ms, against 11
+  to 18 ms.
 
 - **A pool of connections therefore costs these servers something as well
   as saving something.** It [lowers the cost of each
   request](proxies-and-tls.md#hello-world-behind-nginx), and shares requests
   less well when their costs differ.
 
-- **Granian did best over TCP with a pool of connections.** Its WSGI
-  workers then answered nine requests in ten within 2.8 ms at half load
-  and 8.3 ms at three quarters, better than with nothing in front. Over a
-  Unix socket, fast requests were held up for tens or hundreds of
-  milliseconds at either load.
+- **Granian did best over TCP with a pool of connections.** With WSGI workers
+  its p90 was then 6.2 ms at half load and 8.4 ms at three quarters, better
+  than with nothing in front. Over a Unix socket, fast requests were held up
+  for hundreds of milliseconds at three quarters load, and in most cases at
+  half load too.
 
 ## What to look for
 
@@ -420,7 +418,7 @@ Each of these can be looked for in your own application, on any server:
 
 | What you see | What can cause it | How to check |
 | --- | --- | --- |
-| Fast requests are sometimes slow, with CPU to spare | they wait behind a slow one in a busy worker, while another is free | send 2 slow requests in 100, at random moments, and read the 90th percentile of the fast ones alone |
+| Fast requests are sometimes slow, with CPU to spare | they wait behind a slow one in a busy worker, while another is free | send 2 slow requests in 100, at random moments, and read p90 of the fast ones alone |
 | One worker process is busy and the others are nearly idle | processes that share a listening socket, where the same one accepts most connections | under load, compare the CPU of each process, and count its connections with `ss -tnp` |
 | A benchmark finds long waits that visitors do not report, or the other way round | the load generator keeps its connections open, and visitors do not | run once with connections kept open and once with a new one for each request |
 | Response times got worse behind nginx, with no more traffic | nginx's connections stay with some of the processes | compare a pool of connections with one for each request, and a Unix socket with TCP |
@@ -442,13 +440,13 @@ Each of these can be looked for in your own application, on any server:
   capacity. At half load the difference between Muru, gunicorn and uvicorn
   was small for requests that compute.
 
-- **If requests mostly wait and run on threads,** the difference is largest
-  on gunicorn. Setting `--worker-connections` to about twice the threads
-  makes a full process stop accepting. For a handler that blocks for 20 ms
-  on 8 threads, at three quarters load, setting it to 16 brought gunicorn's
-  90th percentile from 1,719 ms to 34 ms. Muru's was 20 ms. [ASGI with
-  synchronous code](wsgi-and-asgi.md#asgi-with-synchronous-code) has the
-  rest of that measurement.
+- **If requests mostly wait and run on threads,** the difference is largest on
+  gunicorn. Setting `--worker-connections` to about twice the threads makes a
+  full process stop accepting. For a handler that blocks for 20 ms on 8
+  threads, at three quarters load, setting it to 16 brought gunicorn's p90
+  from 1,719 ms to 34 ms. Muru's was 20 ms. [ASGI with synchronous
+  code](wsgi-and-asgi.md#asgi-with-synchronous-code) has the rest of that
+  measurement.
 
 - **If gunicorn or uvicorn is behind nginx and costs differ,** compare a
   connection for each request with a pool of them, under your own traffic.

@@ -34,10 +34,10 @@ a figure, [measure your own application](benchmarking.md).
 
 It starts with the first benchmark on the [Performance](../performance.md)
 page: one WSGI worker and a handler that does nothing, with 5 cores to use, no
-TLS, and connections kept open. Muru answered 26,100 requests a second there,
-and the model was made to agree with that. Change the handler, the
-connections and TLS to be like your own site's: "Database page" is closer to
-most applications.
+TLS, and connections kept open. Muru answered 32,200 requests a second there,
+and the model was made to agree with that. Change the handler, the connections
+and TLS to be like your own site's: "Database page" is closer to most
+applications.
 
 <a href="../_static/scaling-model/index.html">Open the calculator on its own</a>,
 with more room. Its address there keeps the values you enter, so you can
@@ -58,15 +58,15 @@ The peak is set by whichever of three limits is reached first:
 
 Muru's own work for a request is not a fixed cost. The busier Muru is, the
 less each request costs, so the model reads the cost from measurements at
-different rates: from about 0.21 ms in the edge at 100 requests a second to
-0.08 ms at 35,000. As the cores fill, each request also waits longer for one,
-which the model allows for.
+different rates: from about 0.2 ms in the edge at 100 requests a second to
+0.05 ms at 30,000 and above. As the cores fill, each request also waits longer
+for one, which the model allows for.
 
 The edge's memory depends on how many connections are open and how many
-requests wait, and not on requests a second. Past the peak, requests wait up
-to their queue timeout, 5 seconds unless set, so many pile up. In the one
-benchmark that ran that way the edge reached 384 MB, where the model says
-about 320.
+requests it holds, running or waiting, and not on requests a second. Up to the
+peak it holds only those that are running. Past the peak the rest wait in the
+edge and add to its memory until they are served or reach their [queue
+timeout](../howto/timeouts.md). The calculator leaves that out.
 
 ## Where a request's time goes
 
@@ -103,7 +103,7 @@ The times are of a hello world at 300 to 10,000 requests a second, over 64
 connections to a client on the same machine. Muru measures all but the last
 two parts on every request, and reports them for your own application as
 [`muru_request_phase_seconds`](../howto/metrics.md#where-a-requests-time-goes).
-Opening a connection was timed by the client, 0.14 ms without TLS and 0.47 ms
+Opening a connection was timed by the client, 0.14 ms without TLS and 0.46 ms
 with it, for clients that had been there before. A first visit takes longer
 with TLS.
 
@@ -115,10 +115,9 @@ from](benchmarking.md#where-the-figures-come-from) describes the machine and
 the method.
 
 "How it compares with the benchmarks", at the end of the calculator, lists 88
-measured peaks beside the model's estimate of each. 86 are within 10%, and
-the typical difference is 3%. The model was fitted to many of the same
-results, so this shows that it describes them, and not that it predicts
-others.
+measured peaks beside the model's estimate of each. 86 are within 10%, and the
+typical difference is 2%. The model was fitted to many of the same results, so
+this shows that it describes them, and not that it predicts others.
 
 ## On another machine
 
@@ -154,13 +153,13 @@ machine. Two things there can lower the peak:
   something else.
 
 As an example, 4 workers of 4 threads answered 59,300 hello world requests a
-second in a virtual machine with 6 cores for the server, on a Mac mini M4.
-The model says about 90,000 for cores of that speed. Its estimate of the CPU
-time for a request was close, but Muru kept only about 4 of the 6 cores busy
-there, where the model expects nearly all of them. Part of the difference is
-also that this was Muru 0.1.0a47, and hello world requests have become about
-13% quicker since. The same computer was not measured without the virtual
-machine, so how much of the rest is due to it is not known.
+second in a virtual machine with 6 cores for the server, on a Mac mini M4. The
+model says about 113,000 for cores of that speed. Part of the difference is
+that this was Muru 0.1.0a47, which answered some 30% fewer hello world
+requests than the version the model describes. But Muru also kept only about 4
+of the 6 cores busy there, where the model expects nearly all of them. The
+same computer was not measured without the virtual machine, so how much of
+that is due to it is not known.
 
 ## What it leaves out
 
