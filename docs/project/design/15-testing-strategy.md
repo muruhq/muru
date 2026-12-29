@@ -57,6 +57,7 @@ Slow clients that trickle headers and bodies, clients that disconnect mid-reques
 - Scenarios: small responses, large responses, tiny-chunk streaming, large uploads, many idle keep-alive connections, WebSocket echo, mixed WSGI and ASGI mounts.
 - Comparisons on the same machine and fixtures: gunicorn (sync and gthread), uvicorn, Granian, and mod_wsgi-express in three configurations: embedded mode, daemon mode with defaults, and daemon mode with script reloading disabled and queue timeout set to 0, which removes per-request checks in the daemon protocol and gives the fairest daemon baseline.
 - Metrics: throughput, latency percentiles, CPU per request, memory per worker.
+- The figures the documentation gives are measured with muructl built as a release's is, with profile-guided optimization (section 17.3), by just pgo.
 - The benchmark harness stores results as JSON. CI compares against the last main-branch results and flags regressions beyond a threshold (initially 10%) without failing builds.
 
 ## 15.5 Running tests locally

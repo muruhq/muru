@@ -102,6 +102,22 @@ fuzz target:
 bench *args:
     uv run --group bench python bench/run.py {{args}}
 
+# The build has a target directory of its own, and its result comes out of
+# the finished wheel: what an interrupted build leaves is a muructl that
+# records what it runs.
+# Build muructl as a release does, with profile-guided optimization, as target/pgo/muructl.
+pgo:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_TARGET_DIR="{{justfile_directory()}}/target/pgo"
+    rm -rf "$CARGO_TARGET_DIR/muructl" "$CARGO_TARGET_DIR/wheel"
+    cd packages/muructl
+    uvx --from 'maturin>=1.17,<2' maturin build --release --pgo --interpreter "{{venv_python}}" --out "$CARGO_TARGET_DIR/wheel"
+    cd "$CARGO_TARGET_DIR/wheel"
+    "{{venv_python}}" -m zipfile -e muructl-*.whl .
+    install -m 755 muructl-*.data/scripts/muructl "$CARGO_TARGET_DIR/muructl"
+    echo "built $CARGO_TARGET_DIR/muructl"
+
 # Regenerate the configuration reference and JSON Schemas from muru-config.
 reference:
     MURU_UPDATE_REFERENCE=1 cargo test -p muru-config --test reference

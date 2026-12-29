@@ -47,6 +47,7 @@ muru/
   docs/                      Sphinx documentation, with the design specification in docs/project/design and decision records in docs/project/adr
   images/                    the development and test images
   packaging/                 systemd unit, logrotate file, later deb and rpm
+    pgo/                     training load of muructl's profile-guided optimization (section 17.3)
   noxfile.py                 Python-side sessions
   justfile                   task runner entry points
   scratch/                   temporary working files, untracked except scratch/.gitignore (which ignores everything else)
@@ -152,6 +153,7 @@ The repository's AGENTS.md (with CLAUDE.md pointing to it) carries the following
 
 - Run just doctor and just bootstrap before starting, and the relevant just test targets before reporting work as complete.
 - Read the relevant pages of the design specification before working on a subsystem. When the implementation needs to differ from the specification, propose an ADR and update the specification in the same change instead of deviating silently.
+- Take the documentation's performance figures only from a muructl built by just pgo, with the profile-guided optimization a release has (section 17.3), and add what a busy edge does on every request to its training load.
 - Add a changelog fragment for user-visible changes, and keep generated references (CLI, configuration, API) up to date by running their generators.
 - Use scratch/ for temporary working files, such as reference material given to an agent or plans an agent is asked to write. It exists in the repository but its contents are not part of it: scratch/.gitignore ignores everything except itself. Its contents come and go, so never reference scratch/ files by name from code or documentation that will be committed.
 

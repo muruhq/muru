@@ -42,7 +42,9 @@ flowchart LR
   P --> D[Read the Docs builds the tagged version]
 ```
 
-- Wheels are built in manylinux and musllinux containers by maturin-action, with cross-compilation for aarch64 where native runners are not used.
+- Wheels are built in manylinux and musllinux containers by maturin-action, each on a runner of its own architecture.
+- The muructl wheels are built with profile-guided optimization on every platform (ADR 0157). `maturin build --pgo` builds muructl so that it records which of its code runs, runs the training load in packaging/pgo with it, and builds it again with what was recorded. The load runs an application under `muructl run` over WSGI and then ASGI, and sends it what a busy edge has: HTTP/1.1 with and without TLS, HTTP/2, WebSockets, posted forms, static files and compressed responses. A training that fails fails the build, so a release never has a plain build in its place. The muru wheels are built without it.
+- muructl.yml holds those builds. release.yml calls it, and a pull request that changes the training or the builds runs it, since nothing else shows before a tag that a platform's training still works. `just pgo` makes the same build on a developer's machine.
 - Publishing uses pypa/gh-action-pypi-publish with OpenID Connect trusted publishing from a protected GitHub environment that requires a maintainer's approval. Attestations (PEP 740) are generated during publishing.
 - The changelog is assembled from towncrier fragments as part of preparing the tag, in a release pull request.
 - If any smoke test fails, nothing is published. A broken release on PyPI is yanked, never deleted, and fixed with a new version.

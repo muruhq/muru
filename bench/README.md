@@ -39,7 +39,9 @@ maturin develop --release`; `just dev` builds it unoptimized, which is not
 what a wheel ships). `just vm-bench --baseline REV` builds REV the same way
 beside the working tree, in the VM, and runs it as `muru-baseline`, so that
 the cost added to a request since then is measured on the same machine in
-the same run; a1e7a67 is the phase 0 merge, whose numbers are in ADR 0021. The Python servers come from the `bench`
+the same run. Neither has the profile-guided optimization of a release's
+`muructl`, which is only in the measurements for the documentation, below.
+a1e7a67 is the phase 0 merge, whose numbers are in ADR 0021. The Python servers come from the `bench`
 dependency group (`uv sync --group bench`). mod_wsgi-express needs Apache
 httpd with its development files (`brew install httpd` on macOS, `apt install
 apache2-dev` on Debian or Ubuntu) and then `uv pip install mod_wsgi`, which
@@ -58,6 +60,18 @@ so the TIME_WAIT sockets drain between servers; a run reports its success
 rate and error counts, and anything below 1.0 is not a valid measurement.
 
 ## The documentation's figures
+
+Muru is measured for the documentation as a release has it, with `muructl`
+built with profile-guided optimization:
+
+    just pgo
+
+That builds `muructl` twice, with the training load of `packaging/pgo/`
+between, and leaves it as `target/pgo/muructl`, which the scripts in `pages/`
+run unless `MURUCTL` names another. Do not name a plain release build: it
+answers about 15% fewer requests a second of a hello world than what users
+install. Build it again after any change to the code. The runtime library has
+no such step and is built optimized, as above. The VM recipes below do both.
 
 `pages/` holds the measurements behind the Performance page of the
 documentation and the pages under it, in `docs/performance/`. For all of
