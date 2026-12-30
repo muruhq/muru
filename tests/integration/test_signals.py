@@ -251,8 +251,18 @@ def test_a_reopen_while_a_worker_imports_is_acted_on_once_it_serves(tmp_path: Pa
 def test_a_handler_for_a_signal_muru_keeps_is_refused_and_the_worker_still_stops(
     tmp_path: Path,
 ) -> None:
+    # What the processes say they write to a file too, which tells a line
+    # that was lost on its way to the log from one never said (issue 1471).
+
+    said = tmp_path / "said.txt"
+    kept = (
+        f"    with open({str(said)!r}, 'a') as kept:\n"
+        "        print(message, os.getpid(), file=kept)\n"
+    )
     (tmp_path / "greedy_app.py").write_text(GREEDY)
-    (tmp_path / "slow_tool.py").write_text(TOOL)
+    (tmp_path / "slow_tool.py").write_text(
+        TOOL.replace("def say(message):\n", f"def say(message):\n{kept}")
+    )
 
     for preload in ("false", "auto"):
         (tmp_path / "pyproject.toml").write_text(
@@ -268,13 +278,14 @@ def test_a_handler_for_a_signal_muru_keeps_is_refused_and_the_worker_still_stops
             server.stop()
 
         log = server.log()
+        shown = (preload, worker, said.read_text(), log)
 
         # Refused where the application was imported, saying where it came
         # from, and the worker stopped gracefully.
 
-        assert "signal.signal(SIGTERM) from greedy_app:" in log, (preload, log)
-        assert f"WORKER_STOPPED pid={worker}" in log, (preload, log)
-        assert f"EXITED pid={worker}" in log, (preload, log)
+        assert "signal.signal(SIGTERM) from greedy_app:" in log, shown
+        assert f"WORKER_STOPPED pid={worker}" in log, shown
+        assert f"EXITED pid={worker}" in log, shown
 
 
 def test_stopping_the_run_while_its_worker_imports_stops_it_then(tmp_path: Path) -> None:
