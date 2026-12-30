@@ -3,7 +3,9 @@ section 5.5).
 
 A request whose client leaves keeps its place in the worker until the
 worker is done with it (issue 1510), one the worker has not started is
-never started, and one that streams is stopped (issue 1512).
+never started, one that streams is stopped (issue 1512), and each that
+had no response yet is logged and counted as 499 client_gone (issue
+1511).
 """
 
 from __future__ import annotations
@@ -82,6 +84,26 @@ def test_a_place_is_kept_until_the_worker_is_done(server: support.Server) -> Non
     assert "began leaves" not in log and "began refused" not in log, log
 
 
+def test_a_client_that_leaves_first_is_logged_as_gone(server: support.Server) -> None:
+    server.mark_log()
+    running = send(server, "/1?running")
+    assert server.wait_for_log("began running")
+    waiting = send(server, "/0?waiting")
+    time.sleep(0.4)
+    running.close()
+    waiting.close()
+
+    # The one says which worker had it and for how long, and the other how
+    # long it waited for one.
+
+    ran = access_line(server, "running")
+    assert re.search(r"\b499 GET /1\?running 0B .*app=\d{3}ms.* reason=client_gone worker=0", ran)
+    waited = access_line(server, "waiting")
+    assert re.search(r"\b499 GET /0\?waiting 0B .*queue=\d{3}ms.* reason=client_gone", waited)
+    assert "worker=" not in waited, waited
+    assert server.get("/0?after").status == 200
+
+
 def test_a_streamed_response_stops_when_its_client_leaves(server: support.Server) -> None:
     server.mark_log()
     client = send(server, "/stream?left")
@@ -156,5 +178,6 @@ def test_a_request_given_up_before_the_loop_gets_to_it_is_not_started() -> None:
         assert server.wait_for_log("ended stays")
         log = server.log_since_mark()
         assert "began left" not in log, log
+        assert log.count("reason=client_gone") == 5, log
     finally:
         server.stop()

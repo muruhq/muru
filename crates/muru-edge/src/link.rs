@@ -2393,8 +2393,19 @@ pub(crate) fn requested_host(parts: &http::request::Parts) -> String {
     crate::routing::host_only(header).to_owned()
 }
 
-/// The access log record of a request in progress.
-pub(crate) struct Recording {
+/// The status and the reason of a request whose client left before its
+/// response began (issue 1511). Nobody is sent the status, which is the
+/// one nginx logs for the same thing.
+const CLIENT_GONE: (u16, &str) = (499, "client_gone");
+
+/// The access log record of a request in progress. One dropped before it
+/// is completed is that of a client that left before the response began,
+/// since hyper drops such a request where it stands, and is completed as
+/// that.
+pub(crate) struct Recording(Option<Recorded>);
+
+/// What a [`Recording`] has of its request.
+pub(crate) struct Recorded {
     log: Arc<AccessLog>,
     /// Logged as a hop rather than a line of its own (section 4.12).
     silent: bool,
@@ -2415,6 +2426,82 @@ pub(crate) struct Recording {
     received: Arc<std::sync::atomic::AtomicU64>,
     /// Where a development run notes the times for the response.
     noted: Option<Arc<crate::development::Request>>,
+    /// Since when the request waits for a worker, while it does.
+    waiting: Option<Instant>,
+    /// When the request went to its worker or upstream, until the head of
+    /// its response arrives.
+    dispatched: Option<Instant>,
+}
+
+impl std::ops::Deref for Recording {
+    type Target = Recorded;
+
+    fn deref(&self) -> &Recorded {
+        self.0.as_ref().expect("a recording is whole until it ends")
+    }
+}
+
+impl std::ops::DerefMut for Recording {
+    fn deref_mut(&mut self) -> &mut Recorded {
+        self.0.as_mut().expect("a recording is whole until it ends")
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let Some(mut recorded) = self.0.take() else {
+            return;
+        };
+
+        // A request the edge cuts off as it stops, or one that a panic
+        // ends, is not one whose client left.
+
+        if recorded.log.is_cutting() || std::thread::panicking() {
+            return;
+        }
+
+        if let Some(waiting) = recorded.waiting {
+            recorded.record.queue = waiting.elapsed();
+        }
+
+        if let Some(dispatched) = recorded.dispatched {
+            recorded.record.application = dispatched.elapsed();
+        }
+
+        let (status, reason) = CLIENT_GONE;
+        recorded.complete(status, reason, 0);
+    }
+}
+
+/// A client's request while the edge waits for something before it has a
+/// recording: an authentication handler's answer, or the delay of a rate
+/// limit. Dropped before the wait is over, it records that the client
+/// left, as a [`Recording`] does.
+pub(crate) struct Pending<'a> {
+    asked: Option<(&'a Context<'a>, &'a http::request::Parts)>,
+}
+
+impl<'a> Pending<'a> {
+    pub(crate) fn new(context: &'a Context<'a>, parts: &'a http::request::Parts) -> Self {
+        Self {
+            asked: Some((context, parts)),
+        }
+    }
+
+    /// The wait is over.
+    pub(crate) fn over(mut self) {
+        self.asked = None;
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some((context, parts)) = self.asked {
+            let mut recording = Recording::new(context, parts);
+            recording.started = context.arrived;
+            drop(recording);
+        }
+    }
 }
 
 /// Record a response the edge produced itself, such as a static file,
@@ -2430,17 +2517,6 @@ pub(crate) fn record(
 }
 
 impl Recording {
-    /// The worker says how far the request has got (section 5.5): what
-    /// its listing shows, and the CPU time its record has should the
-    /// worker say no more of it.
-    pub(crate) fn progressed(&mut self, said: &pb::Progress) {
-        if let Some(cpu_us) = said.cpu_us {
-            self.record.cpu = Some(Duration::from_micros(cpu_us));
-        }
-
-        self.in_flight.progressed(said);
-    }
-
     pub(crate) fn new(context: &Context<'_>, parts: &http::request::Parts) -> Self {
         // Section 11.2: the combined format names the referrer and the
         // user agent, which are kept only while it is written.
@@ -2531,7 +2607,7 @@ impl Recording {
 
         record.client_times.read = context.read.filter(|_| first_hop);
 
-        Self {
+        Self(Some(Recorded {
             log: Arc::clone(&context.access_log),
             silent: context.handler.is_some(),
             in_flight: context.access_log.begin(&record),
@@ -2541,7 +2617,46 @@ impl Recording {
             head_at: None,
             received: Arc::clone(&context.received),
             noted: context.noted.clone(),
+            waiting: None,
+            dispatched: None,
+        }))
+    }
+
+    /// The request is over: what it has recorded, which its drop then
+    /// leaves alone.
+    fn end(mut self) -> Recorded {
+        self.0.take().expect("a recording is whole until it ends")
+    }
+
+    /// Section 4.10: the request went on by internal redirect. The hop
+    /// counts in the metrics of the application that answered it; the
+    /// line is written once the chain ends.
+    pub(crate) fn hop(self, status: u16) {
+        self.end().hop(status);
+    }
+
+    /// The worker accepted a WebSocket: the request ends here, its line
+    /// written with the handshake's time, and the socket is listed and
+    /// counted as open until the returned guard is closed.
+    pub(crate) fn open_websocket(self) -> crate::access::WebSocket {
+        self.end().open_websocket()
+    }
+
+    pub(crate) fn complete(self, status: u16, reason: &str, bytes: u64) {
+        self.end().complete(status, reason, bytes);
+    }
+}
+
+impl Recorded {
+    /// The worker says how far the request has got (section 5.5): what
+    /// its listing shows, and the CPU time its record has should the
+    /// worker say no more of it.
+    pub(crate) fn progressed(&mut self, said: &pb::Progress) {
+        if let Some(cpu_us) = said.cpu_us {
+            self.record.cpu = Some(Duration::from_micros(cpu_us));
         }
+
+        self.in_flight.progressed(said);
     }
 
     /// The response head arrived from a worker or an upstream after
@@ -2557,6 +2672,7 @@ impl Recording {
         import_wait: Duration,
     ) {
         self.record.application = application;
+        self.dispatched = None;
         self.head_at = Some(self.started.elapsed());
 
         if let Some(noted) = &self.noted
@@ -2577,10 +2693,25 @@ impl Recording {
     /// The request starts its wait for a worker slot at `queued`: its
     /// time at the edge until then is the `edge` phase, taken the first
     /// time, since a request sent again waits again.
-    fn queued(&mut self, queued: Instant) {
+    pub(crate) fn queued(&mut self, queued: Instant) {
+        self.waiting = Some(queued);
+        self.dispatched = None;
+
         if self.record.phases.edge.is_none() {
             self.record.phases.edge = Some(queued.saturating_duration_since(self.entered));
         }
+    }
+
+    /// The wait for a worker slot that began at `queued` is over, whether
+    /// one was found or not.
+    pub(crate) fn waited(&mut self, queued: Instant) {
+        self.waiting = None;
+        self.record.queue = queued.elapsed();
+    }
+
+    /// The request goes to its worker, or upstream.
+    pub(crate) fn sent(&mut self, dispatched: Instant) {
+        self.dispatched = Some(dispatched);
     }
 
     /// The request opened a connection to its worker, in `connect`,
@@ -2599,20 +2730,14 @@ impl Recording {
         self.record.received += self.received.swap(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Section 4.10: the request went on by internal redirect. The hop
-    /// counts in the metrics of the application that answered it; the
-    /// line is written once the chain ends.
-    pub(crate) fn hop(mut self, status: u16) {
+    fn hop(mut self, status: u16) {
         self.record.status = status;
         self.record.total = self.started.elapsed();
         self.take_received();
         self.log.record_hop(&self.record);
     }
 
-    /// The worker accepted a WebSocket: the request ends here, its line
-    /// written with the handshake's time, and the socket is listed and
-    /// counted as open until the returned guard is closed.
-    pub(crate) fn open_websocket(mut self) -> crate::access::WebSocket {
+    fn open_websocket(mut self) -> crate::access::WebSocket {
         self.record.status = 101;
         self.record.total = self.started.elapsed();
         let opened = self.record.clone();
@@ -2626,7 +2751,7 @@ impl Recording {
         log.open_websocket(opened)
     }
 
-    pub(crate) fn complete(mut self, status: u16, reason: &str, bytes: u64) {
+    fn complete(mut self, status: u16, reason: &str, bytes: u64) {
         self.record.status = status;
         self.record.reason = reason.to_owned();
         self.record.bytes = bytes;
@@ -3217,7 +3342,7 @@ async fn handle_inner(
             // The time waited is recorded whether a worker was found or not,
             // so a 503 for a full queue logs the whole wait.
 
-            recording.record.queue = queued.elapsed();
+            recording.waited(queued);
 
             let lease = match acquired {
                 Ok(Ok(lease)) => lease,
@@ -3390,8 +3515,8 @@ async fn handle_inner(
         };
 
         let dispatched = Instant::now();
-        let _ = failing.dispatched.set(dispatched);
-        *failing.recording.lock().expect("recording poisoned") = Some(recording);
+        failing.put_recording(Some(recording));
+        failing.sent(dispatched);
 
         // The stored files stay until the request ends: an unnamed one
         // vanishes with its last descriptor, a named one is removed. The
@@ -4346,6 +4471,15 @@ impl Failing<'_> {
     /// The recording, for the response that is not a failure.
     pub(crate) fn take_recording(&self) -> Option<Recording> {
         self.recording.lock().expect("recording poisoned").take()
+    }
+
+    /// The request went to its worker or upstream at `dispatched`.
+    pub(crate) fn sent(&self, dispatched: Instant) {
+        let _ = self.dispatched.set(dispatched);
+
+        if let Some(recording) = self.recording.lock().expect("recording poisoned").as_mut() {
+            recording.sent(dispatched);
+        }
     }
 
     /// Note something of the request in flight on its listing (section

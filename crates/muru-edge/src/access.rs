@@ -1083,6 +1083,9 @@ pub struct AccessLog {
     /// Whether workers are asked not to read the CPU time of requests,
     /// kept likewise.
     no_cpu: AtomicBool,
+    /// Whether the edge is cutting off what a drain left unfinished, so
+    /// that a request dropped is not taken for one whose client left.
+    cutting: AtomicBool,
     ring: Mutex<VecDeque<Record>>,
     minute: Mutex<[Bucket; MINUTE]>,
     metrics: Metrics,
@@ -1760,6 +1763,7 @@ impl AccessLog {
             agent: AtomicBool::new(config.node.format == Format::Combined),
             hosts: AtomicBool::new(false),
             no_cpu: AtomicBool::new(config.node.no_request_cpu),
+            cutting: AtomicBool::new(false),
             in_force: RwLock::new(Arc::new(InForce::new(Choices::node(config.node)))),
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             minute: Mutex::new([Bucket::default(); MINUTE]),
@@ -1831,6 +1835,16 @@ impl AccessLog {
     /// The request metrics the records feed (section 11.1).
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    /// The edge has waited for its requests as long as it may, and cuts off
+    /// those that are left.
+    pub(crate) fn cutting(&self) {
+        self.cutting.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_cutting(&self) -> bool {
+        self.cutting.load(Ordering::Relaxed)
     }
 
     /// Count a request as in flight for the application and release its

@@ -2640,7 +2640,8 @@ pub struct Logs {
     pub timestamps: Option<bool>,
     /// Which requests the access log writes: those that match one of
     /// these request filters at least, as one name or a list. `errors`
-    /// is 4xx and 5xx responses but 404 and WebSockets that closed badly,
+    /// is 4xx and 5xx responses but 404 and 499 (the client left before
+    /// the response) and WebSockets that closed badly,
     /// `http-errors` every 4xx and 5xx response, `http-errors:5xx` those
     /// of one kind, `http-errors:404` those with one status, `slow` a
     /// request of a second or more, `slow:500ms` one of at least that

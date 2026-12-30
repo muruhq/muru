@@ -348,12 +348,14 @@ pub(crate) async fn handle(
             recording.in_flight.queued_again();
         }
 
+        recording.queued(queued);
+
         let acquired = tokio::time::timeout(
             queue_timeout.saturating_sub(queued.elapsed()),
             pool.acquire_avoiding(&head.mount, avoid, false, &mut opening),
         )
         .await;
-        recording.record.queue = queued.elapsed();
+        recording.waited(queued);
 
         let lease = match acquired {
             Ok(Ok(lease)) => lease,
@@ -441,6 +443,7 @@ pub(crate) async fn handle(
 
         // From here a client that leaves drops this with the call.
 
+        recording.sent(dispatched);
         let mut awaited = crate::link::Awaited::new(
             reader,
             Arc::clone(&back),
@@ -701,6 +704,10 @@ impl Drop for Stream {
         let Some(reader) = self.reader.take() else {
             return;
         };
+
+        if let Some(recording) = self.recording.take() {
+            recording.complete(200, "", self.bytes);
+        }
 
         if tokio::runtime::Handle::try_current().is_err() {
             return;

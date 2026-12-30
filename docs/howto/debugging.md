@@ -304,7 +304,9 @@ standard error says how many requests there were for those shown, as
 `muructl: 5 of 212 requests shown`.
 
 The command works against the daemon, a development run and `muructl
-serve`. A request still in flight is not printed until it finishes;
+serve`. A request whose client left before its response is printed as it
+leaves, with the status 499, though its worker may go on with it for a
+while. A request still in flight is not printed until it finishes;
 [`muructl requests`](#requests-in-flight) without `--follow` shows those.
 
 ### Choosing requests with filters
