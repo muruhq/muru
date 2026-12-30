@@ -39,6 +39,13 @@ many wait as may](timeouts.md#how-many-requests-may-wait), the group is saturate
 the signals cannot say how much more is wanted, so each step soon after
 the last doubles the previous one, still bounded by `max_step_up`.
 
+A sudden rise in load can have some requests refused before the new workers
+are there. Once no request has had a worker promptly for half of
+`queue_timeout`, 2.5 seconds by default, a request [may wait for less
+time](timeouts.md#when-the-workers-are-behind), and that is sooner than
+`scale_out_window` ends. A longer `queue_timeout` for the group lets them wait
+until it has grown.
+
 A worker with an event loop is counted differently, as [scaling an
 ASGI group](#scaling-an-asgi-group) describes.
 

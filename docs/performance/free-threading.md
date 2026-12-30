@@ -490,7 +490,7 @@ nine tenths of what 4 processes of 4 threads with the GIL could serve:
 | 3.15, 4 processes of 4 threads | 1.4 | 6.2 | 27 |
 | 3.15t, 4 processes of 4 threads | 1.5 | 1.5 | 3.4 |
 | 3.15t, 1 process of 16 threads | 1.5 | 2.0 | 2.7 |
-| 3.15, 1 process of 16 threads | refused 46% | refused 60% | refused 69% |
+| 3.15, 1 process of 16 threads | refused 49% | refused 62% | refused 69% |
 
 At half load the two builds were alike, since a fast request seldom met a slow
 one. At nine tenths load, p90 was within 4 ms without the GIL, and 27 ms with
