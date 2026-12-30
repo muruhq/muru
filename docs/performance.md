@@ -28,6 +28,10 @@ In short:
 - **What visitors notice is how long they wait,** and that depends more on
   how a server shares requests among its workers than on its peak.
 
+- **When more arrive than it can serve, a server that lets them all in can end
+  up answering nobody.** Muru refuses some, and goes on answering the rest. An
+  ASGI application may need a setting for that.
+
 ## One worker
 
 A handler that returns 14 bytes measures the server and nothing else. Each
@@ -66,14 +70,14 @@ is configured, and it changes the result, so both are shown:
 
 | Requests a second over HTTPS, 4 workers, peak (higher is better) | A 14 byte response, connections kept open | A 14 byte response, a new connection for each | 5 ms of Python |
 | --- | --- | --- | --- |
-| Muru WSGI | 42,500 | 13,500 | 784 |
-| Granian WSGI | 178,500 | 13,900* | 725 |
-| gunicorn behind nginx, a connection per request | 13,300 | 6,300 | 720 |
-| gunicorn behind nginx, connections kept open | 20,100 | 6,400 | 721 |
-| Muru ASGI | 55,200 | 12,700 | 777 |
-| Granian ASGI | 136,400 | 13,500* | 765 |
-| uvicorn behind nginx, a connection per request | 33,600 | 7,500 | 769 |
-| uvicorn behind nginx, connections kept open | 73,200 | 8,800 | 771 |
+| Muru WSGI | 42,500 | 13,500 | 771 |
+| Granian WSGI | 178,500 | 13,900* | 712 |
+| gunicorn behind nginx, a connection per request | 13,300 | 6,300 | 708 |
+| gunicorn behind nginx, connections kept open | 20,100 | 6,400 | 709 |
+| Muru ASGI | 55,200 | 12,700 | 764 |
+| Granian ASGI | 136,400 | 13,500* | 752 |
+| uvicorn behind nginx, a connection per request | 33,600 | 7,500 | 757 |
+| uvicorn behind nginx, connections kept open | 73,200 | 8,800 | 758 |
 
 \* The load generator held this back, so the server could have answered
 more.
@@ -84,7 +88,7 @@ connections kept open all used 4.4 to 5.0 of the 5 cores. So these figures say
 as much about the number of cores as about the servers. It shows most on Muru,
 where one ASGI worker and the edge already used 3.8 of them and 4 workers
 answered hardly more. Given more cores the same workers answer more: without
-TLS, [1.7 to 1.8 times as many on 6 cores as on
+TLS, [1.8 times as many on 6 cores as on
 3](performance/throughput.md#the-same-workers-with-more-cores). gunicorn and
 uvicorn behind nginx were as short of cores, and would probably gain too.
 
@@ -150,6 +154,18 @@ were held up behind the slow ones:
 [Workers and load balancing](performance/load-balancing.md) shows where the
 requests went.
 
+## When more arrive than can be served
+
+Each server was sent half as many requests again as it can serve, for 15
+seconds, by clients that give up after 2. gunicorn, uvicorn and Granian
+answered 22% to 35% of them. For 16 to 29 seconds they answered
+none, as they worked through requests whose clients had left. Muru answered
+69% under WSGI and refused the rest. Under ASGI it answered only 15%, the
+fewest of all, until it was told to take fewer requests into each worker, and
+then 70%.
+[Overload](performance/overload.md) has the measurements, and what the same
+limit does to a burst.
+
 ## What to take from this
 
 - **If your requests take milliseconds,** as those of most Django, Flask and
@@ -179,6 +195,9 @@ requests went.
   when a handler computes on an event loop, when threads run out, and when
   many connections stay open.
 
+- [Overload](performance/overload.md): what becomes of the requests, and of
+  the server, when more arrive than it can serve, and what to set.
+
 - [Free threading](performance/free-threading.md): what a build of Python
   without the GIL changes, and what holds its threads up instead.
 
@@ -197,6 +216,7 @@ performance/throughput
 performance/proxies-and-tls
 performance/load-balancing
 performance/wsgi-and-asgi
+performance/overload
 performance/free-threading
 performance/scaling-model
 performance/benchmarking

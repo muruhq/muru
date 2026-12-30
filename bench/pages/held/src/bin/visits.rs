@@ -34,10 +34,10 @@
 //! than a CPU, taken from the servers.
 //!
 //! The output is one line of JSON: visits and requests, those answered by
-//! status, the errors, requests a second, the handshakes that resumed, and
-//! the percentiles of every request, of the first of each visit, of the
-//! rest, of the connection and handshake alone, and of how late the client
-//! itself started each visit, in milliseconds.
+//! status, the errors, the requests answered 200 a second, the handshakes
+//! that resumed, and the percentiles of every request answered 200, of the
+//! first of each visit, of the rest, of the connection and handshake alone,
+//! and of how late the client itself started each visit, in milliseconds.
 //!
 //! With `--records` every request answered is also written to that file, a
 //! line of comma-separated values each, under a heading: its visit and its
@@ -399,10 +399,14 @@ async fn requests<S: AsyncRead + AsyncWrite + Unpin>(
         let answered = now();
         let mut tally = shared.tally.lock().expect("the tally is never poisoned");
 
-        if index == 0 {
-            tally.first.push(took);
-        } else {
-            tally.rest.push(took);
+        // One refused is answered at once, which is no response time.
+
+        if answer.status.split(' ').nth(1) == Some("200") {
+            if index == 0 {
+                tally.first.push(took);
+            } else {
+                tally.rest.push(took);
+            }
         }
 
         if !options.records.is_empty() {
@@ -628,7 +632,7 @@ async fn main() {
     println!(
         "{{\"visits\": {}, \"requests\": {answered}, \"rps\": {:.2}, \"resumed\": {}, \"statuses\": {{{}}}, \"errors\": {{{}}}, \"all\": {}, \"first\": {}, \"rest\": {}, \"connect\": {}, \"late\": {}}}",
         tally.visits,
-        answered as f64 / options.seconds,
+        every.len() as f64 / options.seconds,
         tally.resumed,
         counts(&tally.statuses),
         counts(&tally.errors),

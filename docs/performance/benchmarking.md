@@ -58,8 +58,11 @@ visits of different lengths and connections left idle.
 
 Past its capacity a server has to do something with the requests it
 cannot serve. Look for whether they queue without limit, whether a
-request that has waited too long is answered or left to hang, and
-whether the server recovers as soon as the load falls.
+request that has waited too long is answered or left to hang, whether
+the server runs requests for clients that have left, and whether it
+recovers as soon as the load falls. [Overload](overload.md) measures all of
+that on four servers: with half as many requests again as they could serve,
+three of them answered nobody for 16 to 29 seconds.
 
 Muru answers a request 503 when it has waited for its [queue
 timeout](../howto/timeouts.md), and at once when it would not be reached in
@@ -130,6 +133,7 @@ looked for in your own application:
 | The peak falls by a third or more behind a proxy | the proxy costs more CPU than the server does | [Granian](proxies-and-tls.md#hello-world-behind-nginx) | measure with the proxy, over a Unix socket and with connections kept open |
 | Fast requests are sometimes slow, with CPU to spare | they wait in a busy worker while another is free | servers [whose processes accept connections](load-balancing.md#where-the-requests-went) | send 2 slow requests in 100 and read p90 |
 | It gets worse behind a proxy, or with connections kept open | the proxy's connections stay with some of the processes | [the same servers](load-balancing.md#behind-nginx) | compare visits that come and go with connections kept open |
+| The server is busy and clients report timeouts | it runs requests whose clients have left | [servers with no limit on the wait](overload.md#clients-that-give-up) | send more than it can serve from clients that give up, and count the answers |
 | Every request on a worker stalls at once | a handler computes on the event loop | [ASGI servers](wsgi-and-asgi.md#asgi-with-handlers-that-compute) | look for requests that take as long as the slowest handler |
 | Requests wait with the CPU idle | every thread, or every place on the loop, is taken by one that waits | [WSGI with few threads](wsgi-and-asgi.md#wsgi-with-requests-that-wait), and [ASGI with a low limit](wsgi-and-asgi.md#enough-places-for-the-requests-in-flight) | raise the threads or the concurrency and measure again |
 | New connections are slow over HTTPS | full handshakes, or TLS done in the worker | [servers that do TLS in Python's process](proxies-and-tls.md#what-tls-adds) | measure with new connections, and count the sessions resumed |
@@ -186,6 +190,9 @@ any published figure, ours included.
 7. **Find the capacity, then measure below it.** Raise the request rate until
    the response time climbs without settling. Then run at 50% and 75% of that
    rate, at a fixed rate and for several minutes, and record p50, p95 and p99.
+   A load generator may count refused requests, and those it cut off when the
+   time was up, among the requests a second. Divide the requests answered 200
+   by the seconds instead.
 
 8. **Run once through a deploy.** Deploy a new release in the middle of
    a run and count the failed requests and the longest response.
@@ -261,7 +268,9 @@ from the same machine, so there was no network delay and no slow
 client. Every visit was of the same size, and they arrived at even
 intervals, except where a table says that they came at random moments.
 
-Every request of every measurement in the tables was answered 200.
+Requests a second counts the requests that were answered 200, and response
+times are of those alone. Every request was answered 200, except where a page
+sends a server more than it can serve and says so.
 
 One such computer is not a server in a data center. The figures compare
 the servers with each other on that machine, and the differences between

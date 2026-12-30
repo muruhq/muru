@@ -185,10 +185,10 @@ could answer, over 64 connections:
 
 | 30 ms in all, 3 ms of it Python, requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 worker | 129 | 134 | 135 | 321 | 317 | 323 |
-| 2 workers | 262 | 216 | 267 | 644 | 638 | 648 |
-| 3 workers | 387 | 331 | 397 | 966 | 954 | 968 |
-| 4 workers | 518 | 464 | 530 | 1,273 | 1,262 | 1,282 |
+| 1 worker | 123 | 127 | 129 | 315 | 310 | 317 |
+| 2 workers | 256 | 209 | 261 | 638 | 632 | 642 |
+| 3 workers | 380 | 325 | 391 | 960 | 947 | 962 |
+| 4 workers | 512 | 458 | 524 | 1,266 | 1,255 | 1,276 |
 
 - **The interface decided this, and not the server.** Four threads that each
   spend 30 ms on a request can answer about 133 a second, and one worker of
@@ -396,11 +396,11 @@ requests wait, and the table shows where. Each figure is p50:
 | p50, past capacity | Requests a second (higher is better) | Total wait, ms (lower is better) | `queue`, ms | `gil`, ms | `loop`, ms |
 | --- | --- | --- | --- | --- | --- |
 | WSGI, 1 ms handler | 3,700 | 7.5 | 3.8 | 3.6 | no loop |
-| WSGI, 5 ms handler | 780 | 33 | 18 | 7.7 | no loop |
-| WSGI, 20 ms handler | 198 | 80 | 75 | 7.8 | no loop |
+| WSGI, 5 ms handler | 777 | 33 | 18 | 7.7 | no loop |
+| WSGI, 20 ms handler | 195 | 80 | 75 | 7.8 | no loop |
 | ASGI, 1 ms handler | 3,790 | 7.5 | under 0.01 | 3.4 | 3.8 |
-| ASGI, 5 ms handler | 778 | 37 | under 0.01 | 6.8 | 37 |
-| ASGI, 20 ms handler | 198 | 174 | under 0.01 | 7.5 | 174 |
+| ASGI, 5 ms handler | 775 | 37 | under 0.01 | 6.8 | 37 |
+| ASGI, 20 ms handler | 195 | 174 | under 0.01 | 7.5 | 174 |
 
 What the measurement shows:
 
@@ -462,35 +462,36 @@ database does, then computes in Python. Two kinds of traffic were sent:
 - **Uneven:** 98 requests in 100 compute for 1 ms, and the other 2 for
   51 ms.
 
-From 4 worker processes, Muru served at most 3,822 requests a second of the
-even traffic and 1,977 of the uneven traffic. Each was then sent at half, nine
+From 4 worker processes, Muru served at most 3,719 requests a second of the
+even traffic and 1,864 of the uneven traffic. Each was then sent at half, nine
 tenths and six fifths of that rate, over 2,048 connections kept open, with
 each worker's `concurrency` set in turn to 8, 16, 32, 64, 128, 256 and 1000.
 Only Muru is measured here, and its edge places each request rather than each
 connection, so connections kept open do not tie requests to a busy worker.
 
 The first table gives how many requests a second were served at nine
-tenths of capacity. Requests that were not served were still waiting
-in the edge's queue when the run ended:
+tenths of capacity. Those that were not served were answered 503, most of
+them at once, since the edge could tell that no worker would [reach them in
+time](../howto/timeouts.md#when-the-workers-are-behind):
 
 | Requests served a second at 90% load (higher is better) | 8 | 16 | 32 | 64 | 128 | 256 | 1000 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Even, 3,440 sent a second | 681 | 1,156 | 2,098 | 3,436 | 3,436 | 3,437 | 3,436 |
-| Uneven, 1,779 sent a second | 611 | 974 | 1,447 | 1,775 | 1,777 | 1,777 | 1,777 |
+| Even, 3,347 sent a second | 547 | 1,015 | 1,962 | 3,328 | 3,329 | 3,328 | 3,328 |
+| Uneven, 1,677 sent a second | 481 | 821 | 1,291 | 1,663 | 1,662 | 1,659 | 1,662 |
 
-The second table gives how long the requests took to be answered, in
+The second table gives how long the requests that were served took, in
 milliseconds, as p50 and p99 (99 in 100 were answered within this time). A
 request that awaits 50 ms and computes for 1 ms cannot be answered in under
 about 51 ms, so the rest of each figure is waiting:
 
 | Response time, ms (lower is better) | 8 | 16 | 32 | 64 | 128 | 256 | 1000 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Even, 90% load, p50 | 3,748 | 1,983 | 1,038 | 77 | 73 | 73 | 73 |
-| Even, 90% load, p99 | 3,773 | 2,075 | 1,079 | 107 | 84 | 85 | 82 |
-| Uneven, 50% load, p50 | 3,748 | 1,310 | 62 | 61 | 62 | 62 | 61 |
-| Uneven, 50% load, p99 | 4,355 | 2,490 | 166 | 166 | 171 | 170 | 232 |
-| Uneven, 90% load, p50 | 4,248 | 2,394 | 1,503 | 399 | 162 | 157 | 150 |
-| Uneven, 90% load, p99 | 4,467 | 2,560 | 1,688 | 906 | 395 | 345 | 340 |
+| Even, 90% load, p50 | 1,041 | 1,041 | 1,035 | 70 | 70 | 71 | 70 |
+| Even, 90% load, p99 | 3,746 | 2,071 | 1,066 | 81 | 82 | 82 | 81 |
+| Uneven, 50% load, p50 | 1,029 | 892 | 60 | 59 | 60 | 60 | 60 |
+| Uneven, 50% load, p99 | 3,298 | 1,094 | 163 | 162 | 170 | 158 | 168 |
+| Uneven, 90% load, p50 | 1,040 | 1,022 | 969 | 145 | 140 | 136 | 138 |
+| Uneven, 90% load, p99 | 4,297 | 2,552 | 1,435 | 333 | 348 | 312 | 333 |
 
 At six fifths of capacity, more than the workers can serve, requests wait at
 every setting. What differs is where: in the edge's queue (`queue`), or on a
@@ -499,9 +500,9 @@ worker's event loop (`loop`). The table gives p95 of each:
 | p95 of the wait at 120% load, ms (lower is better) | 128 | 256 | 1000 |
 | --- | --- | --- | --- |
 | Even, in the edge's queue | 486 | 485 | 0 |
-| Even, on the loop | 89 | 221 | 374 |
-| Uneven, in the edge's queue | 965 | 940 | 0 |
-| Uneven, on the loop | 221 | 405 | 820 |
+| Even, on the loop | 89 | 217 | 369 |
+| Uneven, in the edge's queue | 959 | 948 | 0 |
+| Uneven, on the loop | 222 | 418 | 838 |
 
 Each figure is the median of two runs of 15 seconds.
 
@@ -509,35 +510,44 @@ What the measurement shows:
 
 - **Too few places cap what a worker serves.** Each request held its place for
   at least 51 ms, so a worker with 8 places could serve at most 8 requests
-  every 51 ms, about 155 a second. The 4 workers served a fifth of the even
-  traffic they were sent and a third of the uneven, and the rest of the
-  requests waited at the edge for seconds.
+  every 51 ms, about 155 a second. The 4 workers served a sixth of the even
+  traffic they were sent and under a third of the uneven, with most of the CPU
+  idle, and the rest were refused.
+
+- **Those that were served waited for about a second.** That is as long as the
+  edge lets a request wait while the workers are behind. The slowest came at
+  the start of a run, before the edge had found that they were, and waited for
+  up to 4 seconds.
 
 - **The places a worker needs grow as its loop gets busy.** At nine tenths
-  load of the even traffic each worker was sent 860 requests a second. A
-  request took 73 ms, some 22 ms of it spent waiting for its turn on the loop,
-  so the worker needed about 860 × 0.073 = 63 places. With 32 it fell far
-  short, with 64 some requests waited at the edge, and from 128 none did. At
-  half load, 32 places were enough. The uneven traffic waited longer on the
-  loop, and needed 128 places at nine tenths load to be served as quickly as
-  with more.
+  load of the even traffic each worker was sent 837 requests a second. A
+  request took 70 ms, some 19 ms of it spent waiting for its turn on the loop,
+  so the worker needed about 837 × 0.070 = 59 places. With 32 it fell far
+  short, and with 64 hardly a request waited at the edge. At half load, 32
+  places were enough. A few of the requests of the uneven traffic still waited
+  at the edge with 64 places at nine tenths load, and none with 128.
 
 - **More places than that made little difference.** The workers served the
-  same number of requests a second from 128 to 1000 at nine tenths load, and
-  within 2% of it at six fifths, about 3,850 of the even traffic. The response
-  times for uneven traffic differ, but so do two runs of the same setting: at
-  half load, p99 in the two runs at 1000 was 171 and 294 ms.
+  same number of requests a second from 64 to 1000 at nine tenths load. At six
+  fifths, 64 places were too few and 128 enough: from there on they served
+  within 1% of 3,740 of the even traffic, and 1,860 to 1,920 of the uneven.
 
 - **Past capacity, a high `concurrency` moves the wait from the edge's
   queue onto the workers' loops.** At 1000 the edge's queue stayed
   empty, because every request was given to a worker at once, and the
   whole wait was on the loops. A request waiting there is not moved to
-  another worker that frees up first. At 128 and 256, most of the wait
-  was in the edge's queue. The
+  another worker that frees up first, and is not refused however long it
+  waits. At 128 and 256, most of the wait was in the edge's queue. The
   [autoscaler](../howto/scaling.md#the-wait-limit) reads both waits.
 
-So a `concurrency` that is too low does real harm, and one that is too
-high matters only when the workers are overloaded. Set it to at least
+- **These 2,048 connections kept the overload short.** Each sent its next
+  request only when the last was answered, so no more than 2,048 could wait.
+  When each visitor brings a connection of its own there is no such limit,
+  and a high `concurrency` costs far more:
+  [Overload](overload.md#clients-that-give-up) measures it.
+
+So a `concurrency` that is too low does real harm on any day, and one that is
+too high matters only when the workers are overloaded. Set it to at least
 twice a worker's requests a second times the seconds each request spends
 on the worker when it is busy, awaiting included. The places a worker needs
 grow with how long its requests await: a view that awaits a service taking
@@ -680,8 +690,8 @@ The table compares the two on Muru, for three handlers:
 | Muru ASGI, 4 workers | asyncio | uvloop | Change |
 | --- | --- | --- | --- |
 | A 14 byte response, requests a second, peak (higher is better) | 56,500 | 58,500 | +4% |
-| 1 ms of Python, requests a second, peak (higher is better) | 3,768 | 3,792 | +1% |
-| 30 ms in all, 3 ms of it Python, requests a second, peak (higher is better) | 1,279 | 1,283 | +0% |
+| 1 ms of Python, requests a second, peak (higher is better) | 3,762 | 3,786 | +1% |
+| 30 ms in all, 3 ms of it Python, requests a second, peak (higher is better) | 1,273 | 1,276 | +0% |
 | A 14 byte response, CPU time for a request, peak (lower is better) | 0.08 ms | 0.08 ms | -4% |
 | A 14 byte response, mean response time, 300 a second (lower is better) | 0.64 ms | 0.59 ms | -7% |
 
@@ -871,7 +881,7 @@ ASGI worker's `concurrency` was set to 256, the number of requests
 Granian takes on in a process unless told otherwise, so the 4 workers
 had 1,024 places between them.
 
-The views were sent at half load, 972 a second, as visits, while 500, 950 and
+The views were sent at half load, 945 a second, as visits, while 500, 950 and
 then 1,200 streams were held open. 500 and 950 streams fit in 1,024 places,
 with room to spare for the views; 1,200 do not.
 

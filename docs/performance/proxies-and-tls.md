@@ -61,8 +61,8 @@ the fairer comparison.
 
 | Requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,200 |
-| Unix socket, keepalive | 40,200 | 18,000 | 104,600 | 49,300 | 103,200 | 87,600 |
+| No proxy | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,100 |
+| Unix socket, keepalive | 40,200 | 17,900 | 104,600 | 49,300 | 103,200 | 87,600 |
 | Unix socket, connection per request | 30,100 | 13,100 | 64,200 | 35,700 | 43,800 | 53,900 |
 | TCP, keepalive | 37,100 | 16,000 | 91,100 | 44,600 | 68,500 | 77,900 |
 | TCP, connection per request | 21,400 | 11,100 | 32,500 | 23,300 | 22,200 | 29,700 |
@@ -136,10 +136,10 @@ requests a second for the 14 byte response over 64 such connections:
 
 | Requests a second, peak, connections kept open (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy, no TLS | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,200 |
+| No proxy, no TLS | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,100 |
 | No proxy, TLS | 43,500 | 15,600 | 180,700 | 55,700 | 74,400 | 136,700 |
-| Behind nginx, no TLS | 40,200 | 18,000 | 104,600 | 49,300 | 103,200 | 87,600 |
-| Behind nginx, TLS | 36,900 | 18,200 | 88,300 | 44,800 | 88,900 | 74,200 |
+| Behind nginx, no TLS | 40,200 | 17,900 | 104,600 | 49,300 | 103,200 | 87,600 |
+| Behind nginx, TLS | 36,900 | 18,200 | 88,300 | 44,700 | 88,900 | 74,200 |
 
 With no proxy, Muru's peak fell by 5%, Granian's by 7% and gunicorn's by 12%.
 uvicorn's fell by 31%, the largest change.
@@ -183,11 +183,11 @@ row down, every request came on a new connection:
 
 | Requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy, no TLS, connections kept open | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,200 |
-| No proxy, no TLS, new connections | 31,300 | 12,400 | 44,700* | 35,400 | 23,600 | 44,400* |
+| No proxy, no TLS, connections kept open | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,100 |
+| No proxy, no TLS, new connections | 31,300 | 12,300 | 44,700* | 35,300 | 23,600 | 44,400* |
 | Behind nginx, no TLS, new connections | 28,800 | 18,400 | 29,200* | 28,600 | 29,700* | 29,100* |
 | No proxy, TLS at the server, new connections | 13,600 | 3,700 | 14,000* | 12,700 | 5,900 | 13,600 |
-| Behind nginx, TLS at nginx, new connections | 8,100 | 7,600 | 8,200* | 8,100 | 8,300* | 8,200* |
+| Behind nginx, TLS at nginx, new connections | 8,100 | 7,500 | 8,200* | 8,000 | 8,300* | 8,200* |
 
 \* The load generator held these back. It used nearly all of its CPUs,
 since it does its half of every connection and handshake, while the
@@ -196,7 +196,7 @@ more. The load generator had 3 cores for the rows with no proxy and 2 for
 those behind nginx.
 
 - **The last row is the one to expect of a server behind a proxy,** with the
-  proxy doing the TLS. All six figures are between 7,600 and 8,300. In the
+  proxy doing the TLS. All six figures are between 7,500 and 8,300. In the
   first row Granian WSGI answered over four times what Muru WSGI did.
 
 - **Those six are close because they mostly measure nginx.** It used 4.0 to
@@ -380,16 +380,16 @@ With a handler that does some work the arrangement hardly shows:
 
 | Requests a second over HTTPS, new connections, peak (higher is better) | 5 ms of Python, 1 worker | 5 ms of Python, 4 workers | 3 ms of Python in 30 ms, 1 worker | 3 ms of Python in 30 ms, 4 workers |
 | --- | --- | --- | --- | --- |
-| Muru WSGI | 205 | 784 | 136 | 516 |
-| Granian WSGI | 202 | 725 | 142 | 518 |
-| gunicorn behind nginx, a connection per request | 196 | 720 | 142 | 412 |
-| gunicorn behind nginx, connections kept open | 194 | 721 | 141 | 408 |
-| Muru ASGI | 204 | 777 | 322 | 1,264 |
-| Granian ASGI | 186 | 765 | 325 | 1,203 |
-| uvicorn behind nginx, a connection per request | 204 | 769 | 318 | 1,214 |
-| uvicorn behind nginx, connections kept open | 205 | 771 | 322 | 1,211 |
+| Muru WSGI | 192 | 771 | 123 | 503 |
+| Granian WSGI | 189 | 712 | 130 | 506 |
+| gunicorn behind nginx, a connection per request | 183 | 708 | 129 | 400 |
+| gunicorn behind nginx, connections kept open | 181 | 709 | 128 | 396 |
+| Muru ASGI | 191 | 764 | 309 | 1,252 |
+| Granian ASGI | 173 | 752 | 313 | 1,191 |
+| uvicorn behind nginx, a connection per request | 191 | 757 | 305 | 1,201 |
+| uvicorn behind nginx, connections kept open | 192 | 758 | 309 | 1,198 |
 
-- **At 5 ms of Python, every arrangement answered about 200 requests a second
+- **At 5 ms of Python, every arrangement answered 173 to 193 requests a second
   for each worker.**
 
 - **For requests that mostly wait, the interface decided it.** A WSGI worker

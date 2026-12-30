@@ -20,6 +20,12 @@ wait it asked for. In an ASGI application the work begins later than the call
 when it waits for a thread. /hello has none, so that the cost of a request to
 the server is measured without it.
 
+With PAGES_RAN set, the application adds two lines to that file for each
+request but /hello: `b` and the request's number, the `n` of its query, when
+its work begins, and `e` and the number when it ends, each with the time in
+nanoseconds of Unix time. A client that left before its answer has nothing
+else to say whether its request ran.
+
 With PAGES_POOL set it gives the event loop a default executor of that many
 threads at lifespan startup, for servers that size no pool themselves.
 """
@@ -39,6 +45,7 @@ from urllib.parse import parse_qs
 HELLO = b"Hello, World!\n"
 BODY = b"x" * 1024
 POOL = int(os.environ.get("PAGES_POOL", "0"))
+RAN = os.environ.get("PAGES_RAN", "")
 
 # What run.py measured once for the whole run. A process that measured its
 # own would come out with more or less work for the same request, by as much
@@ -96,6 +103,7 @@ def _per_ms() -> float:
 
 
 PER_MS = _per_ms()
+_ran: tuple[int, int] | None = None
 _rng: tuple[int, random.Random] | None = None
 
 
@@ -131,6 +139,21 @@ class Trace:
 
         ended = time.time_ns()
         return f"{os.getpid()} {self.called} {self.began} {ended} {self.cpu} {self.waited}"
+
+
+def ran(event: str, query: str) -> None:
+    """Note in the file PAGES_RAN names that this request began or ended."""
+
+    global _ran
+
+    if not RAN:
+        return
+
+    if _ran is None or _ran[0] != os.getpid():
+        _ran = (os.getpid(), os.open(RAN, os.O_WRONLY | os.O_CREAT | os.O_APPEND))
+
+    number = query.rpartition("n=")[2]
+    os.write(_ran[1], f"{event} {number} {time.time_ns()}\n".encode())
 
 
 def parameters(query: str) -> dict[str, float]:
@@ -193,7 +216,9 @@ def wsgi(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterabl
         return [HELLO]
 
     trace = Trace()
+    ran("b", query)
     body = traced(path, query, trace)
+    ran("e", query)
     headers = [
         ("Content-Type", "text/plain"),
         ("Content-Length", str(len(body))),
@@ -228,6 +253,7 @@ async def asgi(scope: dict[str, Any], receive: Receive, send: Send) -> None:
         body = HELLO
     else:
         trace = Trace()
+        ran("b", query)
 
         if path == "/wait":
             asked = parameters(query)
@@ -241,6 +267,7 @@ async def asgi(scope: dict[str, Any], receive: Receive, send: Send) -> None:
         else:
             body = traced(path, query, trace)
 
+        ran("e", query)
         headers.append((b"x-bench", trace.header().encode()))
 
     headers.append((b"content-length", str(len(body)).encode()))

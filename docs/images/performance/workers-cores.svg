@@ -38,18 +38,18 @@
 <text x="178.8" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4</text>
 <text x="178.8" y="147.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">4.5</text>
 <text x="282.0" y="301.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="normal">gunicorn</text>
-<path d="M222.0,268.0 V225.2 Q222.0,221.2 226.0,221.2 H245.0 Q249.0,221.2 249.0,225.2 V268.0 Z" fill="#257de0"/>
+<path d="M222.0,268.0 V225.3 Q222.0,221.3 226.0,221.3 H245.0 Q249.0,221.3 249.0,225.3 V268.0 Z" fill="#257de0"/>
 <text x="235.5" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1</text>
-<text x="235.5" y="235.2" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">1.6</text>
-<path d="M252.0,268.0 V181.4 Q252.0,177.4 256.0,177.4 H275.0 Q279.0,177.4 279.0,181.4 V268.0 Z" fill="#257de0"/>
+<text x="235.5" y="235.3" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">1.6</text>
+<path d="M252.0,268.0 V181.5 Q252.0,177.5 256.0,177.5 H275.0 Q279.0,177.5 279.0,181.5 V268.0 Z" fill="#257de0"/>
 <text x="265.5" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2</text>
-<text x="265.5" y="191.4" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">3.0</text>
+<text x="265.5" y="191.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">3.0</text>
 <path d="M282.0,268.0 V150.3 Q282.0,146.3 286.0,146.3 H305.0 Q309.0,146.3 309.0,150.3 V268.0 Z" fill="#257de0"/>
 <text x="295.5" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">3</text>
 <text x="295.5" y="160.3" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">4.1</text>
-<path d="M312.0,268.0 V135.1 Q312.0,131.1 316.0,131.1 H335.0 Q339.0,131.1 339.0,135.1 V268.0 Z" fill="#257de0"/>
+<path d="M312.0,268.0 V135.2 Q312.0,131.2 316.0,131.2 H335.0 Q339.0,131.2 339.0,135.2 V268.0 Z" fill="#257de0"/>
 <text x="325.5" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4</text>
-<text x="325.5" y="145.1" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">4.6</text>
+<text x="325.5" y="145.2" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">4.6</text>
 <text x="428.7" y="301.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="normal">Granian WSGI</text>
 <path d="M368.7,268.0 V207.5 Q368.7,203.5 372.7,203.5 H391.7 Q395.7,203.5 395.7,207.5 V268.0 Z" fill="#257de0"/>
 <text x="382.2" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1</text>
@@ -64,12 +64,12 @@
 <text x="472.2" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4</text>
 <text x="472.2" y="135.9" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">4.9</text>
 <text x="575.3" y="301.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="normal">Muru ASGI</text>
-<rect x="515.3" y="200.8" width="27.0" height="67.2" fill="#b35309"/>
-<path d="M515.3,199.3 V158.5 Q515.3,154.5 519.3,154.5 H538.3 Q542.3,154.5 542.3,158.5 V199.3 Z" fill="#257de0"/>
+<rect x="515.3" y="200.9" width="27.0" height="67.1" fill="#b35309"/>
+<path d="M515.3,199.4 V158.5 Q515.3,154.5 519.3,154.5 H538.3 Q542.3,154.5 542.3,158.5 V199.4 Z" fill="#257de0"/>
 <text x="528.8" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1</text>
 <text x="528.8" y="168.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">3.8</text>
-<rect x="545.3" y="195.6" width="27.0" height="72.4" fill="#b35309"/>
-<path d="M545.3,194.1 V143.3 Q545.3,139.3 549.3,139.3 H568.3 Q572.3,139.3 572.3,143.3 V194.1 Z" fill="#257de0"/>
+<rect x="545.3" y="195.7" width="27.0" height="72.3" fill="#b35309"/>
+<path d="M545.3,194.2 V143.3 Q545.3,139.3 549.3,139.3 H568.3 Q572.3,139.3 572.3,143.3 V194.2 Z" fill="#257de0"/>
 <text x="558.8" y="283.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2</text>
 <text x="558.8" y="153.3" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">4.3</text>
 <rect x="575.3" y="195.3" width="27.0" height="72.7" fill="#b35309"/>
@@ -138,13 +138,13 @@
 <text x="235.5" y="460.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">6.2k</text>
 <path d="M252.0,502.0 V446.2 Q252.0,442.2 256.0,442.2 H275.0 Q279.0,442.2 279.0,446.2 V502.0 Z" fill="#257de0"/>
 <text x="265.5" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2</text>
-<text x="265.5" y="438.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">10k</text>
-<path d="M282.0,502.0 V426.1 Q282.0,422.1 286.0,422.1 H305.0 Q309.0,422.1 309.0,426.1 V502.0 Z" fill="#257de0"/>
+<text x="265.5" y="438.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">9.9k</text>
+<path d="M282.0,502.0 V426.0 Q282.0,422.0 286.0,422.0 H305.0 Q309.0,422.0 309.0,426.0 V502.0 Z" fill="#257de0"/>
 <text x="295.5" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">3</text>
-<text x="295.5" y="418.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">13k</text>
-<path d="M312.0,502.0 V399.5 Q312.0,395.5 316.0,395.5 H335.0 Q339.0,395.5 339.0,399.5 V502.0 Z" fill="#257de0"/>
+<text x="295.5" y="418.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">13k</text>
+<path d="M312.0,502.0 V399.4 Q312.0,395.4 316.0,395.4 H335.0 Q339.0,395.4 339.0,399.4 V502.0 Z" fill="#257de0"/>
 <text x="325.5" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4</text>
-<text x="325.5" y="391.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">18k</text>
+<text x="325.5" y="391.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">18k</text>
 <text x="428.7" y="535.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="normal">Granian WSGI</text>
 <path d="M368.7,502.0 V468.5 Q368.7,464.5 372.7,464.5 H391.7 Q395.7,464.5 395.7,468.5 V502.0 Z" fill="#257de0"/>
 <text x="382.2" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1</text>
@@ -178,9 +178,9 @@
 <path d="M692.0,502.0 V430.1 Q692.0,426.1 696.0,426.1 H715.0 Q719.0,426.1 719.0,430.1 V502.0 Z" fill="#257de0"/>
 <text x="705.5" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2</text>
 <text x="705.5" y="422.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">56k</text>
-<path d="M722.0,502.0 V394.7 Q722.0,390.7 726.0,390.7 H745.0 Q749.0,390.7 749.0,394.7 V502.0 Z" fill="#257de0"/>
+<path d="M722.0,502.0 V394.6 Q722.0,390.6 726.0,390.6 H745.0 Q749.0,390.6 749.0,394.6 V502.0 Z" fill="#257de0"/>
 <text x="735.5" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">3</text>
-<text x="735.5" y="386.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">82k</text>
+<text x="735.5" y="386.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">82k</text>
 <path d="M752.0,502.0 V359.1 Q752.0,355.1 756.0,355.1 H775.0 Q779.0,355.1 779.0,359.1 V502.0 Z" fill="#257de0"/>
 <text x="765.5" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4</text>
 <text x="765.5" y="351.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">108k</text>
@@ -188,9 +188,9 @@
 <path d="M808.7,502.0 V468.5 Q808.7,464.5 812.7,464.5 H831.7 Q835.7,464.5 835.7,468.5 V502.0 Z" fill="#257de0"/>
 <text x="822.2" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1</text>
 <text x="822.2" y="460.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">76k</text>
-<path d="M838.7,502.0 V441.1 Q838.7,437.1 842.7,437.1 H861.7 Q865.7,437.1 865.7,441.1 V502.0 Z" fill="#257de0"/>
+<path d="M838.7,502.0 V441.0 Q838.7,437.0 842.7,437.0 H861.7 Q865.7,437.0 865.7,441.0 V502.0 Z" fill="#257de0"/>
 <text x="852.2" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2</text>
-<text x="852.2" y="433.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">131k</text>
+<text x="852.2" y="433.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">131k</text>
 <path d="M868.7,502.0 V435.2 Q868.7,431.2 872.7,431.2 H891.7 Q895.7,431.2 895.7,435.2 V502.0 Z" fill="#257de0"/>
 <text x="882.2" y="517.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">3</text>
 <text x="882.2" y="427.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">143k</text>
