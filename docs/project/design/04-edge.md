@@ -579,7 +579,7 @@ Per-client limits apply first, so a single client opening many connections hits 
 
 **While the workers are behind** (ADR 0159) a request waits for less than its queue_timeout, or not at all. It is judged for each line: the requests of one worker group that wait for the same slots, which are those of the group's threads, of its event loop, or of a mount with slots of its own. Nothing here is a setting: all of it follows queue_timeout.
 
-- A slot is given promptly when the request it goes to waited for a tenth of its queue_timeout or less. The workers are behind when no slot has been given promptly for half of queue_timeout, counted from when the line last began. A line that empties, or one prompt slot, ends it.
+- A slot is given promptly when the request it goes to waited for a tenth of its queue_timeout or less. The workers are behind when no slot has been given promptly for half of queue_timeout, counted from when the line last began. They are no longer when every slot has been given promptly for as long, counted from the first of them, or when the line empties. One prompt slot does not end it: a line kept short for requests that take long is passed in a moment when they take less for a while, and the overload goes on.
 
 - While they are, a request that joins may wait for a fifth of its queue_timeout, though not for less than twice the time a request holds its slot (the line's slots over the rate below), and never for more than its queue_timeout. What it may wait is settled when it joins, and those that wait already keep what they had.
 

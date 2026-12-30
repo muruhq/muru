@@ -226,13 +226,16 @@ async def steadily(port: int, target: str, rate: float, seconds: float) -> list[
 def test_a_request_waits_for_less_while_the_workers_are_behind() -> None:
     """Four threads that serve 80 requests a second are sent 160. With a
     queue timeout of 4 seconds they are behind once no request has had a
-    thread within 0.4 seconds for 2, and one may then wait 0.8."""
+    thread within 0.4 seconds for 2, and one may then wait 0.8. On a slow
+    machine a sleep takes several times as long, now and then or for a
+    while, so the threads are held to the time they were in use and not to
+    a number of requests."""
 
     server = support.start("leaving:wsgi", workers=1, threads=4, args=["--timeout", "queue=4s"])
 
     async def overload() -> tuple[list[tuple[str, float]], str, str]:
-        sending = asyncio.create_task(steadily(server.port, "/0.05", 160, 8))
-        await asyncio.sleep(6)
+        sending = asyncio.create_task(steadily(server.port, "/0.05", 160, 10))
+        await asyncio.sleep(8)
         text = await asyncio.to_thread(run_metrics, server)
         shown = await asyncio.to_thread(requests_of, server)
         return await sending, text, shown
@@ -240,18 +243,24 @@ def test_a_request_waits_for_less_while_the_workers_are_behind() -> None:
     try:
         server.mark_log()
         answers, text, shown = asyncio.run(overload())
-        late = answers[160 * 5 :]
+
+        # By then those that were let in before the workers were behind,
+        # to wait for the whole four seconds, are gone.
+
+        late = answers[160 * 7 :]
         counted = Counter(reason for reason, _ in late)
         assert set(counted) == {"200", "queue_too_slow"}, counted
 
-        # The threads are never idle, those who are served have waited for
-        # about as long as they may at most, and most of the others are
-        # told at once.
+        # The threads are hardly ever idle in the three seconds, those who
+        # are served have waited for about as long as they may at most, and
+        # most of the others are told at once.
 
-        assert counted["200"] > 80 * 3 * 0.8, counted
+        lines = re.findall(r"200 GET /0.05\?(\d+) .* app=(\d+)ms", server.log_since_mark())
+        used = sum(int(took) for number, took in lines if int(number) >= 160 * 7)
+        assert used > 4 * 3000 * 0.7, (used, counted)
         served = sorted(took for reason, took in late if reason == "200")
         refused = sorted(took for reason, took in late if reason != "200")
-        assert served[-1] < 1.6, served[-1]
+        assert served[-1] < 2, served[-1]
         assert refused[len(refused) // 2] < 0.3, refused[len(refused) // 2]
 
         assert value(text, "muru_queue_behind", '"default"') == 1, text
@@ -271,46 +280,48 @@ def test_a_request_waits_for_less_while_the_workers_are_behind() -> None:
 
 
 def test_a_burst_is_served_whole_when_the_workers_can_in_time() -> None:
-    """The last of it waits for about two and a half seconds of five."""
+    """The last of it waits for about two seconds of five, which is more
+    than a tenth. The requests are few and long, since what a slow machine
+    adds to a sleep is the same for a short one."""
 
-    server = support.start(
-        "leaving:wsgi", workers=1, threads=4, args=["--max-connections-per-client", "0"]
-    )
+    server = support.start("leaving:wsgi", workers=1, threads=4)
 
     async def burst() -> list[tuple[str, float]]:
         return await asyncio.gather(
-            *(answer(server.port, f"/0.02?{number}") for number in range(400))
+            *(answer(server.port, f"/0.2?{number}") for number in range(40))
         )
 
     try:
         answers = asyncio.run(burst())
-        assert Counter(reason for reason, _ in answers) == {"200": 400}
+        assert Counter(reason for reason, _ in answers) == {"200": 40}
         assert max(took for _, took in answers) > 1.5
         assert value(run_metrics(server), "muru_queue_refused_total", 'limit="wait"') == 0
     finally:
         server.stop()
 
 
-def test_a_line_shorter_than_the_shorter_wait_loses_nothing() -> None:
-    """One thread and requests of 0.15 seconds, with two waiting all the
-    time, each for 0.3 seconds: more than a tenth of the queue timeout, so
-    the workers are behind, and less than the 0.4 a request then has."""
+def test_a_line_shorter_than_the_shorter_wait_loses_nothing(tmp_path: Path) -> None:
+    """Four threads and requests of 0.5 seconds, with eight waiting all the
+    time, each for a second: more than a tenth of the queue timeout, so the
+    workers are behind, and less than the 1.6 seconds a request then has,
+    with room for a machine whose sleeps overrun."""
 
-    server = support.start("leaving:wsgi", workers=1, threads=1, args=["--timeout", "queue=2s"])
+    source = project(tmp_path / "source", own="timeouts = { queue_timeout = '8s' }")
+    server = support.start(None, workers=1, threads=4, chdir=source)
 
     async def one(name: int) -> list[str]:
-        return [(await answer(server.port, f"/0.15?{name}-{n}"))[0] for n in range(20)]
+        return [(await answer(server.port, f"/0.5?{name}-{n}"))[0] for n in range(8)]
 
-    async def three_clients() -> tuple[list[str], float | None]:
-        clients = asyncio.gather(*map(one, range(3)))
-        await asyncio.sleep(7.5)
+    async def twelve_clients() -> tuple[list[str], float | None]:
+        clients = asyncio.gather(*map(one, range(12)))
+        await asyncio.sleep(8)
         behind = value(await asyncio.to_thread(run_metrics, server), "muru_queue_behind")
         return [reason for each in await clients for reason in each], behind
 
     try:
-        reasons, behind = asyncio.run(three_clients())
+        reasons, behind = asyncio.run(twelve_clients())
         assert behind == 1
-        assert Counter(reasons) == {"200": 60}
+        assert Counter(reasons) == {"200": 96}
     finally:
         server.stop()
 

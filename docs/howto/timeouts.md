@@ -201,8 +201,10 @@ So Muru shortens the wait while the workers are behind:
 | As a rule | `queue_timeout` | 5s |
 | The workers are behind: no request has had a worker within a tenth of `queue_timeout`, for half of `queue_timeout` | a fifth of `queue_timeout`, but at least twice as long as a request holds its place in a worker | 1s, once no request has had a worker within 0.5s for 2.5s |
 
-The wait is the whole `queue_timeout` again as soon as a request gets a
-worker within that tenth, or none waits. Each worker group is judged by its
+The wait is the whole `queue_timeout` again once every request has had a
+worker within that tenth for half of `queue_timeout`, or as soon as none
+waits. So it stays short through an overload in which the application is
+faster at some moments than at others. Each worker group is judged by its
 own requests, and so is a [mount](mounts.md) with threads or `concurrency`
 of its own, so a slow group does not shorten the wait of the others.
 

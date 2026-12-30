@@ -137,13 +137,17 @@ const TOLD_INTERVAL: Duration = Duration::from_secs(60);
 ///
 /// The workers are behind when, for half as long as a request may wait,
 /// none got a slot promptly, which is within a tenth of that time. A burst
-/// ends before, and an overload does not. While they are behind a request
-/// may wait a fifth of its time, and longer where the requests themselves
-/// take long: never less than twice what one holds its slot for. So the
-/// line stays short enough that those served are served while someone
-/// still waits for them, and long enough to keep every slot in use. This
-/// is the controlled delay of Nichols and Jacobson in the form Facebook
-/// gave it for requests.
+/// ends before, and an overload does not. They stay behind until every
+/// request has got a slot promptly for as long, or none waits. A single
+/// one that does says little: when requests that took long take less for a
+/// moment, a line that is kept short is soon passed.
+///
+/// While they are behind a request may wait a fifth of its time, and longer
+/// where the requests themselves take long: never less than twice what one
+/// holds its slot for. So the line stays short enough that those served are
+/// served while someone still waits for them, and long enough to keep every
+/// slot in use. This is the controlled delay of Nichols and Jacobson in the
+/// form Facebook gave it for requests.
 #[derive(Debug, Default)]
 pub struct Line(Mutex<Spell>);
 
@@ -153,6 +157,10 @@ struct Spell {
     waiting: usize,
     /// When a request last got a slot promptly, or the line began.
     prompt: Option<Instant>,
+    /// Since when every slot was given promptly, if the last one was.
+    all_prompt: Option<Instant>,
+    /// The workers are behind.
+    behind: bool,
     /// The requests given a slot, and since when, in the stretch being
     /// measured and in the one before it.
     now: Option<(Instant, u32)>,
@@ -177,10 +185,10 @@ impl Spell {
 
     /// How long a request may wait when that is less than its `timeout`,
     /// for a line in front of this many slots.
-    fn shorten(&self, now: Instant, timeout: Duration, slots: usize) -> Option<Duration> {
-        let behind = now.saturating_duration_since(self.prompt?) >= timeout / 2;
+    fn shorten(&mut self, now: Instant, timeout: Duration, slots: usize) -> Option<Duration> {
+        self.behind |= now.saturating_duration_since(self.prompt?) >= timeout / 2;
 
-        if !behind {
+        if !self.behind {
             return None;
         }
 
@@ -190,6 +198,7 @@ impl Spell {
 
     /// The workers are not behind, or no longer.
     fn recover(&mut self) -> bool {
+        self.behind = false;
         self.shortened = None;
         std::mem::take(&mut self.untold)
     }
@@ -239,6 +248,8 @@ impl Line {
 
         if spell.waiting == 0 {
             spell.prompt = Some(now);
+            spell.all_prompt = None;
+            spell.behind = false;
             spell.now = Some((now, 0));
             spell.before = None;
         }
@@ -307,12 +318,17 @@ impl Turn {
             }
         }
 
+        let mut caught_up = spell.waiting == 1;
+
         if waited < self.timeout / 10 {
             spell.prompt = Some(now);
-            return spell.recover();
+            let since = *spell.all_prompt.get_or_insert(now);
+            caught_up |= !spell.behind || now.saturating_duration_since(since) >= self.timeout / 2;
+        } else {
+            spell.all_prompt = None;
         }
 
-        spell.waiting == 1 && spell.recover()
+        caught_up && spell.recover()
     }
 }
 
@@ -560,7 +576,7 @@ mod tests {
         slots: usize,
         rate: u32,
         start: Instant,
-        steps: u32,
+        passed: Duration,
         refused: usize,
         told: usize,
     }
@@ -573,14 +589,14 @@ mod tests {
                 slots,
                 rate,
                 start: Instant::now(),
-                steps: 0,
+                passed: Duration::ZERO,
                 refused: 0,
                 told: 0,
             }
         }
 
         fn now(&self) -> Instant {
-            self.start + Duration::from_secs(1) * self.steps / self.rate
+            self.start + self.passed
         }
 
         fn come(&mut self, requests: usize) {
@@ -601,7 +617,7 @@ mod tests {
             let mut longest = Duration::ZERO;
 
             for step in 0..seconds * self.rate {
-                self.steps += 1;
+                self.passed += Duration::from_secs(1) / self.rate;
                 let now = self.now();
 
                 if step % 2 == 0 {
@@ -693,6 +709,47 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_stays_short_through_an_overload_whose_requests_take_more_and_less() {
+        // 160 requests a second come to workers that serve 80 of them and
+        // 20 by turns. When they are quick again the line, which was kept
+        // short for the slow ones, is passed in a moment, and that is not
+        // the end of the overload. Those let in before the workers were
+        // behind have their whole wait, and are gone after ten seconds.
+
+        let mut line = Fed::new(4, 80);
+        line.pass(10, 4);
+
+        for _ in 0..8 {
+            line.rate = 20;
+            line.pass(2, 16);
+            line.rate = 80;
+            let longest = line.pass(2, 4);
+            assert!(longest < Duration::from_millis(1100), "{longest:?}");
+            assert!(line.line.shortened().is_some());
+        }
+
+        assert_eq!(line.told, 1);
+    }
+
+    #[test]
+    fn the_wait_is_whole_again_once_every_request_is_served_promptly_for_a_while() {
+        // As many come as are served from now on, behind what is left of
+        // the line, a wait of 0.3 seconds, which never empties.
+
+        let mut line = Fed::new(16, 700);
+        line.pass(10, 3);
+        line.waiting.truncate(210);
+        line.pass(2, 2);
+        assert!(line.line.shortened().is_some());
+        line.pass(1, 2);
+        assert_eq!(line.line.shortened(), None);
+        assert!(line.waiting.len() > 200, "{}", line.waiting.len());
+        let refused = line.refused;
+        line.pass(3, 2);
+        assert_eq!(line.refused, refused);
+    }
+
+    #[test]
     fn a_wait_is_not_cut_below_twice_what_a_request_takes() {
         // Four slots and four requests a second: each takes a second.
 
@@ -709,7 +766,7 @@ mod tests {
         // One slot and requests of two and a half seconds: the wait stays
         // what it is.
 
-        let spell = Spell {
+        let mut spell = Spell {
             prompt: Some(line.start),
             before: Some((line.start, 32)),
             ..Spell::default()

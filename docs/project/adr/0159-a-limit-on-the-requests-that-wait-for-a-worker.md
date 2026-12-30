@@ -112,6 +112,14 @@ have been cut short for nothing. In a simulation of an overload of one and a
 half times the capacity, with clients that give up after 2 s, half the
 timeout gave 751 useful answers a second and the whole of it 632.
 
+**They are behind until every request has had a slot within that tenth for as
+long, or none waits.** One prompt slot is not enough. In an overload whose
+requests took 50 ms at some moments and 200 ms at others, the queue that was
+kept short for the slow ones was passed in a moment when they were fast. That
+ended it, and for the next half of the timeout everyone was let in to wait for
+the whole of it: about every 6 s with a timeout of 4 s, some waited for all 4
+s, where now none waits for much more than 1 s.
+
 **The wait is never cut below twice what a request holds its slot for.** In
 a group whose requests take 3 s, one that waits for a second is not a sign
 of anything, and refusing it would leave slots empty.
