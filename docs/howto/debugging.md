@@ -139,6 +139,12 @@ AGE     PHASE     STAGE     KIND   WORKER   PID     THREAD   QUEUED   CPU     ST
 | `BYTES` | How much of the body has been sent |
 | `ROUTE` | The path of the route that took it, as it is configured, and `-` for an application that is served without a route, as under a development run |
 
+A request whose client has left is not in the list, though a thread that
+is in the middle of it goes on to its end. Its place in the worker is not
+given to another request until then, so `THREADS` and the `muru_slots_busy`
+[metric](metrics.md) count it. `muructl debug stacks` shows where such a
+thread is.
+
 A `MOUNT` and a `CLASS` column show when a request in the list is on a
 named mount or has a client class other than `default`. The target has as
 much of the query string as [the access log's

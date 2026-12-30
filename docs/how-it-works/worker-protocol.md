@@ -71,7 +71,15 @@ Nothing is buffered without bound.
 When the client goes away, an ASGI application's `receive()` returns
 `http.disconnect`. A WSGI application finds out only through its
 output: the iteration of its response stops after the next piece it
-yields.
+yields. One that is computing or waiting before it has a response goes on
+until it does, since nothing can safely stop a thread.
+
+The request keeps its place in the worker until the worker is done with
+it, because the thread or the task is as busy as it was, and another
+request sent there would only wait behind it. A request whose client
+leaves before the application has started on it is never started, whether
+it was waiting at the edge for a worker or in the worker for a thread or
+the event loop.
 
 ## WebSockets
 

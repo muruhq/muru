@@ -405,7 +405,7 @@ pub(crate) async fn handle(
         let dispatched = Instant::now();
         let worker = lease.worker;
         let pid = lease.conn.pid;
-        let mut reader = lease.conn.reader;
+        let reader = lease.conn.reader;
         let mut writer = lease.conn.writer;
         let pool = lease.woken.unwrap_or_else(|| Arc::clone(&pool));
 
@@ -439,6 +439,15 @@ pub(crate) async fn handle(
             Arc::clone(&failure),
         ));
 
+        // From here a client that leaves drops this with the call.
+
+        let mut awaited = crate::link::Awaited::new(
+            reader,
+            Arc::clone(&back),
+            head.mount.clone(),
+            limits.response_idle_timeout,
+        );
+
         // The worker answers with its head, the initial metadata, or fails
         // before it.
 
@@ -446,7 +455,7 @@ pub(crate) async fn handle(
         let until = deadline.unwrap_or(far);
 
         let first = loop {
-            match tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await {
+            match tokio::time::timeout_at(until.into(), awaited.frame()).await {
                 Ok(Ok(Some(next))) if next.kind == kind::PROGRESS => {
                     // Section 5.5: how far the call has got, which its
                     // listing says.
@@ -465,8 +474,7 @@ pub(crate) async fn handle(
 
         match first {
             Err(_) => {
-                back.give_reader(None);
-                back.abort_request();
+                drop(awaited);
                 let status = Status::new(code::DEADLINE_EXCEEDED, "Deadline exceeded");
                 return recorded(recording, trailers_only(protocol, &status));
             }
@@ -476,10 +484,13 @@ pub(crate) async fn handle(
                 recording
                     .in_flight
                     .responding(200, recording.record.application, Some(&head));
+                let reader = awaited
+                    .take()
+                    .expect("the wait keeps the read half until it is over");
                 break (back, reader, head);
             }
             Ok(Ok(Some(next))) if next.kind == kind::END => {
-                back.give_reader(Some(reader));
+                back.give_reader(awaited.take());
                 back.abort_request();
                 let end = pb::End::decode(next.payload).unwrap_or_default();
                 let status = taken(&failure).unwrap_or_else(|| ended(&end));
@@ -496,7 +507,7 @@ pub(crate) async fn handle(
                     false => replay.take().await,
                 };
 
-                back.give_reader(None);
+                awaited.give_up();
                 back.abort_request();
 
                 if let Some((sent, left)) = again {
@@ -518,7 +529,7 @@ pub(crate) async fn handle(
                 return recorded(recording, trailers_only(protocol, &status));
             }
             _ => {
-                back.give_reader(None);
+                awaited.give_up();
                 back.abort_request();
                 let status = Status::new(code::UNAVAILABLE, "The worker failed.");
                 return recorded(recording, trailers_only(protocol, &status));
@@ -541,7 +552,9 @@ pub(crate) async fn handle(
 
     let state = Stream {
         reader: Some(reader),
+        reading: frame::Reading::default(),
         back,
+        abandoned_for: limits.response_idle_timeout,
         protocol,
         deadline,
         idle: streaming.then_some(limits.response_idle_timeout),
@@ -604,7 +617,12 @@ fn trailers_only(protocol: Protocol, status: &Status) -> Response<ResponseBody> 
 /// The response side of a call in progress.
 struct Stream {
     reader: Option<Reader>,
+    /// The frame being read, which a call dropped part way leaves off in
+    /// the middle of.
+    reading: frame::Reading,
     back: Arc<Return>,
+    /// How long the worker may send nothing once the client has gone.
+    abandoned_for: Duration,
     protocol: Protocol,
     deadline: Option<Instant>,
     /// For a streaming call, how long the worker may send nothing.
@@ -615,16 +633,16 @@ struct Stream {
 }
 
 impl Stream {
-    /// End the call: give the connection back if it is still good, stop
+    /// End the call: give the connection back if it is `intact`, stop
     /// the request side, log the call, and send the status.
     fn finish(
         &mut self,
-        reader: Option<Reader>,
+        intact: bool,
         status: Status,
         trailers: Vec<(HeaderName, HeaderValue)>,
     ) -> Frame<Bytes> {
-        self.reader = None;
-        self.back.give_reader(reader);
+        let reader = self.reader.take();
+        self.back.give_reader(reader.filter(|_| intact));
         self.back.abort_request();
 
         if let Some(recording) = self.recording.take() {
@@ -674,8 +692,36 @@ impl Stream {
     }
 }
 
+impl Drop for Stream {
+    /// Dropped before the call has ended, because the client cancelled it
+    /// or went away: the worker is told, and what it still sends is read,
+    /// so the call keeps its place in the worker until it is over there
+    /// (section 5.5).
+    fn drop(&mut self) {
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+
+        self.back.abandon();
+        let reading = std::mem::take(&mut self.reading);
+        let back = Arc::clone(&self.back);
+        let quiet = self.abandoned_for;
+
+        tokio::spawn(async move {
+            crate::link::drain_response(reader, reading, &back, quiet).await;
+        });
+    }
+}
+
 async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>, Stream)> {
-    let mut reader = state.reader.take()?;
+    // The state keeps the reader over the wait, which a client that leaves
+    // cuts short.
+
+    let reader = state.reader.as_mut()?;
     let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
     let mut until = state.deadline.unwrap_or(far);
     let mut idle_out = false;
@@ -691,7 +737,7 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
     // the wait goes on over it (issue 1451).
 
     let next = loop {
-        match tokio::time::timeout_at(until.into(), frame::read(&mut reader)).await {
+        match tokio::time::timeout_at(until.into(), state.reading.frame(reader)).await {
             Ok(Ok(Some(next))) if next.kind == kind::PROGRESS => {
                 if let Some(recording) = &mut state.recording {
                     let said = pb::Progress::decode(next.payload).unwrap_or_default();
@@ -710,18 +756,16 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
                 recording.in_flight.sent(state.bytes);
             }
 
-            let data = state.framed(0, &next.payload);
-            state.reader = Some(reader);
-            Frame::data(data)
+            Frame::data(state.framed(0, &next.payload))
         }
         Ok(Ok(Some(next))) if next.kind == kind::END => {
             let end = pb::End::decode(next.payload).unwrap_or_default();
 
             match taken(&state.failure) {
-                Some(status) => state.finish(Some(reader), status, Vec::new()),
+                Some(status) => state.finish(true, status, Vec::new()),
                 None if end.trailers.is_empty() => {
                     let status = ended(&end);
-                    state.finish(Some(reader), status, Vec::new())
+                    state.finish(true, status, Vec::new())
                 }
                 None => {
                     let trailers = end
@@ -734,7 +778,7 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
                             ))
                         })
                         .collect();
-                    state.finish(Some(reader), Status::new(code::OK, ""), trailers)
+                    state.finish(true, Status::new(code::OK, ""), trailers)
                 }
             }
         }
@@ -743,15 +787,15 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
                 code::DEADLINE_EXCEEDED,
                 "The worker sent nothing for the idle timeout.",
             );
-            state.finish(None, status, Vec::new())
+            state.finish(false, status, Vec::new())
         }
         Err(_) => {
             let status = Status::new(code::DEADLINE_EXCEEDED, "Deadline exceeded");
-            state.finish(None, status, Vec::new())
+            state.finish(false, status, Vec::new())
         }
         _ => {
             let status = Status::new(code::UNAVAILABLE, "The worker failed during the call.");
-            state.finish(None, status, Vec::new())
+            state.finish(false, status, Vec::new())
         }
     };
 
@@ -879,7 +923,7 @@ async fn pump_messages(
     finish_request(writer, &back).await;
 }
 
-async fn finish_request(mut writer: Writer, back: &Return) {
+async fn finish_request(mut writer: Writer, back: &Arc<Return>) {
     let end = pb::End::default().encode_to_vec();
 
     match frame::write(&mut writer, kind::END, 0, end.into()).await {
@@ -888,12 +932,12 @@ async fn finish_request(mut writer: Writer, back: &Return) {
     }
 }
 
-async fn abort_request(mut writer: Writer, back: &Return) {
+async fn abort_request(mut writer: Writer, back: &Arc<Return>) {
     let abort = pb::Abort::default().encode_to_vec();
 
     match frame::write(&mut writer, kind::ABORT, 0, abort.into()).await {
-        Ok(()) => back.give_writer(Some(writer)),
-        Err(_) => back.give_writer(None),
+        Ok(()) => back.give_aborted(Some(writer)),
+        Err(_) => back.give_aborted(None),
     }
 }
 

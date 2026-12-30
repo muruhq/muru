@@ -1442,6 +1442,15 @@ fn same_major(version: &str) -> bool {
     version.split('.').next() == pb::PROTOCOL_VERSION.split('.').next()
 }
 
+/// The end of a request the edge gave up before the application had it.
+pub(crate) fn given_up() -> Outgoing {
+    Outgoing::Abort {
+        error: "the request was given up before it started".to_owned(),
+        reason: "client_gone".to_owned(),
+        detail: String::new(),
+    }
+}
+
 /// Serve one request. `uploads` are its stored files' descriptors, held
 /// until the request ends (section 4.11).
 async fn handle_request(
@@ -1539,7 +1548,18 @@ async fn handle_request(
     };
     let worker_shared = Arc::clone(shared);
     let reads_cpu = timing.reads_cpu();
+    let early = Arc::clone(&cancelled);
     let job = crate::pool::Job::serving(Arc::clone(shared), request_id, reads_cpu, move |py| {
+        // Section 5.5: a request the edge gave up while it waited for this
+        // thread is not started, since nobody wants its response.
+
+        if early.load(Ordering::Relaxed) {
+            drop(uploads);
+            let _ = out_tx.try_send(given_up());
+            worker_shared.request_finished(request_id);
+            return;
+        }
+
         if let Some(trace) = &job_trace {
             record::start_logs(py, &job_edge_id, trace);
         }

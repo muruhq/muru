@@ -181,10 +181,22 @@ def test_statuses_from_the_handler_and_the_edge(service: Service) -> None:
 
 
 def test_calls_are_balanced_across_the_workers(service: Service) -> None:
+    # The handler of an earlier test's call runs on for some seconds past the
+    # call's deadline, and while it does its worker has a place less and is
+    # the second choice (issue 1510).
+
     stub = service.stub()
-    replies = [stub.Whoami(service.pb.Hello(), timeout=10).message for _ in range(8)]
-    pids = {reply.split()[0] for reply in replies}
-    assert len(pids) == 2, "one connection's calls go to both workers"
+    until = time.monotonic() + 10
+
+    while True:
+        replies = [stub.Whoami(service.pb.Hello(), timeout=10).message for _ in range(8)]
+        pids = {reply.split()[0] for reply in replies}
+
+        if len(pids) == 2:
+            break
+
+        assert time.monotonic() < until, "one connection's calls go to both workers"
+        time.sleep(0.1)
 
     # The context knows the client, and the deadline the client set.
 

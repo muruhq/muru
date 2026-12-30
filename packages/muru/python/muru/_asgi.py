@@ -612,9 +612,11 @@ def stop_registered(deadline: float | None = None) -> None:
 async def _serve(app: ASGIApp, scope: MutableMapping[str, Any], channel: Any) -> None:
     """Run one request's application against its channel, and end it."""
 
-    # The request's wait for the event loop ends here.
+    # The request's wait for the event loop ends here. One whose client has
+    # gone by now is not started.
 
-    channel.running()
+    if not channel.running():
+        return
 
     extensions = scope.get("extensions") or {}
     _request_id.set(extensions.get("muru", {}).get("request_id"))
