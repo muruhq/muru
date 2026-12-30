@@ -136,13 +136,16 @@ def test_a_request_past_its_deadline_keeps_its_place() -> None:
         "leaving:wsgi",
         workers=1,
         threads=1,
-        args=["--timeout", "deadline=1s", "--timeout", "queue=5s"],
+        args=["--timeout", "deadline=2s", "--timeout", "queue=5s"],
     )
 
     try:
         assert server.get("/0?warm").status == 200
         server.mark_log()
-        assert server.get("/2?late").status == 504
+        assert server.get("/3?late").status == 504
+
+        # This one waits for a second, half of what its own deadline allows.
+
         assert server.get("/0?next").status == 200
         assert server.wait_for_log("ended next")
         log = server.log_since_mark()
