@@ -774,12 +774,23 @@ def test_probe_answers_over_the_run_directory(tmp_path: Path) -> None:
     serve = start(tmp_path, "--admin-listen", "off")
 
     try:
-        ready = subprocess.run(
-            [str(muructl), "probe", "ready", "--run-dir", str(serve.run_dir)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        # The port answers before the serve calls itself ready.
+
+        deadline = time.monotonic() + 15
+
+        while True:
+            ready = subprocess.run(
+                [str(muructl), "probe", "ready", "--run-dir", str(serve.run_dir)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+            if ready.returncode == 0 or time.monotonic() > deadline:
+                break
+
+            time.sleep(0.05)
+
         assert ready.returncode == 0, ready.stdout
         assert ready.stdout.strip() == "ok"
 
