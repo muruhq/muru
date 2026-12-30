@@ -12000,6 +12000,14 @@ impl Daemon {
                         .and_then(|own| own.limits.message())
                 };
 
+                // One a daemon of an earlier version recorded has none.
+
+                let group_queued = |group: &str| {
+                    spec.as_ref()
+                        .and_then(|spec| spec.groups.iter().find(|own| own.name == group))
+                        .map_or(0, |own| own.max_queued_requests)
+                };
+
                 // The rules were checked when the release was made, so
                 // one that fails here leaves the release none.
 
@@ -12034,6 +12042,11 @@ impl Daemon {
                     detour_paths: Vec::new(),
                     sticky: running.sticky_until.is_some(),
                     limits: spec.as_ref().and_then(|spec| spec.limits.message()),
+                    max_queued_requests: spec.as_ref().map_or(0, |spec| spec.max_queued_requests),
+                    max_queued_requests_app: self
+                        .store
+                        .app(name)
+                        .map_or(0, |app| app.settings.max_queued_requests()),
 
                     requests,
                     rewrite: spec
@@ -12085,6 +12098,7 @@ impl Daemon {
                         .iter()
                         .map(|group| pb::Group {
                             limits: group_limits(&group.name),
+                            max_queued_requests: group_queued(&group.name),
                             name: group.name.clone(),
                             paths: group.paths.clone(),
                             client_classes: group.client_classes.clone(),

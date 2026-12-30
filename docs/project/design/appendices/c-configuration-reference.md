@@ -125,6 +125,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | readiness, liveness (path, timeout, expect, required, interval, failures), checks | mount, release | none (built-in signals only) | 9.11 |
 | compression (enabled, encodings, min_size, types, level) | global, host, requests rule, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
 | max_connections, max_connections_per_client, keep_alive_timeout, keep_alive_timeout_proxy, max_requests_per_connection, `http2.*` | `[limits]`, a listener's `limits` | see 4.18 | 4.18 |
+| max_queued_requests (how many requests may wait for a worker at once; 0 for no limit) | `[limits]`, `[serve]`, `--max-queued-requests` (the whole edge); `[app.NAME.limits]` (the application); release, group (each worker group) | 2500, 500 for `[serve]`; none; none, the release's | 4.18 |
 | high_water, min_idle_timeout, overload_reserve, `websocket.*` | listener, mount | see 4.18 | 4.18 |
 | auth (app or upstream, path, timeout, copy_headers, cache) | route | none | 4.16 |
 | upstream (route target), fallback.upstream, traffic.split upstream:NAME | route | none | 4.13 |
@@ -160,7 +161,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | 499 | client_gone (the client left before the response; logged and counted, never sent) |
 | 500 | app_error, redirect_loop, sendfile_refused |
 | 502 | worker_crashed, worker_stalled, worker_unavailable, upstream_failed |
-| 503 | queue_full, no_workers, cold_start_timeout, release_failed, draining, maintenance, read_only, auth_unavailable, edge_overloaded, mount_not_loaded, upstream_starting, upstream_down |
+| 503 | queue_full, queue_too_slow, queue_timeout, no_workers, cold_start_timeout, release_failed, draining, maintenance, read_only, auth_unavailable, edge_overloaded, mount_not_loaded, upstream_starting, upstream_down |
 | 504 | deadline, soft_timeout, hard_timeout |
 | 507 | upload_spool_full |
 | 403, 405 | blocked (client class or rule), method_not_allowed |

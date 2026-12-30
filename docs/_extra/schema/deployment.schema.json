@@ -55,8 +55,8 @@
           "x-default": "the daemon's keep_releases, else every release is kept"
         },
         "limits": {
-          "$ref": "#/$defs/RequestCaps",
-          "description": "The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release."
+          "$ref": "#/$defs/AppLimits",
+          "description": "The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release. `max_queued_requests` is the application's own limit and not a cap."
         },
         "loop": {
           "$ref": "#/$defs/EventLoop",
@@ -203,6 +203,50 @@
           },
           "description": "The values of the application's named values on this node, by name, for every release of it, each in place of the one the project's `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. Over the daemon's own `[vars]`.",
           "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "AppLimits": {
+      "additionalProperties": false,
+      "description": "An application's `limits` table: the operator's caps on what it may ask for a request, and how many of its requests may wait for a worker.",
+      "properties": {
+        "body_idle_timeout": {
+          "description": "The longest a client may pause while sending a body.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "max_body_size": {
+          "description": "The largest request body, for example 100MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 100MB"
+        },
+        "max_queued_requests": {
+          "default": 0,
+          "description": "How many of the application's requests may wait for a worker at once, those of all its worker groups together: one more is answered 503. 0 for no limit but the edge's.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queue_timeout": {
+          "description": "The longest a request may wait for a worker.",
+          "type": "string",
+          "x-default": "the wider cap, else 30s"
+        },
+        "request_deadline": {
+          "description": "The longest a request may take to produce its response head.",
+          "type": "string",
+          "x-default": "the wider cap, else 10m"
+        },
+        "response_idle_timeout": {
+          "description": "The longest a worker may pause mid-response.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send, for example 64MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 64MB"
         }
       },
       "type": "object"
@@ -1091,6 +1135,13 @@
         "max_lifetime": {
           "description": "How long a worker of the group lives before it is replaced, for example 1h, with jitter.",
           "type": "string",
+          "x-default": "the release's"
+        },
+        "max_queued_requests": {
+          "description": "How many requests may wait for one of the group's workers at once, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer",
           "x-default": "the release's"
         },
         "max_requests": {
@@ -2246,6 +2297,13 @@
         "max_lifetime": {
           "description": "How long a worker lives before it is replaced, for example 1h, with jitter; off when absent.",
           "type": "string"
+        },
+        "max_queued_requests": {
+          "default": 0,
+          "description": "How many requests may wait for a worker at once, in each worker group, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         },
         "max_requests": {
           "description": "Requests a worker serves before it is replaced, with jitter; off when absent.",

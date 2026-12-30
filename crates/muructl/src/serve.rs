@@ -200,6 +200,11 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N")]
     max_connections_per_client: Option<String>,
 
+    /// Requests that may wait for a worker at once, 0 for no limit; one
+    /// more gets a 503 at once.
+    #[arg(long, value_name = "N")]
+    max_queued_requests: Option<String>,
+
     /// Requests served on one connection before it is closed.
     #[arg(long, value_name = "N")]
     max_requests_per_connection: Option<String>,
@@ -475,6 +480,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("memory", Kind::List),
     ("max_connections", Kind::Text),
     ("max_connections_per_client", Kind::Text),
+    ("max_queued_requests", Kind::Text),
     ("max_requests_per_connection", Kind::Text),
     ("static", Kind::List),
     ("no_compression", Kind::Flag),
@@ -732,6 +738,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         "max_connections_per_client",
         &args.max_connections_per_client,
     );
+    text("max_queued_requests", &args.max_queued_requests);
     text(
         "max_requests_per_connection",
         &args.max_requests_per_connection,
@@ -1915,6 +1922,7 @@ fn prepare(
         ("max_unavailable", "--max-unavailable"),
         ("max_connections", "--max-connections"),
         ("max_connections_per_client", "--max-connections-per-client"),
+        ("max_queued_requests", "--max-queued-requests"),
         (
             "max_requests_per_connection",
             "--max-requests-per-connection",
@@ -2034,6 +2042,7 @@ const NUMBER_KEYS: &[&str] = &[
     "min_ready",
     "max_connections",
     "max_connections_per_client",
+    "max_queued_requests",
     "max_requests_per_connection",
 ];
 

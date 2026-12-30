@@ -70,7 +70,7 @@ def test_a_place_is_kept_until_the_worker_is_done(server: support.Server) -> Non
 
     started = time.monotonic()
     refused = server.get("/0?refused", headers={"Accept": "application/json"})
-    assert refused.status == 503 and b"queue_full" in refused.body, refused.body
+    assert refused.status == 503 and b"queue_timeout" in refused.body, refused.body
     assert time.monotonic() - started >= 1.9
 
     # The place is free again once the first is done, on the same worker.

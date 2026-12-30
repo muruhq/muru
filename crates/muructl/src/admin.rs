@@ -5201,6 +5201,18 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
             header += &format!(" {:<6} {:<12}", "LOOP", "LOOP-OLDEST");
         }
 
+        // How long a request may wait, once the workers of a group are
+        // behind and it is less than the queue timeout.
+
+        let behind = list
+            .groups
+            .iter()
+            .any(|group| group.queue_wait_ms.is_some());
+
+        if behind {
+            header += " WAITS-AT-MOST";
+        }
+
         println!("{}", header.trim_end());
 
         for group in &list.groups {
@@ -5234,6 +5246,11 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
                     ("-".to_owned(), "-".to_owned())
                 };
                 line += &format!(" {busy:<6} {oldest:<12}");
+            }
+
+            if behind {
+                let wait = group.queue_wait_ms.map(muru_dashboard::inspect::age);
+                line += &format!(" {}", wait.as_deref().unwrap_or("-"));
             }
 
             println!("{}", line.trim_end());
@@ -5479,6 +5496,7 @@ pub async fn show_status(
 
         println!("run dir  {}", status.run_dir);
         println!("websockets {} open", status.websockets);
+        print!("{}", queue_line(status.max_queued_requests));
 
         if let Some(limits) = &status.limits {
             print_limits(limits);
@@ -5530,6 +5548,7 @@ pub async fn show_status(
     }
 
     println!("websockets {} open", status.websockets);
+    print!("{}", queue_line(status.max_queued_requests));
 
     if !status.no_host.is_empty() {
         println!(
@@ -5596,6 +5615,32 @@ fn tunnel_line(tunnel: &pb::TunnelStatus) -> String {
         url => format!(
             "{url} {} ({} quick tunnel, {reached})",
             tunnel.state, tunnel.provider
+        ),
+    }
+}
+
+/// How many requests may wait for a worker in the whole edge, as one
+/// line of `muructl status` (issue 1509). Nothing for an answer that does
+/// not say, as an instance of an earlier version's does not.
+fn queue_line(limit: Option<u64>) -> String {
+    match limit {
+        None => String::new(),
+        Some(0) => "queue    any number of requests may wait for a worker\n".to_owned(),
+        Some(limit) => format!(
+            "queue    at most {} may wait for a worker\n",
+            counted(limit, "request", "requests")
+        ),
+    }
+}
+
+/// How many requests may wait for a worker of a group, after its size;
+/// nothing for one with no limit of its own.
+fn queued_note(limit: u64) -> String {
+    match limit {
+        0 => String::new(),
+        limit => format!(
+            ", at most {} waiting",
+            counted(limit, "request", "requests")
         ),
     }
 }
@@ -9458,8 +9503,9 @@ pub struct AppSetArgs {
     /// Cap what the application may ask for a request, as KEY=VALUE:
     /// max_body_size and websocket_max_message_size as sizes, and queue_timeout, request_deadline,
     /// body_idle_timeout and response_idle_timeout as durations, for
-    /// example max_body_size=50MB. The cap bounds the releases that
-    /// serve, with no new release. Repeatable.
+    /// example max_body_size=50MB; or limit how many of its requests may
+    /// wait for a worker at once, as max_queued_requests=500. The limit
+    /// is on the releases that serve, with no new release. Repeatable.
     #[arg(long = "limit", value_name = "KEY=VALUE", value_parser = parse_limit_setting)]
     limits: Vec<(String, u64)>,
 
@@ -9583,8 +9629,9 @@ impl AppSetArgs {
 }
 
 /// Parse KEY=VALUE for --limit: a cap of an application's `limits`, a
-/// size in bytes for max_body_size and websocket_max_message_size and a
-/// duration in milliseconds for the timeouts.
+/// size in bytes for max_body_size and websocket_max_message_size, a
+/// duration in milliseconds for the timeouts and a count for
+/// max_queued_requests, where 0 is no limit.
 fn parse_limit_setting(text: &str) -> Result<(String, u64), String> {
     let keys = muru_controller::app_settings::LIMITS;
     let (key, value) = text
@@ -9598,6 +9645,11 @@ fn parse_limit_setting(text: &str) -> Result<(String, u64), String> {
 
     let number = if key == "max_body_size" || key == "websocket_max_message_size" {
         muru_config::parse_size(value)?
+    } else if key == "max_queued_requests" {
+        let count = value
+            .parse()
+            .map_err(|_| format!("{key} is a number of requests, not {value:?}"))?;
+        return Ok((key.to_owned(), count));
     } else {
         muru_config::parse_duration(value)?.as_millis() as u64
     };
@@ -9829,11 +9881,11 @@ fn report_app_settings(app: &str, settings: &pb::AppSettings, json: bool) -> any
          no running release changes"
     );
 
-    // Section 4.6: its limits are caps, which hold for every release
-    // of it from the next snapshot.
+    // Sections 4.6 and 4.18: its limits hold for every release of it from
+    // the next snapshot.
 
     if !settings.limits.is_empty() {
-        println!("muru: {app}'s limits cap what its releases ask, those serving now included");
+        println!("muru: {app}'s limits hold for every release of it, those serving now included");
     }
 
     for warning in &settings.warnings {
@@ -12247,7 +12299,8 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
             release.concurrency,
             release.sync_threads,
             &release.r#loop,
-        ) + &initial_note(release.initial_processes),
+        ) + &initial_note(release.initial_processes)
+            + &queued_note(release.max_queued_requests),
     ));
 
     for group in &release.groups {
@@ -12278,7 +12331,8 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
                     group.concurrency,
                     group.sync_threads,
                     &group.r#loop,
-                ) + &initial_note(group.initial_processes),
+                ) + &initial_note(group.initial_processes)
+                    + &queued_note(group.max_queued_requests),
                 if group.optional { ", optional" } else { "" }
             ) + &if (group.max_surge, group.max_unavailable)
                 == (release.max_surge, release.max_unavailable)

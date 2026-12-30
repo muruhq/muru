@@ -688,6 +688,13 @@
           "type": "string",
           "x-default": "the release's"
         },
+        "max_queued_requests": {
+          "description": "How many requests may wait for one of the group's workers at once, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "the release's"
+        },
         "max_requests": {
           "description": "Requests a worker of the group serves before it is replaced, with jitter.",
           "format": "uint64",
@@ -2101,6 +2108,13 @@
           "description": "How long a worker lives before it is replaced.",
           "type": "string"
         },
+        "max_queued_requests": {
+          "default": 500,
+          "description": "Requests that may wait for a worker at once; one more is answered 503. 0 for no limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_requests": {
           "description": "Requests a worker serves before it is replaced.",
           "format": "uint64",
@@ -2849,6 +2863,13 @@
     "max_lifetime": {
       "description": "How long a worker lives before it is replaced.",
       "type": "string"
+    },
+    "max_queued_requests": {
+      "default": 0,
+      "description": "How many requests may wait for a worker at once, in each worker group, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's.",
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
     },
     "max_requests": {
       "description": "Requests a worker serves before it is replaced.",

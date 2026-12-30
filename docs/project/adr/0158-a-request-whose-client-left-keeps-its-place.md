@@ -83,8 +83,9 @@ with nginx.
   the load as it is.
 
 - Bad: an application that takes far longer than its clients wait has fewer
-  places free than it seemed to, and answers 503 `queue_full` where it used
-  to take a request and be late with it. The work was the same.
+  places free than it seemed to, and answers 503 once the queue timeout has
+  passed where it used to take a request and be late with it. The work was
+  the same.
 
 - Bad: an ASGI application that takes no notice of `http.disconnect` in an
   endless response keeps its place until its worker is replaced. It did
@@ -95,5 +96,5 @@ with nginx.
 - [Section 5.5](../design/05-worker-protocol.md) and
   [section 11.2](../design/11-observability.md) of the specification.
 
-- Issues 1510, 1511 and 1512. A limit on how many requests may wait is issue
-  1509.
+- Issues 1510, 1511 and 1512. A limit on how many requests may wait is
+  [ADR 0159](0159-a-limit-on-the-requests-that-wait-for-a-worker.md).

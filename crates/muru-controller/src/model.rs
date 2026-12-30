@@ -462,6 +462,10 @@ pub struct GroupSpec {
     pub event_loop: muru_config::EventLoop,
     /// Requests an ASGI worker's event loop takes at once.
     pub concurrency: u32,
+    /// How many requests may wait for one of its workers at once
+    /// (section 4.18); 0 for no limit.
+    #[serde(default)]
+    pub max_queued_requests: u64,
     /// How the group is scaled (sections 7.2 and 7.4).
     #[serde(default)]
     pub scaling: ScalingSpec,
@@ -628,6 +632,10 @@ pub struct ReleaseSpec {
     pub event_loop: muru_config::EventLoop,
     /// Requests an ASGI worker's loop takes at once.
     pub concurrency: u32,
+    /// How many requests may wait for a worker of the default group at
+    /// once (section 4.18); 0 for no limit.
+    #[serde(default)]
+    pub max_queued_requests: u64,
     /// The preload mode.
     pub preload: Preload,
     /// The hooks module, if any.

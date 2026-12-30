@@ -147,6 +147,13 @@ timeouts, `request_deadline`, `body_idle_timeout` and
 [timeouts](timeouts.md#what-the-application-asks) describes, and a group that
 sets one is refused.
 
+The time is [shorter while the group's workers are
+behind](timeouts.md#when-the-workers-are-behind), whatever the other groups'
+are. `max_queued_requests` is [how many requests may
+wait](timeouts.md#how-many-requests-may-wait) for one of the group's
+workers at once, the release's when absent. A slow group with a low limit
+refuses early, while the other groups go on queueing.
+
 A group's `start_timeout` is how long each of its workers may take from
 its fork to being ready, and a release's start waits for the longest of
 its own and those of its groups that are not optional, as

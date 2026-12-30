@@ -116,6 +116,10 @@ shop@r7              default      3       1.2s           8/8      1m02s         
 shop@r7              reports      0       -              2/4      4.1s           -      -
 ```
 
+A column `WAITS-AT-MOST` follows while the workers of a group are [so far
+behind](timeouts.md#when-the-workers-are-behind) that a request may wait for
+less than its queue timeout, with how long it may.
+
 `--list` lists them, the oldest first, with `--limit` (100) on how many:
 
 ```console

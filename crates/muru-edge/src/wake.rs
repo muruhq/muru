@@ -78,7 +78,7 @@ impl Wakes {
     }
 
     /// Tell the daemon a group is wanted, at most once a notice interval.
-    fn tell(&self, key: &Key) {
+    pub(crate) fn tell(&self, key: &Key) {
         let now = Instant::now();
         let mut told = self.told.lock().expect("wakes poisoned");
 

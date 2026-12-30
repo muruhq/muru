@@ -86,7 +86,8 @@ pub struct AppSettings {
     pub services: BTreeMap<String, muru_config::ServiceOverride>,
     /// The operator's caps on what the application may ask for a
     /// request (section 4.6, ADR 0110), by the key of a `limits` table:
-    /// `max_body_size` in bytes and the four timeouts in milliseconds.
+    /// `max_body_size` in bytes and the four timeouts in milliseconds;
+    /// and how many of its requests may wait for a worker.
     /// Unlike the rest these are no release's settings: they bound the
     /// releases that serve, from the next snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -117,14 +118,19 @@ pub struct AppSettings {
 }
 
 /// The keys of an application's `limits`, in the order they are shown.
-pub const LIMITS: [&str; 6] = [
+pub const LIMITS: [&str; 7] = [
     "max_body_size",
     "queue_timeout",
     "request_deadline",
     "body_idle_timeout",
     "response_idle_timeout",
     "websocket_max_message_size",
+    MAX_QUEUED,
 ];
+
+/// The key of `limits` that is no cap on a request: how many of the
+/// application's may wait for a worker (section 4.18).
+const MAX_QUEUED: &str = "max_queued_requests";
 
 /// The host timeouts an application sets, by their key in a `timeouts`
 /// table, in the order they are shown.
@@ -303,8 +309,18 @@ impl AppSettings {
         }
     }
 
-    /// A cap as a table writes it: a size, or a duration.
+    /// How many of the application's requests may wait for a worker; 0
+    /// for no limit.
+    pub fn max_queued_requests(&self) -> u64 {
+        self.limits.get(MAX_QUEUED).copied().unwrap_or(0)
+    }
+
+    /// A limit as a table writes it: a size, a count, or a duration.
     fn limit_text(key: &str, value: u64) -> String {
+        if key == MAX_QUEUED {
+            return value.to_string();
+        }
+
         if key == "max_body_size" || key == "websocket_max_message_size" {
             muru_config::format_size(value)
         } else {
@@ -484,7 +500,8 @@ impl AppSettings {
             request_filters: table.request_filter.clone(),
             secrets: table.secrets.clone(),
             limits: {
-                let caps = muru_config::check_request_caps(table.limits.as_ref())?;
+                let own = table.limits.as_ref().map(muru_config::AppLimits::caps);
+                let caps = muru_config::check_request_caps(own.as_ref())?;
                 let ms = |value: Option<Duration>| value.map(|value| value.as_millis() as u64);
 
                 LIMITS
@@ -496,6 +513,10 @@ impl AppSettings {
                         ms(caps.body_idle_timeout),
                         ms(caps.response_idle_timeout),
                         caps.websocket_max_message_size,
+                        table
+                            .limits
+                            .as_ref()
+                            .and_then(|limits| limits.max_queued_requests),
                     ])
                     .filter_map(|(key, value)| Some(((*key).to_owned(), value?)))
                     .collect()
@@ -556,13 +577,14 @@ impl AppSettings {
                 .map(|value| Self::limit_text(key, *value))
         };
 
-        table.limits = (!self.limits.is_empty()).then(|| muru_config::RequestCaps {
+        table.limits = (!self.limits.is_empty()).then(|| muru_config::AppLimits {
             max_body_size: limit("max_body_size"),
             queue_timeout: limit("queue_timeout"),
             request_deadline: limit("request_deadline"),
             body_idle_timeout: limit("body_idle_timeout"),
             response_idle_timeout: limit("response_idle_timeout"),
             websocket_max_message_size: limit("websocket_max_message_size"),
+            max_queued_requests: self.limits.get(MAX_QUEUED).copied(),
         });
     }
 
@@ -603,12 +625,12 @@ impl AppSettings {
         for (key, value) in &self.limits {
             if !LIMITS.contains(&key.as_str()) {
                 return Err(format!(
-                    "limits.{key} is not a cap: the limits are {}",
+                    "limits.{key} is not a limit: the limits are {}",
                     LIMITS.join(", ")
                 ));
             }
 
-            if *value == 0 {
+            if *value == 0 && key != MAX_QUEUED {
                 return Err(format!("limits.{key} must be more than 0"));
             }
         }

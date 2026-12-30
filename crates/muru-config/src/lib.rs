@@ -1004,6 +1004,12 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub concurrency: Option<usize>,
+    /// How many requests may wait for one of the group's workers at once
+    /// (section 4.18), which the edge enforces: one more is answered 503.
+    /// 0 for no limit but the application's and the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub max_queued_requests: Option<usize>,
     /// How long a thread computing in Python keeps the GIL once another
     /// waits for it, for example 2ms, as `sys.setswitchinterval` takes
     /// it (section 6.4). A value the application's own code sets holds
@@ -1776,6 +1782,12 @@ pub struct Release {
     /// (section 4.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<Timeouts>,
+    /// How many requests may wait for a worker at once, in each worker
+    /// group (section 4.18), which the edge enforces: one more is answered
+    /// 503. 0 for no limit but the application's and the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 0))]
+    pub max_queued_requests: Option<usize>,
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3816,6 +3828,11 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 256))]
     pub max_connections_per_client: Option<usize>,
+    /// Requests that may wait for a worker at once, every application's
+    /// together (section 4.18): one more is answered 503. 0 for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 2500))]
+    pub max_queued_requests: Option<usize>,
     /// Idle time before a keep-alive connection is closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "20s"))]
@@ -4538,6 +4555,59 @@ impl RequestCaps {
         .into_iter()
         .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
         .collect()
+    }
+}
+
+/// An application's `limits` table: the operator's caps on what it may
+/// ask for a request (section 4.6), and how many of its requests may wait
+/// for a worker (section 4.18).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppLimits {
+    /// The largest request body, for example 100MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 100MB"))]
+    pub max_body_size: Option<String>,
+    /// The longest a request may wait for a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 30s"))]
+    pub queue_timeout: Option<String>,
+    /// The longest a request may take to produce its response head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 10m"))]
+    pub request_deadline: Option<String>,
+    /// The longest a client may pause while sending a body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub body_idle_timeout: Option<String>,
+    /// The longest a worker may pause mid-response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub response_idle_timeout: Option<String>,
+    /// The largest WebSocket message a client may send, for example
+    /// 64MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 64MB"))]
+    pub websocket_max_message_size: Option<String>,
+    /// How many of the application's requests may wait for a worker at
+    /// once, those of all its worker groups together (section 4.18): one
+    /// more is answered 503. 0 for no limit but the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 0))]
+    pub max_queued_requests: Option<u64>,
+}
+
+impl AppLimits {
+    /// The caps on what the application may ask for a request.
+    pub fn caps(&self) -> RequestCaps {
+        RequestCaps {
+            max_body_size: self.max_body_size.clone(),
+            queue_timeout: self.queue_timeout.clone(),
+            request_deadline: self.request_deadline.clone(),
+            body_idle_timeout: self.body_idle_timeout.clone(),
+            response_idle_timeout: self.response_idle_timeout.clone(),
+            websocket_max_message_size: self.websocket_max_message_size.clone(),
+        }
     }
 }
 
@@ -8119,7 +8189,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
     }
 
     let timeouts = table.timeouts.as_ref();
-    let worker_keys: [(&str, bool); 30] = [
+    let worker_keys: [(&str, bool); 31] = [
         ("entrypoint", !table.entrypoint.is_empty()),
         ("interface", table.interface.is_some()),
         ("handoff", table.handoff.is_some()),
@@ -8131,6 +8201,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         ("sync_threads", table.sync_threads.is_some()),
         ("loop", table.event_loop.is_some()),
         ("concurrency", table.concurrency.is_some()),
+        ("max_queued_requests", table.max_queued_requests.is_some()),
         ("switch_interval", table.switch_interval.is_some()),
         ("scaling", table.scaling.is_some()),
         ("preload", table.preload.is_some()),
@@ -8649,9 +8720,10 @@ pub struct App {
     /// caps on what its releases ask, in place of its virtual host's
     /// `limits` and within the daemon's `[limits]`. A route's own are
     /// used in their place. They apply to the releases that serve, with
-    /// no new release.
+    /// no new release. `max_queued_requests` is the application's own
+    /// limit and not a cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<RequestCaps>,
+    pub limits: Option<AppLimits>,
     /// Which of the application's requests the access log writes: those
     /// that match one of these request filters, in place of its virtual
     /// host's and the `[logs]` table's. A `path:` entry is compared with
@@ -10668,6 +10740,11 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 256))]
     pub max_connections_per_client: Option<u64>,
+    /// Requests that may wait for a worker at once; one more is answered
+    /// 503. 0 for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 500))]
+    pub max_queued_requests: Option<u64>,
     /// Requests one connection may carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0))]
@@ -11024,6 +11101,12 @@ pub struct ToolMuru {
     /// (section 4.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<Timeouts>,
+    /// How many requests may wait for a worker at once, in each worker
+    /// group (section 4.18), which the edge enforces: one more is answered
+    /// 503. 0 for no limit but the application's and the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 0))]
+    pub max_queued_requests: Option<usize>,
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]

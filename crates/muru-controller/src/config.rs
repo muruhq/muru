@@ -5276,6 +5276,7 @@ fn resolve_settings(
         .map_err(|error| format!("loop: {error}"))?
         .or(table.event_loop)
         .unwrap_or_default();
+    let max_queued_requests = table.max_queued_requests.unwrap_or(0) as u64;
     let concurrency = request
         .concurrency
         .or(table.concurrency.map(|value| value as u32))
@@ -5391,6 +5392,9 @@ fn resolve_settings(
                 .map_or(sync_threads, |value| value as u32),
             event_loop: group.event_loop.unwrap_or(event_loop),
             concurrency: group.concurrency.map_or(concurrency, |value| value as u32),
+            max_queued_requests: group
+                .max_queued_requests
+                .map_or(max_queued_requests, |value| value as u64),
             switch_interval_us,
             scaling: group_scaling,
             timeouts: group_timeouts,
@@ -5900,6 +5904,7 @@ fn resolve_settings(
         sync_threads,
         event_loop,
         concurrency,
+        max_queued_requests,
         preload: match request.preload.as_str() {
             "" => table.preload.unwrap_or(muru_config::Preload::Auto),
             given => given
@@ -6603,6 +6608,10 @@ fn resolve_layers(
             ),
         ),
         (
+            "max_queued_requests",
+            layer(false, table.max_queued_requests.is_some(), declared),
+        ),
+        (
             "max_requests",
             layer(
                 request.max_requests.is_some(),
@@ -6787,6 +6796,15 @@ fn resolve_layers(
     )
 }
 
+/// How many requests may wait for a worker, as a sentence has it.
+fn describe_queued(count: u64) -> String {
+    if count == 0 {
+        "no limit".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
 /// Section 3.3: a release's settings as `deployment show --effective`
 /// shows them beside their layers, by key.
 pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
@@ -6806,6 +6824,10 @@ pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
         ("sync_threads", spec.sync_threads.to_string()),
         ("loop", spec.event_loop.to_string()),
         ("concurrency", spec.concurrency.to_string()),
+        (
+            "max_queued_requests",
+            describe_queued(spec.max_queued_requests),
+        ),
         (
             "switch_interval",
             describe_switch_interval(spec.switch_interval_us),
@@ -7590,6 +7612,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             ..muru_config::Timeouts::default()
         }),
         max_body_size: None,
+        max_queued_requests: None,
         websocket_max_message_size: None,
         memory: match memory_given {
             true => Some(muru_config::Memory {
@@ -7742,6 +7765,7 @@ fn resolve_http_spec(
         sync_threads: 0,
         event_loop: muru_config::EventLoop::default(),
         concurrency: 0,
+        max_queued_requests: 0,
         preload: muru_config::Preload::Auto,
         hooks: None,
         preload_modules: Vec::new(),
@@ -8590,6 +8614,8 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         sync_threads: Some(spec.sync_threads as usize),
         event_loop: Some(spec.event_loop),
         concurrency: Some(spec.concurrency as usize),
+        max_queued_requests: (spec.max_queued_requests > 0)
+            .then_some(spec.max_queued_requests as usize),
         scaling: scaling_table(&spec.scaling),
         preload: Some(spec.preload),
         hooks: spec.hooks.clone(),
@@ -8620,6 +8646,9 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                         sync_threads: Some(group.sync_threads as usize),
                         event_loop: Some(group.event_loop),
                         concurrency: Some(group.concurrency as usize),
+                        max_queued_requests: (group.max_queued_requests
+                            != spec.max_queued_requests)
+                            .then_some(group.max_queued_requests as usize),
                         scaling: scaling_table(&group.scaling),
                         timeouts: with_served(group.timeouts.table(), &group.limits),
                         memory: group.memory.as_ref().map(crate::model::MemoryPolicy::table),
@@ -8992,6 +9021,7 @@ fn group_differences(declared: &GroupSpec, recorded: &GroupSpec) -> Vec<String> 
         sync_threads,
         event_loop,
         concurrency,
+        max_queued_requests,
         scaling,
         timeouts,
         limits,
@@ -9053,6 +9083,12 @@ fn group_differences(declared: &GroupSpec, recorded: &GroupSpec) -> Vec<String> 
         concurrency,
         &recorded.concurrency,
         u32::to_string,
+    );
+    found.compare(
+        "max_queued_requests",
+        max_queued_requests,
+        &recorded.max_queued_requests,
+        |count| describe_queued(*count),
     );
     found.compare_scaling(
         (scaling, *processes),
@@ -9319,6 +9355,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         "concurrency",
         declared.concurrency.to_string(),
         recorded.concurrency.to_string(),
+    );
+    compare(
+        "max_queued_requests",
+        describe_queued(declared.max_queued_requests),
+        describe_queued(recorded.max_queued_requests),
     );
     compare(
         "preload",

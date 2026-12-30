@@ -61,9 +61,17 @@ cannot serve. Look for whether they queue without limit, whether a
 request that has waited too long is answered or left to hang, and
 whether the server recovers as soon as the load falls.
 
-Muru answers a request 503 when it has waited for a worker longer than
-its [queue timeout](../howto/timeouts.md), and counts those answers in the
-[metrics](../howto/metrics.md).
+Muru answers a request 503 when it has waited for its [queue
+timeout](../howto/timeouts.md), and at once when it would not be reached in
+that time. [While the workers are
+behind](../howto/timeouts.md#when-the-workers-are-behind) it may wait for a
+fifth of it. At most [2,500 requests
+wait](../howto/timeouts.md#how-many-requests-may-wait) for a worker, or
+500 under `muructl serve`, unless set otherwise, and one more is answered
+503 too. The [metrics](../howto/metrics.md) count each. A benchmark that
+sends more than the workers can serve so measures the refusals as well: a
+response time that includes them says little, since a refusal takes less
+than a millisecond.
 
 ### Slow clients and large bodies
 

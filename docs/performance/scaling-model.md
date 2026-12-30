@@ -64,9 +64,10 @@ for one, which the model allows for.
 
 The edge's memory depends on how many connections are open and how many
 requests it holds, running or waiting, and not on requests a second. Up to the
-peak it holds only those that are running. Past the peak the rest wait in the
-edge and add to its memory until they are served or reach their [queue
-timeout](../howto/timeouts.md). The calculator leaves that out.
+peak it holds only those that are running. Past the peak others wait in the
+edge and add to its memory, up to [a limit on how many may
+wait](../howto/timeouts.md#how-many-requests-may-wait). The calculator leaves
+that out.
 
 ## Where a request's time goes
 

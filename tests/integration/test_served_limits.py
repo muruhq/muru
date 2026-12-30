@@ -183,7 +183,7 @@ limits = {{ max_body_size = "1MB" }}
     # release, and holds for the release that is serving.
 
     said = daemon.muructl("app", "set", "echo", "--limit", "max_body_size=1KB").stdout
-    assert "echo's limits cap what its releases ask, those serving now included" in said, said
+    assert "echo's limits hold for every release of it, those serving now included" in said, said
     wait_until(lambda: body_limit(daemon, site) == 1024, "the application's cap")
     shown = daemon.muructl("release", "show", "echo@r1").stdout
     assert (

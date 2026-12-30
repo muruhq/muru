@@ -12,7 +12,7 @@ from pathlib import Path
 from support import server as support
 
 
-def test_queue_timeout_answers_503_queue_full() -> None:
+def test_queue_timeout_answers_503() -> None:
     server = support.start(
         "plain_wsgi:application", workers=1, threads=1, args=["--timeout", "queue=1s"]
     )
@@ -32,7 +32,7 @@ def test_queue_timeout_answers_503_queue_full() -> None:
             assert slow.result().body == b"slept"
 
         assert queued.status == 503
-        assert json.loads(queued.body)["reason"] == "queue_full"
+        assert json.loads(queued.body)["reason"] == "queue_timeout"
         assert queued.header("Retry-After") == "1"
         assert 0.8 < waited < 2.5
 
@@ -43,7 +43,7 @@ def test_queue_timeout_answers_503_queue_full() -> None:
         line = next(
             line for line in server.log_since_mark().splitlines() if f"id={request_id}" in line
         )
-        queue = re.search(r" queue=([0-9.]+)s reason=queue_full ", line)
+        queue = re.search(r" queue=([0-9.]+)s reason=queue_timeout ", line)
         assert queue, line
         assert 0.8 < float(queue[1]) < 2.5
         assert server.get("/").status == 200

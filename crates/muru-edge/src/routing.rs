@@ -305,6 +305,8 @@ pub struct GroupSockets {
     /// How long a request may wait for one of the group's workers
     /// (section 4.6), over its release's; the release's when none.
     pub queue_timeout: Option<std::time::Duration>,
+    /// How many requests may wait for one of them at once; 0 for no limit.
+    pub max_queued_requests: usize,
 }
 
 /// A named mount of a release, as a snapshot or a development run names it.
@@ -1058,6 +1060,8 @@ impl AppPools {
         let mut connected = Vec::new();
 
         for group in groups {
+            crate::queue::group_room(app, release, &group.name)
+                .set_limit(group.max_queued_requests);
             let pool = Arc::new(
                 LinkPool::connect_counted(&group.sockets, kept, counted(&group.name)).await?,
             );
@@ -1551,6 +1555,15 @@ impl AppPools {
         (&self.app, &self.release)
     }
 
+    /// Issue 1509: the same pools, with how many requests may wait for a
+    /// worker of the default group, and of all the application's groups
+    /// together; 0 for no limit.
+    pub fn with_queue_limits(self, default: usize, app: usize) -> Self {
+        crate::queue::group_room(&self.app, &self.release, DEFAULT_GROUP).set_limit(default);
+        crate::queue::app_room(&self.app).set_limit(app);
+        self
+    }
+
     /// Section 7.4: the same pools, with each named group that has no
     /// workers waiting to be woken instead of refusing requests.
     pub fn with_waking(mut self, groups: &[String]) -> Self {
@@ -1974,6 +1987,10 @@ impl Routing {
             .with_maintenance(maintenance)
             .with_limits(crate::RequestLimits::from_message(app.limits.as_ref()))
             .with_cap(crate::RequestLimits::from_message(app.cap.as_ref()))
+            .with_queue_limits(
+                usize::try_from(app.max_queued_requests).unwrap_or(usize::MAX),
+                usize::try_from(app.max_queued_requests_app).unwrap_or(usize::MAX),
+            )
             .with_waking(&app.waking_groups)
             .with_grpc_web(&app.grpc_web_origins)
             .with_sticky(app.sticky)
@@ -3353,6 +3370,7 @@ fn groups_of(app: &pb::AppWorkers) -> Vec<GroupSockets> {
             methods: group.methods.clone(),
             sockets: paths(&group.sockets),
             queue_timeout: crate::RequestLimits::from_message(group.limits.as_ref()).queue_timeout,
+            max_queued_requests: usize::try_from(group.max_queued_requests).unwrap_or(usize::MAX),
         })
         .collect()
 }

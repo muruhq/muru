@@ -46,6 +46,9 @@ pub struct Signals {
     pub loop_held_open: bool,
     /// Requests waiting at the edge for a slot in the group.
     pub queue_depth: f64,
+    /// Requests the edge has refused so far because as many waited as
+    /// may (section 4.18).
+    pub refused: f64,
     /// Workers the edge routes to.
     pub ready: u32,
     /// Slots each worker offers when none is routed to yet: its threads,
@@ -167,6 +170,10 @@ impl Signals {
                 }
                 ("muru_queue_depth", _) => {
                     signals.queue_depth += sample.value;
+                    continue;
+                }
+                ("muru_queue_refused_total", _) => {
+                    signals.refused += sample.value;
                     continue;
                 }
                 ("muru_request_duration_seconds_bucket", Some("queue")) => {
@@ -1165,7 +1172,15 @@ impl Scaler {
     }
 
     /// Take one observation and decide; none means hold.
-    pub fn observe(&mut self, now: Instant, signals: Signals) -> Option<Decision> {
+    pub fn observe(&mut self, now: Instant, mut signals: Signals) -> Option<Decision> {
+        // Issue 1509: a request refused since the last observation wanted
+        // a worker as one that waits does, though none may wait now, as
+        // when those of another application have every place in the edge.
+
+        if self.sampled && signals.refused > self.signals.refused {
+            signals.queue_depth = signals.queue_depth.max(1.0);
+        }
+
         self.note_queue(now, &signals);
         self.signals = signals;
         self.sampled = true;
@@ -2415,6 +2430,42 @@ mod tests {
 
         group.run(MINUTE, MINUTE * 20, |_| 0.0);
         assert_eq!(group.scaler.desired(), 1, "{:?}", group.log);
+    }
+
+    #[test]
+    fn a_refused_request_is_wanted_capacity_as_one_that_waits_is() {
+        // Issue 1509: another application's requests have every place in
+        // the edge's queue, so this one's are refused as they come and
+        // none of them waits.
+
+        let start = Instant::now();
+        let first_step = |refused_a_second: f64| {
+            let mut scaler = Scaler::new(spare(), 1);
+
+            (0..30)
+                .find_map(|second| {
+                    scaler.observe(
+                        start + SECOND * second,
+                        Signals {
+                            busy: 1.0,
+                            total: 1.0,
+                            ready: 1,
+                            slots_per_worker: 1.0,
+                            refused: 100.0 + refused_a_second * f64::from(second),
+                            ..Signals::default()
+                        },
+                    )
+                })
+                .map(|decision| match decision {
+                    Decision::ScaleOut { to, .. } => to,
+                    _ => panic!("the group did not grow"),
+                })
+        };
+
+        // Those refused before the daemon looked say nothing of now.
+
+        assert_eq!(first_step(0.0), Some(2));
+        assert_eq!(first_step(5.0), Some(3));
     }
 
     #[test]

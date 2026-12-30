@@ -54,6 +54,7 @@ pub mod panels;
 pub mod paths;
 pub mod preview;
 pub mod proxy;
+pub mod queue;
 pub mod ratelimit;
 pub mod reading;
 pub mod recorder;
@@ -108,6 +109,9 @@ pub struct Config {
     /// What the release asks for a request of its own (section 4.6):
     /// its table's `max_body_size` and request timeouts.
     pub asked: RequestLimits,
+    /// How many requests may wait for a worker of the default group at
+    /// once (issue 1509); 0 for no limit but the edge's.
+    pub max_queued_requests: usize,
     /// The default mount honors X-Accel-Redirect (section 4.10).
     pub accel_redirect: bool,
     /// The default mount treats a 200 with a local Location and no body
@@ -306,8 +310,11 @@ pub struct Limits {
     pub max_headers: usize,
     /// How long a client may take to send a complete request head.
     pub header_read_timeout: Duration,
-    /// How long a request may wait for a worker, else 503 queue_full.
+    /// How long a request may wait for a worker, else 503 queue_timeout.
     pub queue_timeout: Duration,
+    /// How many requests may wait for a worker at once, else 503
+    /// queue_full (issue 1509); 0 for no limit.
+    pub max_queued_requests: usize,
     /// How long a request may take to produce its response head, else 504.
     pub request_deadline: Duration,
     /// How long a client may pause while sending a streamed body before the
@@ -358,6 +365,7 @@ impl Default for Limits {
             max_headers: 100,
             header_read_timeout: Duration::from_secs(30),
             queue_timeout: defaults.queue_timeout,
+            max_queued_requests: queue::MAX_QUEUED_REQUESTS,
             request_deadline: defaults.request_deadline,
             body_idle_timeout: defaults.body_idle_timeout,
             response_idle_timeout: defaults.response_idle_timeout,
@@ -452,6 +460,7 @@ impl Limits {
             keep_alive_timeout: millis(message.keep_alive_timeout_ms),
             keep_alive_timeout_proxy: millis(message.keep_alive_timeout_proxy_ms),
             max_requests_per_connection: message.max_requests_per_connection,
+            max_queued_requests: usize::try_from(message.max_queued_requests).unwrap_or(usize::MAX),
             http2_max_concurrent_streams: message.http2_max_concurrent_streams,
             spool_quota: message.spool_quota,
             ..defaults
@@ -483,6 +492,7 @@ impl Limits {
             keep_alive_timeout_ms: millis(self.keep_alive_timeout),
             keep_alive_timeout_proxy_ms: millis(self.keep_alive_timeout_proxy),
             max_requests_per_connection: self.max_requests_per_connection,
+            max_queued_requests: self.max_queued_requests as u64,
             http2_max_concurrent_streams: self.http2_max_concurrent_streams,
             spool_quota: self.spool_quota,
             websocket_max_message_size: self.caps.websocket_max_message_size,
@@ -1053,8 +1063,9 @@ impl LimitsControl {
     }
 
     /// Put new limits in force: connections accepted from now on take
-    /// them, the listeners' connection limits and the spool's quota
-    /// change at once, and connections already open keep what they had.
+    /// them, the listeners' connection limits, the limit on the requests
+    /// that wait for a worker and the spool's quota change at once, and
+    /// connections already open keep what they had.
     ///
     /// A listener named in `listeners` has its own laid over the node's
     /// (section 4.18); the others have the node's.
@@ -1087,6 +1098,7 @@ impl LimitsControl {
             spool.set_quota((limits.spool_quota > 0).then_some(limits.spool_quota));
         }
 
+        queue::edge().set_limit(limits.max_queued_requests);
         *shared.limits.write().expect("limits poisoned") = Arc::new(limits);
     }
 }
@@ -1323,6 +1335,8 @@ impl Edge {
             });
         }
 
+        queue::edge().set_limit(config.limits.max_queued_requests);
+
         let pools = Arc::new(Pools {
             current: RwLock::new(Arc::new(
                 routing::Routing::single(
@@ -1343,6 +1357,7 @@ impl Edge {
                     .with_grpc_web(&config.grpc_web_origins)
                     .with_static_dirs(config.static_dirs.clone())
                     .with_limits(config.asked)
+                    .with_queue_limits(config.max_queued_requests, 0)
                     .with_requests(&config.requests)
                     .map_err(anyhow::Error::msg)?
                     .with_rewrite(&config.rewrite)
@@ -3688,6 +3703,8 @@ fn capacity_failure(reason: &str) -> bool {
         reason,
         "no_workers"
             | "queue_full"
+            | "queue_too_slow"
+            | "queue_timeout"
             | "cold_start_timeout"
             | "upstream_starting"
             | "upstream_down"
@@ -4470,6 +4487,7 @@ mod tests {
             rewrite: Vec::new(),
             client_classes: Default::default(),
             asked: RequestLimits::default(),
+            max_queued_requests: 0,
             accel_redirect: false,
             cgi_local_redirect: false,
             grpc_web_origins: Vec::new(),

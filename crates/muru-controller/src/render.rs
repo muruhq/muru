@@ -502,6 +502,12 @@ fn workers(
             table.concurrency,
             Some(config::DEFAULT_CONCURRENCY as usize),
         ),
+        max_queued_requests: writer.one(
+            "max_queued_requests",
+            None,
+            table.max_queued_requests,
+            Some(0),
+        ),
         scaling: table.scaling,
         preload: writer.one(
             "preload",

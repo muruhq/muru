@@ -635,6 +635,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         sockets: Vec::new(),
         groups: Vec::new(),
         asked: muru_edge::RequestLimits::default(),
+        max_queued_requests: 0,
         mounts: Vec::new(),
         static_dirs: Vec::new(),
         requests: Vec::new(),
@@ -850,6 +851,11 @@ struct RunArgs {
     /// no limit).
     #[arg(long, value_name = "N")]
     max_connections_per_client: Option<usize>,
+
+    /// Requests that may wait for a worker at once (default 2500; 0 for
+    /// no limit); beyond it they get a 503 at once.
+    #[arg(long, value_name = "N")]
+    max_queued_requests: Option<usize>,
 
     /// Requests served on one connection before it is closed (default 0,
     /// no limit).
@@ -2807,8 +2813,13 @@ pub(crate) fn lowered_requests(args: &RunArgs, resolved: &Resolved, serve: bool)
 /// `[run.limits]` on what the application may ask, and the values of
 /// the limits that are the operator's alone. What the project asks goes
 /// to the edge with its release.
-fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
-    let defaults = muru_edge::Limits::default();
+fn limits(args: &RunArgs, resolved: &Resolved, serve: bool) -> muru_edge::Limits {
+    let mut defaults = muru_edge::Limits::default();
+
+    if serve {
+        defaults.max_queued_requests = muru_edge::queue::MAX_QUEUED_REQUESTS_SERVED;
+    }
+
     let (caps, _) = request_caps(args, resolved);
     let mut limits = muru_edge::Limits {
         caps_are_options: true,
@@ -2816,6 +2827,9 @@ fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
         max_connections_per_client: args
             .max_connections_per_client
             .unwrap_or(defaults.max_connections_per_client),
+        max_queued_requests: args
+            .max_queued_requests
+            .unwrap_or(defaults.max_queued_requests),
         max_requests_per_connection: args
             .max_requests_per_connection
             .unwrap_or(defaults.max_requests_per_connection),
@@ -3152,6 +3166,9 @@ struct Resolved {
     /// The event loop ASGI and gRPC applications run on (section 6.6).
     event_loop: muru_config::EventLoop,
     concurrency: usize,
+    /// How many requests may wait for a worker in each group (section
+    /// 4.18); 0 for no limit but the run's.
+    max_queued_requests: usize,
     preload: muru_config::Preload,
     hooks: Option<String>,
     /// The modules the host imports after the entrypoint and the mounts
@@ -4046,6 +4063,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             .concurrency
             .or(table.concurrency)
             .unwrap_or(DEFAULT_CONCURRENCY),
+        max_queued_requests: table.max_queued_requests.unwrap_or(0),
         preload: args
             .preload
             .or(table.preload)
@@ -4193,8 +4211,9 @@ fn check_places(
 fn group_sockets(
     host: &HostProcess,
     groups: &std::collections::BTreeMap<String, muru_config::Group>,
+    max_queued_requests: usize,
 ) -> Vec<muru_edge::routing::GroupSockets> {
-    group_sockets_from(&host.group_sockets, groups)
+    group_sockets_from(&host.group_sockets, groups, max_queued_requests)
 }
 
 /// Named groups' sockets, as the host announced them, with the paths
@@ -4202,6 +4221,7 @@ fn group_sockets(
 fn group_sockets_from(
     announced: &[(String, Vec<PathBuf>)],
     groups: &std::collections::BTreeMap<String, muru_config::Group>,
+    max_queued_requests: usize,
 ) -> Vec<muru_edge::routing::GroupSockets> {
     announced
         .iter()
@@ -4210,6 +4230,10 @@ fn group_sockets_from(
                 .get(name)
                 .and_then(|group| group_queue_timeout(group).ok())
                 .flatten(),
+            max_queued_requests: groups
+                .get(name)
+                .and_then(|group| group.max_queued_requests)
+                .unwrap_or(max_queued_requests),
             name: name.clone(),
             paths: groups
                 .get(name)
@@ -6782,13 +6806,14 @@ async fn run_with(
         app: label.clone(),
         release: "r1".to_owned(),
         sockets: current.default_sockets(),
-        groups: group_sockets(&current, &resolved.groups),
+        groups: group_sockets(&current, &resolved.groups, resolved.max_queued_requests),
         mounts: mounts.clone(),
         static_dirs: static_paths.clone(),
         requests: resolved.requests.clone(),
         rewrite: resolved.rewrite.clone(),
         client_classes: Arc::clone(&client_classes),
         asked: served_limits(&resolved.served),
+        max_queued_requests: resolved.max_queued_requests,
         accel_redirect: resolved.accel_redirect,
         cgi_local_redirect: resolved.cgi_local_redirect,
         grpc_web_origins: resolved.grpc_web_origins.clone(),
@@ -6796,7 +6821,7 @@ async fn run_with(
         development,
         occasions: args.easter_egg.unwrap_or_default(),
         access_log,
-        limits: limits(&args, &resolved),
+        limits: limits(&args, &resolved, serve.is_some()),
         compression: if resolved.serving.compression {
             muru_edge::compression::Compression::default()
         } else {
@@ -7781,7 +7806,7 @@ async fn run_with(
                             &label,
                             &release,
                             &sockets,
-                            &group_sockets_from(&groups, &group_tables),
+                            &group_sockets_from(&groups, &group_tables, resolved.max_queued_requests),
                             &mounts,
                             redirect_flags,
                             &kept,
@@ -7793,6 +7818,7 @@ async fn run_with(
                                 .with_grpc_web(&resolved.grpc_web_origins)
                                 .with_static_dirs(static_paths.clone())
                                 .with_limits(served_limits(&resolved.served))
+                                .with_queue_limits(resolved.max_queued_requests, 0)
                                 .with_waking(&waiting)
                         })
                         .and_then(|pools| {
@@ -8310,7 +8336,7 @@ async fn run_with(
                                     &label,
                                     &format!("r{release}"),
                                     &next.default_sockets(),
-                                    &group_sockets(&next, &group_tables),
+                                    &group_sockets(&next, &group_tables, resolved.max_queued_requests),
                                     &mounts,
                                     redirect_flags,
                                     &muru_edge::link::Kept::default(),
@@ -8322,6 +8348,7 @@ async fn run_with(
                                         .with_grpc_web(&resolved.grpc_web_origins)
                                         .with_static_dirs(static_paths.clone())
                                         .with_limits(served_limits(&resolved.served))
+                                        .with_queue_limits(resolved.max_queued_requests, 0)
                                 })
                                 .and_then(|pools| {
                                     pools
