@@ -33,11 +33,12 @@ use hyper::body::{Body, Frame};
 use muru_proto::buffers;
 use muru_proto::descriptors::FdReader;
 use muru_proto::frame::{self, flag, kind};
+use muru_proto::socket::{self, LinkWriter};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
+use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::access::{AccessLog, Record};
@@ -83,7 +84,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BODY_SIZE: u64 = 10 * 1024 * 1024;
 
 pub(crate) type Reader = BufReader<FdReader>;
-pub(crate) type Writer = OwnedWriteHalf;
+pub(crate) type Writer = LinkWriter;
 
 /// One idle connection to a worker.
 pub(crate) struct Conn {
@@ -1531,9 +1532,8 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         tracing::warn!(%error, "the worker link kept the system's send buffer");
     }
 
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
-    let mut writer = write_half;
+    let (reader, mut writer) = socket::split(stream)?;
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
@@ -2604,7 +2604,11 @@ pub(crate) fn redirect(
 
     let host = canonical
         .map(str::to_owned)
-        .or_else(|| asked.as_deref().map(crate::routing::host_only))
+        .or_else(|| {
+            asked
+                .as_deref()
+                .map(|asked| crate::routing::host_only(asked).to_owned())
+        })
         .unwrap_or_else(|| match https.map_or(context.local.ip(), |to| to.ip()) {
             std::net::IpAddr::V4(ip) => ip.to_string(),
             std::net::IpAddr::V6(ip) => format!("[{ip}]"),
@@ -2621,7 +2625,7 @@ pub(crate) fn redirect(
             let port = context.forwarded_port.or_else(|| {
                 let asked = asked.as_deref()?;
                 asked
-                    .strip_prefix(crate::routing::host_only(asked).as_str())?
+                    .strip_prefix(crate::routing::host_only(asked))?
                     .strip_prefix(':')?
                     .parse()
                     .ok()
@@ -3189,18 +3193,13 @@ async fn handle_inner(
 
             let written = match &received {
                 Some(upload) if !upload.files.is_empty() => {
-                    let encoded = frame::encode(kind::REQUEST, frame_flags, &head.encode_to_vec());
+                    let encoded = frame::encode_message(kind::REQUEST, frame_flags, &head);
                     muru_proto::descriptors::write_with_fds(&mut writer, &encoded, &upload.fds())
                         .await
                 }
                 _ => {
-                    frame::write(
-                        &mut writer,
-                        kind::REQUEST,
-                        frame_flags,
-                        head.encode_to_vec().into(),
-                    )
-                    .await
+                    let encoded = frame::encode_message(kind::REQUEST, frame_flags, &head);
+                    writer.write_all(&encoded).await
                 }
             };
 
@@ -3768,6 +3767,22 @@ pub(crate) fn redirect_from(
     flags: RedirectFlags,
 ) -> Option<Redirect> {
     const HEADER_PREFIX: &str = "x-muru-redirect-header-";
+
+    // Nearly every response names no target, which its headers' names say
+    // without any being copied.
+
+    let names_target = |header: &pb::Header| {
+        let is = |name: &str| header.name.eq_ignore_ascii_case(name.as_bytes());
+
+        is("x-muru-redirect")
+            || (flags.accel_redirect && is("x-accel-redirect"))
+            || (flags.cgi_local_redirect && is("location"))
+    };
+
+    if !head.headers.iter().any(names_target) {
+        return None;
+    }
+
     let mut target: Option<String> = None;
     let mut accel: Option<String> = None;
     let mut location: Option<String> = None;
@@ -5313,8 +5328,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use muru_proto::descriptors::FdReader;
+    use bytes::Bytes;
     use muru_proto::frame::{self, kind};
+    use muru_proto::socket;
     use muru_proto::worker::v1 as pb;
     use prost::Message;
     use tokio::io::BufReader;
@@ -5322,8 +5338,9 @@ mod tests {
 
     use super::{
         Conn, Held, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, LoopLoad, REPLAY_LIMIT,
-        Replay, Side, Slot, busier, connect_within, is_event_stream,
+        Replay, Side, Slot, busier, connect_within, is_event_stream, redirect_from,
     };
+    use crate::routing::RedirectFlags;
 
     /// A worker that answers HELLO on every connection and counts them.
     fn fake_worker(path: &Path) -> Arc<AtomicUsize> {
@@ -5347,8 +5364,8 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 count.fetch_add(1, Ordering::SeqCst);
-                let (read_half, mut writer) = stream.into_split();
-                let mut reader = BufReader::new(FdReader::new(read_half));
+                let (reader, mut writer) = socket::split(stream).unwrap();
+                let mut reader = BufReader::new(reader);
                 let reply = hello.clone();
 
                 tokio::spawn(async move {
@@ -6113,8 +6130,8 @@ mod tests {
     /// A connection for an idle pool, with the worker's end of it.
     fn idle_conn() -> (Conn, std::os::unix::net::UnixStream) {
         let (edge, worker) = UnixStream::pair().unwrap();
-        let (read_half, writer) = edge.into_split();
-        let reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
+        let (reader, writer) = socket::split(edge).unwrap();
+        let reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
         let conn = Conn {
             reader,
             writer,
@@ -6379,5 +6396,50 @@ mod tests {
 
         assert_eq!(connects.counted(ConnectOutcome::Ok), 0);
         assert_eq!(connects.counted(ConnectOutcome::Refused), 1);
+    }
+
+    #[test]
+    fn a_redirect_is_found_whatever_the_case_of_its_header_and_only_where_the_mount_takes_it() {
+        let head = |name: &'static str, value: &'static str| pb::ResponseHead {
+            status: 200,
+            headers: vec![
+                pb::Header {
+                    name: Bytes::from_static(b"Set-Cookie"),
+                    value: Bytes::from_static(b"a=1"),
+                },
+                pb::Header {
+                    name: Bytes::from_static(name.as_bytes()),
+                    value: Bytes::from_static(value.as_bytes()),
+                },
+            ],
+            ..Default::default()
+        };
+        let none = RedirectFlags::default();
+        let accel = RedirectFlags {
+            accel_redirect: true,
+            ..none
+        };
+        let local = RedirectFlags {
+            cgi_local_redirect: true,
+            ..none
+        };
+        let target = |head: &pb::ResponseHead, flags| {
+            redirect_from(head, true, flags).map(|redirect| redirect.target)
+        };
+
+        let own = head("X-Muru-Redirect", " /next ");
+        assert_eq!(target(&own, none).as_deref(), Some("/next"));
+        let redirect = redirect_from(&own, true, none).expect("a target was named");
+        assert_eq!(redirect.merged["set-cookie"], "a=1");
+
+        for (name, takes) in [("X-Accel-Redirect", accel), ("Location", local)] {
+            let head = head(name, "/next");
+            assert_eq!(target(&head, takes).as_deref(), Some("/next"), "{name}");
+            assert_eq!(target(&head, none), None, "{name}");
+        }
+
+        assert_eq!(target(&head("Location", "/next"), accel), None);
+        assert_eq!(target(&head("X-Muru-Redirect-Host", "a"), local), None);
+        assert_eq!(target(&head("X-Muru-Redirect", "//elsewhere"), none), None);
     }
 }

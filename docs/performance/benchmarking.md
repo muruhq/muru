@@ -15,11 +15,13 @@ about, for any server.
 
 ### Response time at the load you run
 
-A site is sized to run at a half to three quarters of its capacity, so
-that a burst has somewhere to go. Measure there, at a fixed request
-rate, and read the 95th and 99th percentiles of the response time as
-well as the median. Two servers with the same peak throughput can have
-quite different tails at 70% of it.
+A site is sized to run at a half to three quarters of its capacity, so that a
+burst has somewhere to go. Measure there, at a fixed request rate, and read
+p95 and p99 of the response time as well as p50. These are percentiles: p50,
+the median, is the time within which half the requests were answered, p90 the
+time within which 9 in 10 were, and p95 and p99 the times within which 95 and
+99 in every 100 were. Two servers with the same peak throughput can have quite
+different tails at 70% of it.
 
 ### Requests of uneven cost
 
@@ -30,23 +32,22 @@ gives each request to the worker with the fewest. On gunicorn, uvicorn and
 Granian a request goes to the process that has its connection, even while
 another process is free.
 
-With 2 requests in 100 taking 50 ms longer than the rest, at three
-quarters load, nine requests in ten were answered within 2.4 ms on Muru
-WSGI, 7.9 ms on gunicorn and 22 ms on Granian WSGI. Under ASGI it was
-9.3 ms on Muru, 11 ms on uvicorn and 70 ms on Granian. None of that shows
-in a peak.
+With 2 requests in 100 taking 50 ms longer than the rest, at three quarters
+load, p90 was 6.3 ms on Muru WSGI, 8.2 ms on gunicorn and 19 ms on Granian
+WSGI. Under ASGI it was 5.5 ms on Muru, 8.7 ms on uvicorn and 73 ms on
+Granian. None of that shows in a peak.
 
 [Workers and load balancing](load-balancing.md) has the measurements: where
 each server sent its requests, and how long fast ones were held up.
 
 ### How the clients connect changes the result
 
-Most load generators open their connections once and keep them for the
-whole run. Real visitors bring a connection each, use it for a few
-requests and leave it idle. Where a connection belongs to one worker
-process, as on gunicorn, uvicorn and Granian, that changes the result: at
-three quarters load gunicorn's 90th percentile was 7.9 ms with visitors who
-come and go, and 85 ms over connections kept open.
+Most load generators open their connections once and keep them for the whole
+run. Real visitors bring a connection each, use it for a few requests and
+leave it idle. Where a connection belongs to one worker process, as on
+gunicorn, uvicorn and Granian, that changes the result: at three quarters load
+gunicorn's p90 was 8.2 ms with visitors who come and go, and 97 ms over
+connections kept open.
 
 **A benchmark over connections kept open therefore favors Muru,** which
 chooses a worker for each request. [How clients
@@ -119,7 +120,7 @@ looked for in your own application:
 | --- | --- | --- | --- |
 | More workers do not raise the peak | the machine's CPU is full, or the load generator's is | [Muru and Granian here](throughput.md#adding-workers), at a few workers | watch the CPU of the server and of the generator during the run |
 | The peak falls by a third or more behind a proxy | the proxy costs more CPU than the server does | [Granian](proxies-and-tls.md#hello-world-behind-nginx) | measure with the proxy, over a Unix socket and with connections kept open |
-| Fast requests are sometimes slow, with CPU to spare | they wait in a busy worker while another is free | servers [whose processes accept connections](load-balancing.md#where-the-requests-went) | send 2 slow requests in 100 and read the 90th percentile |
+| Fast requests are sometimes slow, with CPU to spare | they wait in a busy worker while another is free | servers [whose processes accept connections](load-balancing.md#where-the-requests-went) | send 2 slow requests in 100 and read p90 |
 | It gets worse behind a proxy, or with connections kept open | the proxy's connections stay with some of the processes | [the same servers](load-balancing.md#behind-nginx) | compare visits that come and go with connections kept open |
 | Every request on a worker stalls at once | a handler computes on the event loop | [ASGI servers](wsgi-and-asgi.md#asgi-with-handlers-that-compute) | look for requests that take as long as the slowest handler |
 | Requests wait with the CPU idle | every thread, or every place on the loop, is taken by one that waits | [WSGI with few threads](wsgi-and-asgi.md#wsgi-with-requests-that-wait), and [ASGI with a low limit](wsgi-and-asgi.md#enough-places-for-the-requests-in-flight) | raise the threads or the concurrency and measure again |
@@ -174,10 +175,9 @@ any published figure, ours included.
    was due, the delay is lost or is counted as the server's. Treat a peak
    that used all of the generator's CPU as a lower bound.
 
-7. **Find the capacity, then measure below it.** Raise the request rate
-   until the response time climbs without settling. Then run at 50% and
-   75% of that rate, at a fixed rate and for several minutes, and record
-   the median, the 95th and the 99th percentile.
+7. **Find the capacity, then measure below it.** Raise the request rate until
+   the response time climbs without settling. Then run at 50% and 75% of that
+   rate, at a fixed rate and for several minutes, and record p50, p95 and p99.
 
 8. **Run once through a deploy.** Deploy a new release in the middle of
    a run and count the failed requests and the longest response.
@@ -223,11 +223,13 @@ and nginx had 5 between them. Each figure is the median of two or three
 runs of 5 to 20 seconds.
 
 The servers ran on CPython 3.15.3 with the GIL: Muru 0.1.0a50, gunicorn
-27.0.1, uvicorn 0.56.0 with httptools 0.9.0, and Granian 2.8.10, with
-uvloop 0.24.0 under every ASGI server. nginx 1.28.3 was in front of them only
-where a page says so. Muru ran under the daemon,
-`muructl daemon run` with the application applied, with its access log and
-compression off, and the other servers logged nothing for a request.
+27.0.1, uvicorn 0.56.0 with httptools 0.9.0, and Granian 2.8.10, with uvloop
+0.24.0 under every ASGI server. nginx 1.28.3 was in front of them only where a
+page says so. Muru ran under the daemon, `muructl daemon run` with the
+application applied, with its access log and compression off, and the other
+servers logged nothing for a request. Its `muructl` was built as the published
+wheels are, with profile-guided optimization, which a plain build from source
+does not have.
 
 Two load generators were used:
 

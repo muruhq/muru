@@ -20,7 +20,11 @@ with attestations, so no long-lived tokens exist. The design is in
    platform and interpreter, installs them in clean environments and checks
    the version, then waits. Approve the `pypi` environment to publish to
    PyPI; the GitHub Release with notes from the changelog and checksums
-   follows.
+   follows. The `muructl` wheels take longest, most of all on macOS on Intel,
+   because each is built twice with a training run between
+   ([ADR 0157](adr/0157-muructl-is-built-with-profile-guided-optimization.md)).
+   Run the `muructl` workflow by hand on `develop` first to know that they
+   still build.
 
 4. Check the GitHub Release, the images and the documentation version.
 

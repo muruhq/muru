@@ -33,3 +33,6 @@ Changelog = "https://github.com/muruhq/muru/blob/main/CHANGELOG.md"
 [tool.maturin]
 manifest-path = "../../crates/muructl/Cargo.toml"
 bindings = "bin"
+# What `maturin build --pgo` trains the binary with, run in this directory
+# (ADR 0157). A build without --pgo leaves it alone.
+pgo-command = "python ../../packaging/pgo/train.py"

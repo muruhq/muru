@@ -27,11 +27,11 @@ use prost::Message;
 use pyo3::prelude::*;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
 
 use muru_proto::buffers;
 use muru_proto::descriptors::FdReader;
+use muru_proto::socket::{self, LinkWriter};
 
 use crate::asgi;
 use crate::handoff;
@@ -56,7 +56,7 @@ const COALESCE_MAX_DELAY: Duration = Duration::from_millis(10);
 const SMALL_PAYLOAD: usize = 16 * 1024;
 
 type Reader = BufReader<FdReader>;
-type Writer = OwnedWriteHalf;
+type Writer = LinkWriter;
 
 /// Python callables run at points in the worker's life (section 6.3).
 pub struct Lifecycle {
@@ -1203,9 +1203,15 @@ impl Signals {
 static EDGE_HOLDS: AtomicBool = AtomicBool::new(false);
 
 async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
-    let mut writer = write_half;
+    let (reader, mut writer) = match socket::split(stream) {
+        Ok(halves) => halves,
+        Err(error) => {
+            eprintln!("muru: a connection from the edge could not be served: {error}");
+            return;
+        }
+    };
+
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
 
     // Whether the edge takes PROGRESS frames is kept for the connection:
     // while one edge takes the place of another both have requests here,
@@ -1748,7 +1754,7 @@ async fn write_record(writer: &mut Writer, record: &pb::WorkerRecord) -> io::Res
 /// the GIL (issue 842).
 enum Begun {
     /// The start finished, with the request's channel or why it failed.
-    Started(Result<Result<Py<asgi::Channel>, String>, tokio::task::JoinError>),
+    Started(Result<Result<Py<asgi::Channel>, String>, tokio::sync::oneshot::error::RecvError>),
     /// An item of output, or the output closing.
     Sent(Option<Outgoing>),
 }
@@ -1832,8 +1838,6 @@ async fn handle_asgi_request(
     }
 
     let aborted = AtomicBool::new(false);
-    let fds: Vec<RawFd> = uploads.iter().map(AsRawFd::as_raw_fd).collect();
-    let _uploads = uploads;
     let offer = asgi::Offer {
         enabled: mount.handoff,
         pool: mount.pool.clone(),
@@ -1841,37 +1845,31 @@ async fn handle_asgi_request(
     };
 
     // Issue 842: starting the task takes the GIL, which another thread
-    // may hold for as long as the worker lives, so it runs on a blocking
-    // thread while this task reads the request's output. The control
-    // thread gives up a request that cannot finish through that output,
-    // and an abort that comes before the task has started is written as
-    // the request's end at once.
+    // may hold for as long as the worker lives, so a thread of its own does
+    // it while this task reads the request's output. The control thread
+    // gives up a request that cannot finish through that output, and an
+    // abort that comes before the task has started is written as the
+    // request's end at once.
 
-    let mut start = tokio::task::spawn_blocking({
-        let shared = Arc::clone(shared);
-        let head = Arc::clone(&head);
-        let fds = fds.clone();
-        let trace = trace.clone();
-        let timing = Arc::clone(&timing);
-
-        move || {
-            let Some(asgi) = &shared.asgi else {
-                return Err("the worker has no event loop".to_owned());
-            };
-
-            asgi::start(
-                &shared,
-                asgi,
-                &runner,
-                &head,
-                &fds,
-                out_tx,
-                request_id,
-                offer,
-                trace.as_deref(),
-                &timing,
-            )
-        }
+    let Some(asgi) = &shared.asgi else {
+        shared.request_finished(request_id);
+        return Err(io::Error::other("the worker has no event loop"));
+    };
+    let (reply, mut start) = tokio::sync::oneshot::channel();
+    asgi.starts.put(asgi::Start {
+        request: asgi::Request {
+            shared: Arc::clone(shared),
+            runner,
+            head: Arc::clone(&head),
+            uploads: uploads.iter().map(AsRawFd::as_raw_fd).collect(),
+            tx: out_tx,
+            id: request_id,
+            offer,
+            trace: trace.clone(),
+            timing: Arc::clone(&timing),
+            runtime: tokio::runtime::Handle::current(),
+        },
+        reply,
     });
 
     // How far the request has got is told meanwhile, since the wait for

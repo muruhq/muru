@@ -3,12 +3,13 @@
 //!
 //! The loop is Python's own. `muru._asgi` starts it on a thread after the
 //! fork and hands `serve` the loop and a runner that schedules one task per
-//! request. The link task delivers request events through a [`Channel`], the
-//! object behind the application's `receive` and `send`: `receive()` returns
-//! a future that the loop completes from Rust once the link has the next
-//! message and has woken it (`wakes.rs`), and `send()` validates a message
-//! and queues it for the coalescing writer, returning a future only when the
-//! writer is behind and the application must wait.
+//! request, which a thread of its own calls for (`starts.rs`), since that
+//! takes the GIL. The link task delivers request events through a
+//! [`Channel`], the object behind the application's `receive` and `send`:
+//! `receive()` returns a future that the loop completes from Rust once the
+//! link has the next message and has woken it (`wakes.rs`), and `send()`
+//! validates a message and queues it for the coalescing writer, returning a
+//! future only when the writer is behind and the application must wait.
 
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
@@ -25,6 +26,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::pool::Shared;
+use crate::starts::Ready;
 use crate::wakes::{Wake, Wakes};
 use crate::wsgi::{self, Outgoing};
 
@@ -43,19 +45,33 @@ pub struct Asgi {
     /// 6.6), which `sync_to_async` and `asyncio.to_thread` run on; 0
     /// when the worker was not told.
     pub sync_threads: usize,
+    /// The thread that starts requests on the loop.
+    pub starts: crate::starts::Starts,
 }
 
 /// The queue of wakes for an event loop, which watches it from now on.
 pub fn watch_wakes(py: Python<'_>, event_loop: &Py<PyAny>) -> PyResult<Py<Wakes>> {
     let wakes = Bound::new(py, Wakes::new()?)?;
     let event_loop = event_loop.bind(py);
-    event_loop.call_method1(
+
+    // The loop runs the wakes in the context the descriptor is added in,
+    // and a request's task starts with a copy of that. So it is an empty
+    // one, not this thread's, which the application's import may have set
+    // variables in.
+
+    let context = py
+        .import(intern!(py, "contextvars"))?
+        .call_method0(intern!(py, "Context"))?;
+    let options = PyDict::new(py);
+    options.set_item(intern!(py, "context"), context)?;
+    event_loop.call_method(
         intern!(py, "call_soon_threadsafe"),
         (
             event_loop.getattr(intern!(py, "add_reader"))?,
             wakes.get().descriptor(),
             &wakes,
         ),
+        Some(&options),
     )?;
     Ok(wakes.unbind())
 }
@@ -350,6 +366,11 @@ impl Channel {
     /// The request's output stream.
     pub(crate) fn sender(&self) -> mpsc::Sender<Outgoing> {
         self.tx.clone()
+    }
+
+    /// The link's runtime, which the request's waits run on.
+    pub(crate) fn runtime(&self) -> tokio::runtime::Handle {
+        self.runtime.clone()
     }
 
     /// Whether the request was handed to WSGI.
@@ -1773,77 +1794,133 @@ fn add_handoff(
     muru.set_item("asgi_to_wsgi", Bound::new(py, bridge)?)
 }
 
-/// Start a request on the event loop: build its scope and channel and
-/// schedule the runner. `request` is the request's id in the shared
-/// state, `trace` its record, when the edge asked for one, whose log
-/// records are kept from now, and `timing` where its time goes. Fails
-/// when the loop is gone, which means the worker is stopping.
-#[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct part of the request
-pub fn start(
-    shared: &Arc<Shared>,
-    asgi: &Asgi,
-    runner: &Py<PyAny>,
-    head: &Arc<pb::RequestHead>,
-    uploads: &[RawFd],
-    tx: mpsc::Sender<Outgoing>,
-    request: u64,
-    offer: Offer,
-    trace: Option<&crate::record::Trace>,
-    timing: &crate::timing::Timing,
-) -> Result<Py<Channel>, String> {
-    let ready = std::time::Instant::now();
-    let ready_mono_ns = muru_proto::clock::monotonic_ns();
-    timing.taken(ready_mono_ns);
+/// What starting a request on the event loop needs.
+pub(crate) struct Request {
+    pub shared: Arc<Shared>,
+    /// Called on the loop with the scope and the channel.
+    pub runner: Arc<Py<PyAny>>,
+    pub head: Arc<pb::RequestHead>,
+    /// The descriptors of the uploads, which the request's task on the link
+    /// keeps open.
+    pub uploads: Vec<RawFd>,
+    /// Where the request's output goes.
+    pub tx: mpsc::Sender<Outgoing>,
+    /// The request's id in the shared state.
+    pub id: u64,
+    pub offer: Offer,
+    /// Its record, when the edge asked for one, whose log records are kept
+    /// from the start on.
+    pub trace: Option<Arc<crate::record::Trace>>,
+    /// Where its time goes.
+    pub timing: Arc<crate::timing::Timing>,
+    /// The link's runtime, which its waits run on.
+    pub runtime: tokio::runtime::Handle,
+}
 
-    Python::attach(|py| {
-        let waited = ready.elapsed();
+/// Where the channel of a request goes once it is started, or why it could
+/// not be.
+pub(crate) type Reply = tokio::sync::oneshot::Sender<Result<Py<Channel>, String>>;
+
+/// A request to start, and who asks.
+pub(crate) struct Start {
+    pub request: Request,
+    pub reply: Reply,
+}
+
+impl Request {
+    /// Build the request's scope and channel, for the loop to start its task
+    /// with. The calling thread was there to do it from `ready`, and then
+    /// waited `waited` for the GIL.
+    pub(crate) fn start(
+        self,
+        py: Python<'_>,
+        ready: Ready,
+        waited: std::time::Duration,
+    ) -> Result<Started, String> {
+        let shared = self.shared;
+
+        let Some(asgi) = &shared.asgi else {
+            return Err("the worker has no event loop".to_owned());
+        };
+
         crate::signals::GIL_WAIT.record(waited);
 
-        if let Some(trace) = trace {
-            crate::record::start_logs(py, &head.request_id, trace);
+        if let Some(trace) = &self.trace {
+            crate::record::start_logs(py, &self.head.request_id, trace);
         }
 
         let channel = Channel::new(
             py,
             asgi,
-            tx,
-            head,
-            Arc::clone(shared),
-            request,
-            tokio::runtime::Handle::current(),
+            self.tx,
+            &self.head,
+            Arc::clone(&shared),
+            self.id,
+            self.runtime,
         );
 
-        // Section 5.3: this thread started the request, then waited for
-        // the GIL.
+        // Section 5.3: this thread had the request, then waited for the GIL.
 
         if let Some(trace) = &channel.trace {
-            trace.gil(waited);
+            trace.gil(ready.at, waited);
         }
 
-        timing.picked_up(ready_mono_ns, waited);
+        self.timing.picked_up(ready.mono_ns, waited);
 
         let channel = Bound::new(py, channel).map_err(|error| error.to_string())?;
-        shared.request_channel(request, channel.clone().unbind());
-        let scope = build_scope(py, head, uploads).map_err(|error| error.to_string())?;
+        shared.request_channel(self.id, channel.clone().unbind());
+        let scope =
+            build_scope(py, &self.head, &self.uploads).map_err(|error| error.to_string())?;
 
         // Section 6.14: every http scope can hand its request to WSGI, and
         // says so with an error when the mount does not enable it.
 
-        if head.scope == pb::Scope::Http as i32 {
-            add_handoff(py, &scope, shared, head, uploads, &channel, request, offer)
-                .map_err(|error| error.to_string())?;
+        if self.head.scope == pb::Scope::Http as i32 {
+            add_handoff(
+                py,
+                &scope,
+                &shared,
+                &self.head,
+                &self.uploads,
+                &channel,
+                self.id,
+                self.offer,
+            )
+            .map_err(|error| error.to_string())?;
         }
 
         // The scope is built; from here the request waits for the event
         // loop to run its task.
 
-        timing.scheduled();
+        self.timing.scheduled();
         channel.get().on_the_loop();
 
-        asgi.event_loop
-            .bind(py)
-            .call_method1("call_soon_threadsafe", (runner.bind(py), scope, &channel))
-            .map_err(|error| error.to_string())?;
-        Ok(channel.unbind())
-    })
+        Ok(Started {
+            runner: self.runner,
+            scope: scope.unbind(),
+            channel: channel.unbind(),
+        })
+    }
+}
+
+/// A request whose task the event loop is to start.
+pub(crate) struct Started {
+    runner: Arc<Py<PyAny>>,
+    scope: Py<PyDict>,
+    channel: Py<Channel>,
+}
+
+impl Started {
+    pub(crate) fn channel(&self, py: Python<'_>) -> Py<Channel> {
+        self.channel.clone_ref(py)
+    }
+}
+
+impl Wake for Started {
+    fn run(&self, py: Python<'_>) {
+        if let Err(error) = self.runner.call1(py, (&self.scope, &self.channel)) {
+            wsgi::report(py, &error, "starting the request on the event loop failed");
+            self.channel.get().fail(py, wsgi::describe(py, &error));
+        }
+    }
 }

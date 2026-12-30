@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 345" width="660" height="345" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="90th percentile response time when 2 requests in 100 are slow">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 345" width="660" height="345" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="p90 response time when 2 requests in 100 are slow">
 <rect width="660" height="345" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
-<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">90th percentile response time when 2 requests in 100 are slow</text>
+<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">p90 response time when 2 requests in 100 are slow</text>
 <text x="640.0" y="28.0" font-size="12" fill="#191919" text-anchor="end" font-weight="600">Lower is better</text>
 <text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">The middle of three starts. Linux, servers and load generator on separate cores.</text>
 <rect x="20" y="61" width="10" height="10" rx="2" fill="#257de0"/>
@@ -21,24 +21,24 @@
 <line x1="62" x2="632" y1="112.0" y2="112.0" stroke="#e6e6e6"/>
 <text x="56.0" y="116.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">40</text>
 <text x="157.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">50% load</text>
-<path d="M103.0,302.0 V299.3 Q103.0,295.3 107.0,295.3 H133.0 Q137.0,295.3 137.0,299.3 V302.0 Z" fill="#257de0"/>
-<text x="120.0" y="291.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.4</text>
-<path d="M139.0,302.0 V298.9 Q139.0,294.9 143.0,294.9 H169.0 Q173.0,294.9 173.0,298.9 V302.0 Z" fill="#f47230"/>
-<text x="156.0" y="290.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
-<path d="M175.0,302.0 V298.8 Q175.0,294.8 179.0,294.8 H205.0 Q209.0,294.8 209.0,298.8 V302.0 Z" fill="#00b894"/>
-<text x="192.0" y="290.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
+<path d="M103.0,302.0 V299.5 Q103.0,295.5 107.0,295.5 H133.0 Q137.0,295.5 137.0,299.5 V302.0 Z" fill="#257de0"/>
+<text x="120.0" y="291.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.4</text>
+<path d="M139.0,302.0 V299.0 Q139.0,295.0 143.0,295.0 H169.0 Q173.0,295.0 173.0,299.0 V302.0 Z" fill="#f47230"/>
+<text x="156.0" y="291.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
+<path d="M175.0,302.0 V299.0 Q175.0,295.0 179.0,295.0 H205.0 Q209.0,295.0 209.0,299.0 V302.0 Z" fill="#00b894"/>
+<text x="192.0" y="291.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
 <text x="347.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">75% load</text>
-<path d="M293.0,302.0 V275.7 Q293.0,271.7 297.0,271.7 H323.0 Q327.0,271.7 327.0,275.7 V302.0 Z" fill="#257de0"/>
-<text x="310.0" y="267.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">6.4</text>
-<path d="M329.0,302.0 V296.3 Q329.0,292.3 333.0,292.3 H359.0 Q363.0,292.3 363.0,296.3 V302.0 Z" fill="#f47230"/>
-<text x="346.0" y="288.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
-<path d="M365.0,302.0 V297.4 Q365.0,293.4 369.0,293.4 H395.0 Q399.0,293.4 399.0,297.4 V302.0 Z" fill="#00b894"/>
-<text x="382.0" y="289.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.8</text>
+<path d="M293.0,302.0 V276.3 Q293.0,272.3 297.0,272.3 H323.0 Q327.0,272.3 327.0,276.3 V302.0 Z" fill="#257de0"/>
+<text x="310.0" y="268.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">6.2</text>
+<path d="M329.0,302.0 V298.8 Q329.0,294.8 333.0,294.8 H359.0 Q363.0,294.8 363.0,298.8 V302.0 Z" fill="#f47230"/>
+<text x="346.0" y="290.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
+<path d="M365.0,302.0 V296.7 Q365.0,292.7 369.0,292.7 H395.0 Q399.0,292.7 399.0,296.7 V302.0 Z" fill="#00b894"/>
+<text x="382.0" y="288.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
 <text x="537.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">90% load</text>
-<path d="M483.0,302.0 V133.8 Q483.0,129.8 487.0,129.8 H513.0 Q517.0,129.8 517.0,133.8 V302.0 Z" fill="#257de0"/>
-<text x="500.0" y="125.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">36</text>
-<path d="M519.0,302.0 V290.3 Q519.0,286.3 523.0,286.3 H549.0 Q553.0,286.3 553.0,290.3 V302.0 Z" fill="#f47230"/>
-<text x="536.0" y="282.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.3</text>
-<path d="M555.0,302.0 V288.4 Q555.0,284.4 559.0,284.4 H585.0 Q589.0,284.4 589.0,288.4 V302.0 Z" fill="#00b894"/>
-<text x="572.0" y="280.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.7</text>
+<path d="M483.0,302.0 V178.3 Q483.0,174.3 487.0,174.3 H513.0 Q517.0,174.3 517.0,178.3 V302.0 Z" fill="#257de0"/>
+<text x="500.0" y="170.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">27</text>
+<path d="M519.0,302.0 V289.8 Q519.0,285.8 523.0,285.8 H549.0 Q553.0,285.8 553.0,289.8 V302.0 Z" fill="#f47230"/>
+<text x="536.0" y="281.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.4</text>
+<path d="M555.0,302.0 V293.0 Q555.0,289.0 559.0,289.0 H585.0 Q589.0,289.0 589.0,293.0 V302.0 Z" fill="#00b894"/>
+<text x="572.0" y="285.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.7</text>
 </svg>

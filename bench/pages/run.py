@@ -82,6 +82,9 @@ Every ASGI server is told to use uvloop, which has to be installed, so that
 they are compared alike and none depends on what it finds. It is not
 Muru's default, which is asyncio.
 
+Muru is run from target/pgo/muructl, which `just pgo` builds with
+profile-guided optimization as a release is, or from the path in MURUCTL.
+
 Run it on Linux (`just vm-bench-pages`): macOS shares connections unevenly
 among processes that accept on one socket, which distorts every server
 whose workers do. The server, and nginx in front of it, are kept to some
@@ -125,7 +128,12 @@ import records
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-MURUCTL = Path(os.environ.get("MURUCTL", ROOT / "target" / "release" / "muructl"))
+
+# Muru as a release has it, built with profile-guided optimization by
+# `just pgo`, so that the pages say what an installed one does. It has a
+# path of its own, which a plain release build never takes.
+
+MURUCTL = Path(os.environ.get("MURUCTL", ROOT / "target" / "pgo" / "muructl"))
 PORT = 18080
 DASHBOARD = 18081
 BACKEND = 18082
@@ -2466,6 +2474,13 @@ def machine() -> dict[str, Any]:
     }
 
 
+def check_muructl() -> None:
+    """Stop when there is no muructl to measure."""
+
+    if not MURUCTL.is_file():
+        sys.exit(f"there is no {MURUCTL}: build it with `just pgo`, or name another in MURUCTL")
+
+
 def manifest() -> dict[str, Any]:
     """What ran where: the machine, the versions and each server's command line."""
 
@@ -2586,6 +2601,7 @@ def main() -> int:
         print("these measurements run on Linux: see the module's docstring", file=sys.stderr)
         return 2
 
+    check_muructl()
     out = args.out or ROOT / "bench" / "results" / time.strftime(
         "pages-%Y%m%dT%H%M%SZ", time.gmtime()
     )

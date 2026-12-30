@@ -153,6 +153,18 @@ pub fn encode(kind: u8, flags: u8, payload: &[u8]) -> BytesMut {
     buffer
 }
 
+/// Encode a frame whose payload is a protobuf message, straight into the
+/// frame's buffer.
+pub fn encode_message(kind: u8, flags: u8, message: &impl prost::Message) -> BytesMut {
+    let len = message.encoded_len();
+    let mut buffer = BytesMut::with_capacity(HEADER_LEN + len);
+    put_header(&mut buffer, kind, flags, len);
+    message
+        .encode(&mut buffer)
+        .expect("a buffer that grows has room");
+    buffer
+}
+
 /// Write one frame. Small payloads go out in one write with the header;
 /// large ones are written after it, without being copied.
 pub async fn write<W: AsyncWrite + Unpin>(
@@ -327,7 +339,29 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
-    use crate::descriptors::FdReader;
+    use crate::socket;
+
+    #[test]
+    fn a_message_encoded_into_its_frame_is_the_frame_of_the_encoded_message() {
+        use prost::Message;
+
+        let mut head = crate::worker::v1::RequestHead {
+            method: "GET".to_owned(),
+            raw_path: Bytes::from_static(b"/orders"),
+            ..Default::default()
+        };
+
+        // One of a few bytes, and one longer than the buffer starts with
+        // for a frame that `write` sends in one piece.
+
+        for size in [0, 20 * 1024] {
+            head.query = vec![b'q'; size].into();
+            assert_eq!(
+                encode_message(kind::REQUEST, flag::END, &head),
+                encode(kind::REQUEST, flag::END, &head.encode_to_vec())
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_message_larger_than_a_piece_crosses_in_frames_and_is_put_together() {
@@ -371,9 +405,9 @@ mod tests {
     #[tokio::test]
     async fn a_payload_read_whole_in_pieces_or_skipped_arrives_intact_and_a_short_one_fails() {
         let (left, right) = UnixStream::pair().unwrap();
-        let (_, mut writer) = left.into_split();
-        let (read_half, _) = right.into_split();
-        let mut reader = BufReader::with_capacity(1024, FdReader::new(read_half));
+        let (_, mut writer) = socket::split(left).unwrap();
+        let (reader, _writer) = socket::split(right).unwrap();
+        let mut reader = BufReader::with_capacity(1024, reader);
         let payload: Bytes = (0..1_000_000u32)
             .map(|n| n as u8)
             .collect::<Vec<_>>()

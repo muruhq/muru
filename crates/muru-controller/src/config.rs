@@ -2355,7 +2355,7 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         for declared in &host.names {
-            let normalized = muru_edge::routing::normalize(declared);
+            let normalized = muru_edge::routing::normalize(declared).into_owned();
             let label = normalized.strip_prefix("*.").unwrap_or(&normalized);
 
             if label.is_empty() || label.contains('*') || label.contains('/') {
@@ -2396,7 +2396,7 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         if let Some(canonical) = &host.canonical {
-            let normalized = muru_edge::routing::normalize(canonical);
+            let normalized = muru_edge::routing::normalize(canonical).into_owned();
 
             if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
                 plan.errors.push(format!(
@@ -4677,7 +4677,7 @@ pub fn group_match(name: &str, group: &muru_config::Group) -> Result<GroupMatchS
     let mut host = Vec::new();
 
     for given in &matches.host {
-        let normalized = muru_edge::routing::normalize(given);
+        let normalized = muru_edge::routing::normalize(given).into_owned();
 
         if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
             return Err(format!(

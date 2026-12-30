@@ -7,13 +7,18 @@
 //! carries has them spread over its first bytes, one message each.
 
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use tokio::io::{AsyncRead, AsyncWriteExt, Interest, ReadBuf};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+
+use crate::socket::LinkWriter;
 
 /// The most descriptors one message carries.
 pub const MAX_DESCRIPTORS: usize = 64;
@@ -35,17 +40,23 @@ fn control_space(count: usize) -> usize {
 /// The read half of a link that keeps the descriptors attached to what it
 /// reads, for the frames that refer to them.
 pub struct FdReader {
-    half: OwnedReadHalf,
+    stream: Arc<AsyncFd<UnixStream>>,
     received: VecDeque<OwnedFd>,
 }
 
 impl FdReader {
-    /// Wrap the read half of a connected Unix stream.
-    pub fn new(half: OwnedReadHalf) -> Self {
+    /// Read from a connected Unix stream, as `socket::split` gives it.
+    pub(crate) fn new(stream: Arc<AsyncFd<UnixStream>>) -> Self {
         Self {
-            half,
+            stream,
             received: VecDeque::new(),
         }
+    }
+
+    /// The socket, and what it was last told of it.
+    #[cfg(test)]
+    pub(crate) fn watched(&self) -> &AsyncFd<UnixStream> {
+        &self.stream
     }
 
     /// The oldest descriptor received and not yet taken: the one attached
@@ -62,27 +73,40 @@ impl AsyncRead for FdReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let FdReader { half, received } = self.get_mut();
+        let FdReader { stream, received } = self.get_mut();
 
         loop {
-            ready!(half.as_ref().poll_read_ready(cx))?;
+            let mut arrived = ready!(stream.poll_read_ready(cx))?;
+            let held = received.len();
 
             // SAFETY: recvmsg only writes to the memory it is given, and
             // only the bytes it reports written are marked filled.
 
             let destination = unsafe { buf.unfilled_mut() };
-            let stream = half.as_ref();
-            let outcome = stream.try_io(Interest::READABLE, || {
-                recv_message(
-                    stream.as_raw_fd(),
-                    destination.as_mut_ptr().cast(),
-                    destination.len(),
-                    received,
-                )
-            });
+            let room = destination.len();
+            let outcome = recv_message(
+                stream.as_raw_fd(),
+                destination.as_mut_ptr().cast(),
+                room,
+                received,
+            );
 
             match outcome {
                 Ok(count) => {
+                    // A read that did not fill the buffer took all there
+                    // was, so the next one waits at once, where it would
+                    // first ask in vain. Linux stops short of that only
+                    // after a message with descriptors; other systems
+                    // may stop before one too.
+
+                    if cfg!(target_os = "linux")
+                        && count > 0
+                        && count < room
+                        && received.len() == held
+                    {
+                        arrived.clear_ready();
+                    }
+
                     // SAFETY: recvmsg wrote `count` bytes at the start of
                     // the unfilled part.
 
@@ -90,7 +114,8 @@ impl AsyncRead for FdReader {
                     buf.advance(count);
                     return Poll::Ready(Ok(()));
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => arrived.clear_ready(),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
@@ -168,7 +193,7 @@ fn recv_message(
 
 /// Write `bytes`, a whole frame, with `fd` attached to its first byte.
 pub async fn write_with_fd(
-    writer: &mut OwnedWriteHalf,
+    writer: &mut LinkWriter,
     bytes: &[u8],
     fd: BorrowedFd<'_>,
 ) -> io::Result<()> {
@@ -180,7 +205,7 @@ pub async fn write_with_fd(
 /// of the frame, so the receiver holds all of them, in order, once it has
 /// read the frame.
 pub async fn write_with_fds(
-    writer: &mut OwnedWriteHalf,
+    writer: &mut LinkWriter,
     bytes: &[u8],
     fds: &[BorrowedFd<'_>],
 ) -> io::Result<()> {
@@ -206,12 +231,10 @@ pub async fn write_with_fds(
         // first byte; what is left of it goes as plain bytes.
 
         let piece = &bytes[written..end];
-        let stream = writer.as_ref();
-        let sent = stream
-            .async_io(Interest::WRITABLE, || {
-                send_message(stream.as_raw_fd(), piece, group)
-            })
-            .await?;
+        let sent = poll_fn(|cx| {
+            writer.poll_send(cx, |stream| send_message(stream.as_raw_fd(), piece, group))
+        })
+        .await?;
 
         if sent < piece.len() {
             writer.write_all(&piece[sent..]).await?;
@@ -274,13 +297,14 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
+    use crate::socket;
 
     #[tokio::test]
     async fn a_descriptor_arrives_with_the_frame_that_carries_it() {
         let (left, right) = UnixStream::pair().unwrap();
-        let (_, mut writer) = left.into_split();
-        let (read_half, _) = right.into_split();
-        let mut reader = BufReader::with_capacity(1024, FdReader::new(read_half));
+        let (_, mut writer) = socket::split(left).unwrap();
+        let (reader, _writer) = socket::split(right).unwrap();
+        let mut reader = BufReader::with_capacity(1024, reader);
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"the file").unwrap();
         file.rewind().unwrap();
@@ -306,9 +330,9 @@ mod tests {
     #[tokio::test]
     async fn many_descriptors_arrive_in_order_with_their_frame() {
         let (left, right) = UnixStream::pair().unwrap();
-        let (_, mut writer) = left.into_split();
-        let (read_half, _) = right.into_split();
-        let mut reader = BufReader::with_capacity(1024, FdReader::new(read_half));
+        let (_, mut writer) = socket::split(left).unwrap();
+        let (reader, _writer) = socket::split(right).unwrap();
+        let mut reader = BufReader::with_capacity(1024, reader);
         let files: Vec<std::fs::File> = (0..150)
             .map(|index| {
                 let mut file = tempfile::tempfile().unwrap();
@@ -343,9 +367,8 @@ mod tests {
     #[tokio::test]
     async fn a_read_stops_at_the_descriptor_so_it_belongs_to_the_next_frame() {
         let (left, right) = UnixStream::pair().unwrap();
-        let (_, mut writer) = left.into_split();
-        let (read_half, _) = right.into_split();
-        let mut reader = FdReader::new(read_half);
+        let (_, mut writer) = socket::split(left).unwrap();
+        let (mut reader, _writer) = socket::split(right).unwrap();
         let file = tempfile::tempfile().unwrap();
 
         writer.write_all(b"before").await.unwrap();

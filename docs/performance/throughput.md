@@ -64,9 +64,9 @@ last was answered. The server had 5 cores to use:
 
 | One worker, 14 byte response | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Requests a second, peak (higher is better) | 26,100 | 6,200 | 76,700 | 33,200 | 27,700 | 76,300 |
-| Cores used, of 5 | 3.4 | 1.6 | 2.2 | 4.2 | 1.0 | 1.9 |
-| CPU time for a request (lower is better) | 0.130 ms | 0.251 ms | 0.028 ms | 0.128 ms | 0.036 ms | 0.025 ms |
+| Requests a second, peak (higher is better) | 32,200 | 6,200 | 76,300 | 56,800 | 27,600 | 75,800 |
+| Cores used, of 5 | 3.2 | 1.6 | 2.1 | 3.8 | 1.0 | 1.9 |
+| CPU time for a request (lower is better) | 0.100 ms | 0.250 ms | 0.028 ms | 0.067 ms | 0.036 ms | 0.025 ms |
 
 Neither more nor fewer cores used is better in itself. It says how much of
 the machine the server took to give the figure above it.
@@ -77,14 +77,14 @@ the machine the server took to give the figure above it.
   and used about two.
 
 - **One Muru worker comes with an edge.** Muru accepts connections in a
-  process of its own, the edge, and that is most of why one worker used 3
-  to 4 cores. Its 33,200 requests a second under ASGI are more than
-  uvicorn's 27,700, and took four times the CPU.
+  process of its own, the edge, and that is most of why one worker used 3 to 4
+  cores. Its 56,800 requests a second under ASGI are twice uvicorn's 27,600,
+  and took nearly four times the CPU.
 
-- **CPU time for a request is the figure to compare.** It does not depend
-  on how many cores a design can put to use. By that measure Muru costs
-  about half of what gunicorn does, three and a half times what uvicorn
-  does, and about 5 times what Granian does.
+- **CPU time for a request is the figure to compare.** It does not depend on
+  how many cores a design can put to use. By that measure Muru costs two
+  fifths of what gunicorn does under WSGI, twice what uvicorn does under ASGI,
+  and about 3 times what Granian does under either.
 
 [What Muru costs a request](#what-muru-costs-a-request) says where that CPU
 time goes and what it pays for.
@@ -118,23 +118,23 @@ the 5 there were, and what that did to the requests it answered:
 
 | A 14 byte response, requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 worker | 26,100 | 6,200 | 76,700 | 33,200 | 27,700 | 76,300 |
-| 2 workers | 30,800 | 9,900 | 148,400 | 35,800 | 55,600 | 130,100 |
-| 3 workers | 33,600 | 13,200 | 193,700 | 35,600 | 81,600 | 142,000 |
-| 4 workers | 35,100 | 17,800 | 195,300 | 34,000 | 106,500 | 147,100 |
-| 4 workers compared with 1 | 1.3 times | 2.9 times | 2.5 times | 1.0 times | 3.8 times | 1.9 times |
+| 1 worker | 32,200 | 6,200 | 76,300 | 56,800 | 27,600 | 75,800 |
+| 2 workers | 39,000 | 10,000 | 149,400 | 60,200 | 55,800 | 131,300 |
+| 3 workers | 43,100 | 13,300 | 194,400 | 60,200 | 81,900 | 143,200 |
+| 4 workers | 45,300 | 17,700 | 193,700 | 58,500 | 108,000 | 144,800 |
+| 4 workers compared with 1 | 1.4 times | 2.8 times | 2.5 times | 1.0 times | 3.9 times | 1.9 times |
 
 | Cores used at the peak, of 5 | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 worker | 3.4 | 1.6 | 2.2 | 4.2 | 1.0 | 1.9 |
-| 2 workers | 4.2 | 3.0 | 4.3 | 4.7 | 2.0 | 3.2 |
-| 3 workers | 4.5 | 4.1 | 4.7 | 4.9 | 3.0 | 3.8 |
-| 4 workers | 4.7 | 4.6 | 4.9 | 4.9 | 4.0 | 4.3 |
+| 1 worker | 3.2 | 1.6 | 2.1 | 3.8 | 1.0 | 1.9 |
+| 2 workers | 4.0 | 3.0 | 4.3 | 4.3 | 2.0 | 3.3 |
+| 3 workers | 4.4 | 4.1 | 4.7 | 4.5 | 3.0 | 3.9 |
+| 4 workers | 4.5 | 4.6 | 4.9 | 4.6 | 4.0 | 4.3 |
 
 - **Muru ran into the machine first.** One ASGI worker and the edge already
-  used 4.2 of the 5 cores, so three more workers had less than one core to
-  share, and added nothing. Under WSGI the first worker left more over: the
-  cores in use rose 1.4 times, and the requests 1.3 times with them.
+  used 3.8 of the 5 cores, so three more workers had little more than one core
+  to share, and added hardly anything. Under WSGI the first worker left more
+  over: the cores in use rose 1.4 times, and the requests 1.4 times with them.
 
 - **Granian ran into it as well.** Under WSGI it used 4.7 cores with 3
   workers, and a fourth added almost nothing. It answers far more requests
@@ -160,35 +160,36 @@ it did on 3 cores, and its label the requests a second it answered:
 
 | A 14 byte response, 4 workers, requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 3 cores | 20,100 | 19,100 | 120,600 | 19,500 | 79,900 | 69,000 |
-| 4 cores | 27,200 | 25,000 | 144,800 | 26,900 | 106,700 | 91,900 |
-| 5 cores | 33,900 | 18,300 | 189,600 | 33,900 | 105,500 | 142,100 |
-| 6 cores | 39,000 | 17,800 | 170,300* | 40,200 | 104,700 | 155,200* |
-| 6 cores compared with 3 | 1.9 times | 0.9 times | 1.4 times | 2.1 times | 1.3 times | 2.2 times |
+| 3 cores | 29,000 | 19,700 | 124,200 | 35,800 | 79,900 | 69,400 |
+| 4 cores | 38,800 | 25,300 | 140,400 | 48,900 | 107,200 | 94,300 |
+| 5 cores | 45,500 | 17,600 | 194,400 | 58,600 | 107,700 | 146,600 |
+| 6 cores | 50,700 | 17,800 | 170,100* | 65,000 | 106,700 | 159,100* |
+| 6 cores compared with 3 | 1.7 times | 0.9 times | 1.4 times | 1.8 times | 1.3 times | 2.3 times |
 
 \* The load generator held this back. With 6 cores for the server it had 2,
 and used all of them.
 
 - **Muru answered more with every core it was given.** From 3 cores to 6,
-  twice as many, its 4 workers answered 1.9 times as many requests under
-  WSGI and 2.1 times under ASGI. The workers were the same throughout, so
-  it was the cores that had held it back.
+  twice as many, its 4 workers answered 1.7 times as many requests under WSGI
+  and 1.8 times under ASGI. The workers were the same throughout, so it was
+  the cores that had held it back.
 
 - **uvicorn stopped at 4 cores,** one for each of its workers. It needs
   more workers to use more cores.
 
-- **gunicorn did best with 4 cores, and lost a quarter with a fifth.** Each
-  request cost it half as much CPU time again. The threads of a worker
-  take turns with the GIL, and that probably costs more when they are
-  spread over more cores. So its other peaks on this page, taken with 5 or
-  6 cores, are not the best it can do.
+- **gunicorn did best with 4 cores, and lost nearly a third with a fifth.**
+  Each request cost it over half as much CPU time again. The threads of a
+  worker take turns with the GIL, and that probably costs more when they are
+  spread over more cores. So its other peaks on this page, taken with 5 or 6
+  cores, are not the best it can do.
 
 - **Granian outran the load generator.** Its WSGI figure for 6 cores is
   lower than for 5, and says how fast the generator was, and not Granian.
 
 More cores raise the point at which Muru stops, and leave the cost of a
-request where it was. On 6 cores Muru answered about 7,000 requests a second
-for each core it used, and uvicorn about 26,000.
+request where it was. On 6 cores Muru answered about 10,000 requests a second
+for each core it used under WSGI and 12,000 under ASGI, and uvicorn about
+27,000.
 
 ### With a handler that does some work
 
@@ -197,26 +198,26 @@ servers, on the same 5 cores:
 
 | 5 ms of Python, requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 worker | 196 | 188 | 198 | 199 | 199 | 200 |
-| 2 workers | 398 | 377 | 394 | 392 | 394 | 396 |
-| 3 workers | 592 | 557 | 585 | 579 | 580 | 580 |
-| 4 workers | 789 | 730 | 760 | 772 | 773 | 771 |
-| 4 workers compared with 1 | 4.0 times | 3.9 times | 3.8 times | 3.9 times | 3.9 times | 3.9 times |
+| 1 worker | 196 | 189 | 199 | 199 | 194 | 201 |
+| 2 workers | 395 | 376 | 393 | 392 | 392 | 395 |
+| 3 workers | 590 | 548 | 587 | 586 | 583 | 590 |
+| 4 workers | 788 | 729 | 773 | 775 | 770 | 780 |
+| 4 workers compared with 1 | 4.0 times | 3.9 times | 3.9 times | 3.9 times | 4.0 times | 3.9 times |
 
-Every server got nearly 4 times as much from 4 workers. At about 200
-requests a second for each worker, the server's own work is lost in the
-handler's: Muru's edge used 0.12 of a core with 4 workers. The lower half of
-the chart above shows the same thing from the other side: 4 workers that
-compute fill 4 cores, and a fifth and sixth core add little until there are
-workers to use them.
+Every server got nearly 4 times as much from 4 workers. At about 200 requests
+a second for each worker, the server's own work is lost in the handler's:
+Muru's edge used 0.09 of a core with 4 workers. The lower half of the chart
+above shows the same thing from the other side: 4 workers that compute fill 4
+cores, and a fifth and sixth core add little until there are workers to use
+them.
 
 ### On another machine, in another order
 
 The same benchmark was run in a Linux virtual machine on a computer with an
 Apple M4 processor, with the same versions of uvicorn and Granian. There
 uvicorn answered 277,100 requests a second with 4 workers, and Granian ASGI
-223,800. Here it is 107,100 and 148,400: both are lower, and they have
-changed places.
+223,800. Here it is 108,100 and 147,200: both are lower, and they have changed
+places.
 
 uvicorn does all its work on one thread, so it is likely to gain the most
 from a faster core, though that has not been confirmed. Whatever the cause,
@@ -252,13 +253,13 @@ resilience. The edge does much of that work inside Muru:
 | [Moving traffic between releases](../how-it-works/releases-and-traffic.md) that run side by side | the edge | the proxy, with other tools to drive it |
 | Timing each phase of a request | the edge and the worker | split between the logs of two programs |
 
-So a fair comparison puts a proxy in front of the servers that would have
-one. [As each server would be
-deployed](proxies-and-tls.md#as-each-server-would-be-deployed) does that,
-over HTTPS. With nginx connecting to it for each request, uvicorn answered
-about as many as Muru, where with nothing in front it answered three times
-as many. With a pool of connections it still answered over twice as many,
-and Granian, which needs no proxy, stayed further ahead.
+So a fair comparison puts a proxy in front of the servers that would have one.
+[As each server would be
+deployed](proxies-and-tls.md#as-each-server-would-be-deployed) does that, over
+HTTPS. With nothing in front, uvicorn answered nearly twice as many requests
+as Muru. With nginx connecting to it for each request it answered three fifths
+as many, and with a pool of connections a third more. Granian, which needs no
+proxy, stayed further ahead.
 
 ### Where the CPU goes
 
@@ -268,21 +269,22 @@ the server, and in the rest nginx was, over a Unix socket:
 
 | CPU time for a request, peak (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| No proxy: Muru's edge | 0.08 ms | none | none | 0.07 ms | none | none |
-| No proxy: workers | 0.06 ms | 0.26 ms | 0.02 ms | 0.07 ms | 0.04 ms | 0.03 ms |
-| Behind nginx: nginx | 0.04 ms | 0.05 ms | 0.03 ms | 0.04 ms | 0.03 ms | 0.03 ms |
-| Behind nginx: Muru's edge | 0.07 ms | none | none | 0.06 ms | none | none |
-| Behind nginx: workers | 0.06 ms | 0.25 ms | 0.03 ms | 0.07 ms | 0.03 ms | 0.03 ms |
+| No proxy: Muru's edge | 0.05 ms | none | none | 0.04 ms | none | none |
+| No proxy: workers | 0.05 ms | 0.26 ms | 0.03 ms | 0.04 ms | 0.04 ms | 0.03 ms |
+| Behind nginx: nginx | 0.04 ms | 0.05 ms | 0.03 ms | 0.03 ms | 0.03 ms | 0.03 ms |
+| Behind nginx: Muru's edge | 0.04 ms | none | none | 0.04 ms | none | none |
+| Behind nginx: workers | 0.05 ms | 0.25 ms | 0.03 ms | 0.04 ms | 0.03 ms | 0.03 ms |
 
-- **Half or more of Muru's cost is its edge.** The edge used 0.07 to
-  0.08 ms for a request. That is about twice what nginx used, for a proxy's
-  work and more, such as choosing a worker and timing each request.
+- **Half of Muru's cost is its edge.** The edge used 0.04 to 0.05 ms for a
+  request. That is a little more than nginx used, for a proxy's work and more,
+  such as choosing a worker and timing each request.
 
-- **The rest is not explained by features.** A Muru worker used 0.06 to
-  0.07 ms, a quarter of what a gunicorn worker did, and two to three times
-  what a worker of Granian or uvicorn did. Taking requests from the edge
-  and handing them to Python threads or an event loop has a cost of its
-  own.
+- **The rest is what a worker costs.** Under WSGI a Muru worker used 0.05 ms,
+  a fifth of what a gunicorn worker did and twice what Granian's did. Under
+  ASGI it used 0.04 ms, about as much as uvicorn's and a little more than
+  Granian's, though theirs also hold the clients' connections. Taking requests
+  from the edge and handing them to Python threads or an event loop has a cost
+  of its own.
 
 - **Muru does not need a proxy in front of it,** and then the edge is the
   only such cost.
@@ -307,16 +309,16 @@ from waiting.
 
 | 14 byte response, 4 workers (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Mean response time, back to back | 0.14 ms | 0.18 ms | 0.06 ms | 0.17 ms | 0.08 ms | 0.07 ms |
-| Mean response time, idle | 0.54 ms | 0.56 ms | 0.40 ms | 0.64 ms | 0.35 ms | 0.47 ms |
-| CPU time for a request, back to back | 0.15 ms | 0.20 ms | 0.05 ms | 0.19 ms | 0.07 ms | 0.06 ms |
-| Muru's own phases, back to back | 0.05 ms | | | 0.06 ms | | |
-| Muru's own phases, idle | 0.22 ms | | | 0.19 ms | | |
+| Mean response time, back to back | 0.12 ms | 0.19 ms | 0.06 ms | 0.14 ms | 0.08 ms | 0.07 ms |
+| Mean response time, idle | 0.53 ms | 0.54 ms | 0.39 ms | 0.61 ms | 0.34 ms | 0.48 ms |
+| CPU time for a request, back to back | 0.11 ms | 0.20 ms | 0.05 ms | 0.14 ms | 0.07 ms | 0.06 ms |
+| Muru's own phases, back to back | 0.05 ms | | | 0.05 ms | | |
+| Muru's own phases, idle | 0.23 ms | | | 0.21 ms | | |
 
-- **Back to back, a request on Muru takes about 0.1 ms longer than on
-  Granian or uvicorn, and a little less than on gunicorn.** 0.05 to
-  0.06 ms of it is Muru's own phases: routing at the edge, the crossing to
-  the worker and back, and building the environ or scope.
+- **Back to back, a request on Muru takes 0.06 to 0.07 ms longer than on
+  Granian or uvicorn, and less than on gunicorn.** 0.05 ms of it is Muru's own
+  phases: routing at the edge, the crossing to the worker and back, and
+  building the environ or scope.
 
 - **Idle, a request on Muru takes 0.1 to 0.3 ms longer than on Granian or
   uvicorn, and about as long as on gunicorn.** Some 0.2 ms of it is Muru's
@@ -345,30 +347,30 @@ times a second, over 64 connections:
 
 | CPU time for a request (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 300 a second | 0.32 ms | 0.50 ms | 0.25 ms | 0.50 ms | 0.24 ms | 0.33 ms |
-| 1,000 a second | 0.22 ms | 0.31 ms | 0.12 ms | 0.25 ms | 0.11 ms | 0.15 ms |
-| 3,000 a second | 0.18 ms | 0.27 ms | 0.07 ms | 0.23 ms | 0.09 ms | 0.07 ms |
-| 10,000 a second | 0.15 ms | 0.32 ms | 0.06 ms | 0.19 ms | 0.06 ms | 0.06 ms |
-| Peak | 0.14 ms | 0.26 ms | 0.02 ms | 0.15 ms | 0.04 ms | 0.03 ms |
+| 300 a second | 0.42 ms | 0.50 ms | 0.25 ms | 0.50 ms | 0.26 ms | 0.33 ms |
+| 1,000 a second | 0.19 ms | 0.31 ms | 0.12 ms | 0.20 ms | 0.11 ms | 0.15 ms |
+| 3,000 a second | 0.14 ms | 0.27 ms | 0.07 ms | 0.18 ms | 0.08 ms | 0.07 ms |
+| 10,000 a second | 0.12 ms | 0.32 ms | 0.07 ms | 0.12 ms | 0.06 ms | 0.06 ms |
+| Peak | 0.10 ms | 0.26 ms | 0.03 ms | 0.08 ms | 0.04 ms | 0.03 ms |
 
 | Mean response time (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 300 a second | 0.52 ms | 0.47 ms | 0.37 ms | 0.63 ms | 0.29 ms | 0.46 ms |
-| 1,000 a second | 0.23 ms | 0.25 ms | 0.17 ms | 0.24 ms | 0.17 ms | 0.19 ms |
-| 3,000 a second | 0.22 ms | 0.27 ms | 0.10 ms | 0.25 ms | 0.13 ms | 0.12 ms |
-| 10,000 a second | 0.35 ms | 0.70 ms | 0.12 ms | 0.42 ms | 0.16 ms | 0.15 ms |
+| 300 a second | 0.54 ms | 0.51 ms | 0.37 ms | 0.61 ms | 0.31 ms | 0.46 ms |
+| 1,000 a second | 0.22 ms | 0.26 ms | 0.18 ms | 0.21 ms | 0.17 ms | 0.20 ms |
+| 3,000 a second | 0.17 ms | 0.27 ms | 0.10 ms | 0.21 ms | 0.12 ms | 0.12 ms |
+| 10,000 a second | 0.28 ms | 0.69 ms | 0.12 ms | 0.32 ms | 0.16 ms | 0.15 ms |
 
-- **A request costs far more CPU at a low rate than at the peak,** on
-  every server. At 300 a second it was twice as much on gunicorn, 2 to 3
-  times on Muru, and 7 to 12 times on uvicorn and Granian.
+- **A request costs far more CPU at a low rate than at the peak,** on every
+  server. At 300 a second it was twice as much on gunicorn, 4 to 6 times on
+  Muru, and 7 to 12 times on uvicorn and Granian.
 
-- **So the servers are closer at an ordinary rate than their peaks
-  suggest.** A Granian WSGI request used under a fifth of the CPU of a Muru
-  one at peak, and four fifths of it at 300 a second.
+- **So the servers are closer at an ordinary rate than their peaks suggest.**
+  A Granian WSGI request used a quarter of the CPU of a Muru one at peak, and
+  three fifths of it at 300 a second.
 
-- **Either way it is little CPU.** At 1,000 requests a second Muru used
-  about a quarter of one core for its own work, and Granian and uvicorn
-  about an eighth.
+- **Either way it is little CPU.** At 1,000 requests a second Muru used about
+  a fifth of one core for its own work, and Granian and uvicorn about an
+  eighth.
 
 To work out what a server costs at your own rate, measure it at that rate.
 The cost at the peak promises too much.
@@ -405,24 +407,23 @@ half of the most it could answer:
 
 | 14 byte response (lower is better, except as said) | WSGI, `run` | WSGI, `serve` | WSGI, daemon | ASGI, `run` | ASGI, `serve` | ASGI, daemon |
 | --- | --- | --- | --- | --- | --- | --- |
-| Mean response time, back to back | 0.17 ms | 0.14 ms | 0.14 ms | 0.22 ms | 0.17 ms | 0.17 ms |
-| Mean response time, idle | 0.49 ms | 0.57 ms | 0.54 ms | 0.52 ms | 0.63 ms | 0.64 ms |
-| Requests a second, peak (higher is better) | 18,300 | 35,500 | 35,000 | 17,300 | 34,100 | 33,800 |
-| CPU time for a request, peak | 0.26 ms | 0.13 ms | 0.14 ms | 0.28 ms | 0.14 ms | 0.15 ms |
-| Muru's own time, empty handler at half of capacity | 0.28 ms | 0.25 ms | 0.25 ms | 0.30 ms | 0.30 ms | 0.30 ms |
+| Mean response time, back to back | 0.14 ms | 0.12 ms | 0.12 ms | 0.17 ms | 0.14 ms | 0.14 ms |
+| Mean response time, idle | 0.53 ms | 0.54 ms | 0.53 ms | 0.57 ms | 0.62 ms | 0.61 ms |
+| Requests a second, peak (higher is better) | 23,000 | 46,700 | 45,600 | 25,300 | 60,300 | 58,600 |
+| CPU time for a request, peak | 0.21 ms | 0.10 ms | 0.10 ms | 0.19 ms | 0.08 ms | 0.08 ms |
+| Muru's own time, empty handler at half of capacity | 0.26 ms | 0.21 ms | 0.21 ms | 0.31 ms | 0.29 ms | 0.30 ms |
 
-`muructl serve` and the daemon measured alike. `muructl run` answered
-about half as many requests a second at peak, and used about twice the CPU
-for each: 0.26 against 0.14 ms under WSGI, and 0.28 against 0.15 ms under
-ASGI. Both the edge and the workers used more CPU for a request, and
-profiles of each under `muructl run` put the difference in the request's
-record.
+`muructl serve` and the daemon measured alike. `muructl run` answered half as
+many requests a second at peak or fewer, and used at least twice the CPU for
+each: 0.21 against 0.10 ms under WSGI, and 0.19 against 0.08 ms under ASGI.
+Both the edge and the workers used more CPU for a request, and profiles of
+each under `muructl run` put the difference in the request's record.
 
-The record costs about a tenth of a millisecond a request, so it shows
-only where the handler does almost nothing. With a handler that computes
-for a millisecond or more, the three measured within a few hundredths of a
-millisecond of each other. At 300 requests a second `muructl run` was even
-the quickest of the three by a little, for a reason that has not been
+The record costs about a tenth of a millisecond a request, so it shows only
+where the handler does almost nothing. With a handler that computes for a
+millisecond or more, the three measured within a few hundredths of a
+millisecond of each other. At 300 requests a second `muructl run` was even the
+quickest of the three by a little under ASGI, for a reason that has not been
 found.
 
 Never benchmark Muru under `muructl run`. A figure from it is the cost
@@ -432,10 +433,10 @@ configured as it will be deployed.
 
 ## When that cost matters
 
-A fixed cost matters in proportion to what it is added to. Added to a
-handler that returns at once it is two fifths of the response time. Added
-to a handler that takes a millisecond it is about 8%, to one that takes
-5 ms about 2.5%, and to one that takes 20 ms under 1%.
+A fixed cost matters in proportion to what it is added to. Added to a handler
+that returns at once it is a third to a half of the response time. Added to a
+handler that takes a millisecond it is about 7%, to one that takes 5 ms about
+2.5%, and to one that takes 20 ms under 1%.
 
 ```{image} ../images/performance/muru-share.svg
 :alt: Muru's own time as a percentage of the response time, by the handler's CPU time, for WSGI and ASGI at 50 percent of capacity
@@ -452,16 +453,16 @@ the client saw:
 
 | Handler CPU (lower is better in every column) | Muru's own time, WSGI | Share of the response, WSGI | Muru's own time, ASGI | Share of the response, ASGI |
 | --- | --- | --- | --- | --- |
-| 0 ms | 0.25 ms | 39% | 0.30 ms | 40% |
-| 1 ms | 0.10 ms | 8.0% | 0.11 ms | 7.8% |
-| 5 ms | 0.14 ms | 2.5% | 0.12 ms | 2.3% |
+| 0 ms | 0.21 ms | 34% | 0.30 ms | 46% |
+| 1 ms | 0.09 ms | 6.8% | 0.09 ms | 6.6% |
+| 5 ms | 0.14 ms | 2.6% | 0.12 ms | 2.2% |
 | 20 ms | 0.17 ms | 0.8% | 0.15 ms | 0.7% |
 
-Muru's own time is largest for the handler that does nothing because half
-of that handler's capacity is about 17,000 requests a second, which keeps
-the edge busy. It is also a little larger for the 5 and 20 ms handlers than
-for the 1 ms one. They are sent fewer requests a second, so the edge and
-the workers [sleep more often between
+Muru's own time is largest for the handler that does nothing because half of
+that handler's capacity is 22,000 to 24,000 requests a second, which keeps the
+edge busy. It is also a little larger for the 5 and 20 ms handlers than for
+the 1 ms one. They are sent fewer requests a second, so the edge and the
+workers [sleep more often between
 them](#what-a-request-costs-as-the-load-grows).
 
 The cost dominates in two kinds of workload:

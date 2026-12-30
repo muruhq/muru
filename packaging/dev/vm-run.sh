@@ -141,7 +141,9 @@ case "$action" in
     bench)
         # The extension is built optimized, as a wheel is. With
         # --baseline REV, that revision is built the same way beside this
-        # one and measured as muru-baseline.
+        # one and measured as muru-baseline. muructl is a plain release
+        # build here, without the profile-guided optimization a wheel has,
+        # so that the two are alike whatever REV is.
 
         baseline=
 
@@ -171,10 +173,12 @@ case "$action" in
         ;;
     pages | free-threading)
         # The measurements behind the documentation's Performance, WSGI vs
-        # ASGI and Free threading pages: Muru and the extension built
-        # optimized, uvicorn with the event loop and parser it is deployed
-        # with.
-        cargo build --release -p muructl
+        # ASGI and Free threading pages: muructl built with
+        # profile-guided optimization, as a release's is, the extension
+        # built optimized, uvicorn with the event loop and parser it is
+        # deployed with.
+        rustup component add llvm-tools-preview
+        just pgo
         command -v oha >/dev/null || cargo install oha --locked
         # The client that holds event streams open for the mixed scenario.
         cargo build --release --manifest-path bench/pages/held/Cargo.toml
