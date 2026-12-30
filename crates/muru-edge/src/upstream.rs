@@ -130,6 +130,17 @@ enum Admission {
     Closed,
 }
 
+/// The claim on an ejected address's one trial request. Dropped with no
+/// outcome, because the client left first or its body broke off, it leaves
+/// the address due another.
+struct Trial(Arc<Address>);
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("upstream state poisoned").trying = false;
+    }
+}
+
 /// One address of an upstream, with its connections and its health.
 struct Address {
     text: String,
@@ -202,15 +213,15 @@ impl Address {
 
     /// Claim the one trial request an ejected address gets once its time
     /// is up.
-    fn claim_trial(&self) -> bool {
+    fn claim_trial(self: &Arc<Self>) -> Option<Trial> {
         let mut state = self.state.lock().expect("upstream state poisoned");
 
         if state.trying {
-            return false;
+            return None;
         }
 
         state.trying = true;
-        true
+        Some(Trial(Arc::clone(self)))
     }
 
     /// A request got its response head: the address is in service, and
@@ -1433,9 +1444,13 @@ pub async fn handle(
         // An address due a trial takes one request at a time; the claim
         // is made here, so an address never tried keeps none.
 
-        if admission == Admission::Trial && !address.claim_trial() {
-            continue;
-        }
+        let _trial = match admission {
+            Admission::Trial => match address.claim_trial() {
+                Some(trial) => Some(trial),
+                None => continue,
+            },
+            _ => None,
+        };
 
         // Section 4.13: the server closed a kept connection as the request
         // went out on it, so the request goes once more on a new one to
@@ -2082,8 +2097,17 @@ mod tests {
         // A trial in flight closes it to the rest, and its success puts
         // it back in service.
 
-        assert!(shared.addresses[1].claim_trial());
+        let trial = shared.addresses[1].claim_trial();
+        assert!(trial.is_some());
+        assert!(shared.addresses[1].claim_trial().is_none());
         assert_eq!(texts(later).len(), 1);
+
+        // One whose client left says nothing of the address, which is due
+        // another.
+
+        drop(trial);
+        assert_eq!(texts(later).len(), 2);
+        let _trial = shared.addresses[1].claim_trial();
         shared.addresses[1].succeeded("legacy@r1");
         assert!(
             texts(later)
