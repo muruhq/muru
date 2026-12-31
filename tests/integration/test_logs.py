@@ -288,9 +288,30 @@ def test_sigusr1_reopens_the_daemons_own_log(tmp_path: Path) -> None:
         wait_for(daemon_log.exists)
         os.rename(daemon_log, daemon_log.with_suffix(".log.1"))
         os.kill(pid, signal.SIGUSR1)
-        wait_for(lambda: daemon_log.exists() and "reopened the log files" in daemon_log.read_text())
+
+        try:
+            wait_for(
+                lambda: daemon_log.exists() and "reopened the log files" in daemon_log.read_text()
+            )
+        except AssertionError:
+            # Whether the daemon missed the signal, was slow or wrote the
+            # line elsewhere, which one failure did not say (issue 1473).
+
+            for command in (
+                ["ps", "-o", "pid,stat,etime,time,args", "-p", str(pid)],
+                [str(muructl), "status"],
+            ):
+                asked = subprocess.run(
+                    command, capture_output=True, text=True, timeout=60, env=environment
+                )
+                print(command, asked.returncode, asked.stdout, asked.stderr, sep="\n")
+
+            for path in sorted(daemon_log.parent.glob("daemon.log*")):
+                print(f"{path.name}:\n{path.read_text()}")
+
+            raise
     finally:
-        subprocess.run(
+        stopped = subprocess.run(
             [str(muructl), "daemon", "stop", "--shutdown"],
             capture_output=True,
             text=True,
@@ -298,3 +319,4 @@ def test_sigusr1_reopens_the_daemons_own_log(tmp_path: Path) -> None:
             timeout=60,
             env=environment,
         )
+        print("daemon stop:", stopped.returncode, stopped.stdout, stopped.stderr)

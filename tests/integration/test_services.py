@@ -171,7 +171,10 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
     current = daemon.base / "logs" / "services" / "worker.log"
     wait_for(lambda: "reloaded" in current.read_text())
     assert "worker 0 of copy 0" not in current.read_text()
-    assert len(list(current.parent.glob("worker.log.*"))) == 1
+
+    # While the rotated file is compressed there is a second one beside it.
+
+    wait_for(lambda: len(list(current.parent.glob("worker.log.*"))) == 1)
 
     # Status says by its exit status whether the services run.
 

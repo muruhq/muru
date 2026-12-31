@@ -97,11 +97,17 @@ def leftovers(
     remove it, which a test that kills an instance on purpose removes
     itself (issue 1036). What an instance that has just gone leaves is
     given a moment to go too, as a host does once it sees its run has
-    ended."""
+    ended.
+
+    One look can take three seconds by itself, since muructl asks every
+    running instance what it supervises and one may not answer. So the
+    last look is one that began after the moment, and not one that ended
+    after it, which can tell of its beginning."""
 
     deadline = time.monotonic() + 3
 
     while True:
+        last = time.monotonic() > deadline
         answer = muructl("list", "--orphans", "--label", wanted) or {}
         rows = [
             row
@@ -114,7 +120,7 @@ def leftovers(
         ]
         orphans = answer.get("orphans", [])
 
-        if not (rows or orphans) or time.monotonic() > deadline:
+        if not (rows or orphans) or last:
             return rows, orphans
 
         time.sleep(0.2)
