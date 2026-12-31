@@ -40,7 +40,7 @@ Names start with `muru_`. Where they apply, labels name the application
 
 | Metric | Kind | Labels | Holds |
 | --- | --- | --- | --- |
-| `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
+| `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, or the client left before the response began, which is `4xx` with the reason [`client_gone`](logging.md#clients-that-leave-before-the-response), and `client_class` is the request's [class](client-classes.md) |
 | `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served, in buckets from 1 ms to 300 s |
 | `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 300 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
 | `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) as its worker first handed it to Python: a sign of contention, not the time lost to it; in buckets from 1 µs to 10 s; absent for workers without a GIL |
@@ -140,6 +140,15 @@ after routing it to an application, for a rate limit, a method
 restriction or maintenance, carries that application's labels. One
 answered from a static directory carries none, including one a [client
 class's route](overlays.md#what-an-overlay-changes) sends to a snapshot.
+
+A request whose client left before the response is not an error, and an
+error rate made from the `5xx` class does not count it. In an overload
+that is what most requests may come to, with few or no 5xx beside them,
+so watch it as well:
+
+```
+sum(rate(muru_requests_total{reason="client_gone"}[5m])) / sum(rate(muru_requests_total[5m]))
+```
 
 A family is reported under the daemon, `muructl serve` and `muructl run`
 alike unless its row ends by saying otherwise: "under the daemon" for

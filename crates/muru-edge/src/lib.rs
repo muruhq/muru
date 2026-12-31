@@ -1124,6 +1124,7 @@ impl Drainer {
 
         while Arc::strong_count(&self.shared.connections) > 1 {
             if tokio::time::Instant::now() >= deadline {
+                self.shared.access_log.cutting();
                 return false;
             }
 
@@ -2712,7 +2713,11 @@ async fn serve<I>(
 
                     match outcome.verdict {
                         ratelimit::Verdict::Allow => {}
-                        ratelimit::Verdict::Delay(wait) => tokio::time::sleep(wait).await,
+                        ratelimit::Verdict::Delay(wait) => {
+                            let pending = link::Pending::new(&context, &parts);
+                            tokio::time::sleep(wait).await;
+                            pending.over();
+                        }
                         ratelimit::Verdict::Reject { limit, retry_after } => {
                             break link::reject(
                                 &parts,
@@ -2767,6 +2772,7 @@ async fn serve<I>(
                     hops.push(auth.path.clone());
                     checks += 1;
                     context.hops = hops.clone();
+                    let pending = link::Pending::new(&context, &parts);
                     let outcome = auth::check(
                         &auth,
                         auth::Check {
@@ -2790,6 +2796,7 @@ async fn serve<I>(
                         },
                     )
                     .await;
+                    pending.over();
 
                     match outcome {
                         auth::Outcome::Allowed { copied, result } => {

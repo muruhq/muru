@@ -415,15 +415,15 @@ def test_a_timeouts_evidence_is_in_the_failed_requests_record() -> None:
     errors = next(panel for panel in soft["panels"] if panel["name"] == "errors")
     assert errors["tables"][0]["caption"].startswith("request.soft_timeout at ")
 
-    # Each held request has the deadline's stack, then the kill's, with the
+    # Each held request has the deadline's stack and the kill's, with the
     # other request's thread beside its own and a link to its record.
 
     ids = [found["request_id"] for found in killed]
 
     for found, other in zip(killed, reversed(ids), strict=True):
         kinds = [capture["kind"] for capture in found["captures"]]
-        assert kinds[0] == "request.past_deadline" and "worker.timeout_killed" in kinds, kinds
-        deadline = found["captures"][0]
+        assert "request.past_deadline" in kinds and "worker.timeout_killed" in kinds, kinds
+        deadline = next(c for c in found["captures"] if c["kind"] == "request.past_deadline")
         assert "time.sleep(float" in deadline["stack"], deadline
         kill = next(c for c in found["captures"] if c["kind"] == "worker.timeout_killed")
         assert kill["worker"] == "0" and kill["pid"] > 0 and "hard timeout" in kill["reason"]
@@ -431,9 +431,13 @@ def test_a_timeouts_evidence_is_in_the_failed_requests_record() -> None:
         assert [thread["request_id"] for thread in kill["threads"]] == [other], kill
         assert kill["related"] == [other]
 
-        # Its worker died before sending its part, which the record says.
+        # The worker may have sent its part as it gave the request up, with
+        # the soft timeout's capture, or died before it could, which the
+        # record says.
 
-        assert found["worker_part"] == "missing"
+        assert found["worker_part"] == (
+            "arrived" if kinds[0] == "request.soft_timeout" else "missing"
+        ), found
 
 
 def record(

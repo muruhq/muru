@@ -7,7 +7,7 @@ it fires:
 | --- | --- | --- | --- |
 | `header_read` | 30s | from the connection's first byte to a complete request head | the connection is closed |
 | `queue` | 5s | from arrival to a worker thread picking the request up | 503 `queue_full` with `Retry-After: 1`, or `cold_start_timeout` when the group had no worker and none started |
-| `deadline` | 60s | from arrival to the response head | 504 `deadline`; the worker is told to abandon the request |
+| `deadline` | 60s | from arrival to the response head | 504 `deadline`; the worker is told to abandon the request, and its place is free for another once it has |
 | `body_idle` | 60s | between two chunks of a streamed request body | 408 `client_timeout` if no response has started |
 | `response_idle` | 60s | between two chunks of a streamed response | the response is cut off and the connection closed |
 | `keep_alive` | 20s | an idle keep-alive connection waiting for its next request | the connection is closed (see the [connections guide](connections.md)) |

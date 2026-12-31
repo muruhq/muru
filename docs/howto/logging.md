@@ -293,6 +293,29 @@ A request that never reached a worker, as one answered with a 503
 05:42:27.903 503 GET /report 158B 5.00s queue=5.00s reason=queue_full id=01M5P6X4HQ740HFT2N80MAV4YV
 ```
 
+### Clients that leave before the response
+
+A client that closes its connection before the response has begun, such as
+a browser whose visitor gave up or a proxy whose own timeout ran out, is
+sent nothing. Its request gets a line all the same, with the status 499
+and the reason `client_gone`:
+
+```
+05:42:30.120 499 GET /report 0B 2.00s queue=2.00s reason=client_gone id=01M5P6X6PG740HFT2N80MAV4YV
+05:42:31.480 499 GET /report 0B 2.00s queue=1.31s app=690ms reason=client_gone worker=0 id=01M5P6X81R740HFT2N80MAV4YV
+```
+
+The first was still waiting for a worker, so the application never saw
+it. The second had been given to worker 0, 690 ms before its client left.
+The total time is how long the client waited before it gave up. Many of
+these with a long `queue=` say that the application is overloaded, and
+many with a long `app=` that it is slow.
+
+A client that leaves once the response has begun has the line it would
+have had, with the application's status and the bytes sent by then.
+
+### The lines of a WebSocket
+
 A WebSocket has two lines with the same request id. The first is written
 when the application accepts it, with the 101 and the handshake's time;
 the second when it closes, with how long it was open, the bytes sent to
@@ -304,6 +327,8 @@ received from the client and sent to it:
 05:47:26.402 101 GET /ws/chat/42 12kB 5m03s websocket=closed by=client code=1000 received=12 sent=40 worker=0 id=01M5P6WZD3740HFT2N80MAV4YV
 ```
 
+### Which requests get a line
+
 `--access-log` chooses which requests get a line, as a list of [request
 filters](request-filters.md) separated by commas. A request that matches
 one of them gets its line:
@@ -311,7 +336,7 @@ one of them gets its line:
 | Value | Effect |
 | --- | --- |
 | `all` (default) | every request |
-| `errors` | 4xx and 5xx responses except 404, and WebSockets that closed other than normally or going away |
+| `errors` | 4xx and 5xx responses except 404 and [499](#clients-that-leave-before-the-response), and WebSockets that closed other than normally or going away |
 | `http-errors` | every 4xx and 5xx response |
 | `http-errors:5xx`, `http-errors:404` | the responses with a status of that class, or with that one status |
 | `slow` | requests that took a second or more |
@@ -368,7 +393,8 @@ A JSON line has these fields:
 ```
 
 `reason` is empty for responses the application produced and names the
-cause for ones Muru generated; the [error responses](../reference/errors.md)
+cause for ones Muru generated, and is `client_gone` for a [client that
+left before the response](#clients-that-leave-before-the-response); the [error responses](../reference/errors.md)
 page lists them. `app` and `release` name what served the request, `host`
 is the name the request matched its virtual host with, or else the host
 the client asked for, `virtual_host` is that host's name in the

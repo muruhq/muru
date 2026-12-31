@@ -1010,13 +1010,23 @@ impl Channel {
     }
 
     /// The request's task runs on the event loop for the first time
-    /// (section 5.3): its wait for the loop is over.
-    fn running(&self) {
+    /// (section 5.3): its wait for the loop is over. Returns false for a
+    /// request the edge gave up meanwhile, which is ended here and not
+    /// started, since nobody wants its response (section 5.5).
+    fn running(&self, py: Python<'_>) -> bool {
         self.off_the_loop();
 
         if let Some(timing) = &self.timing {
             timing.running();
         }
+
+        if !self.receiver.inbox().closed {
+            return true;
+        }
+
+        self.state.lock().expect("send state poisoned").body_ended = true;
+        let _ = self.enqueue(py, vec![crate::link::given_up(), Outgoing::Finished]);
+        false
     }
 
     /// Take one response message. Returns None when it was queued, or a

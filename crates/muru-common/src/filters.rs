@@ -436,7 +436,8 @@ pub fn parse_status(text: &str) -> Result<RangeInclusive<u16>, String> {
 }
 
 /// The filters Muru defines. `access_log = ['errors', 'slow']` is every
-/// response with a 4xx or 5xx status but 404, every WebSocket that ended
+/// response with a 4xx or 5xx status but 404 and 499, the status of a
+/// request whose client left before its response, every WebSocket that ended
 /// other than in order, and every request of a second or more.
 fn builtin() -> Vec<Filter> {
     let named = |name: &str| Entry {
@@ -462,10 +463,16 @@ fn builtin() -> Vec<Filter> {
         Filter {
             name: "errors".to_owned(),
             any_of: vec![named("http-errors"), named("websocket-errors")],
-            none_of: vec![Entry {
-                text: "http-errors:404".to_owned(),
-                asks: Asks::HttpErrors(404..=404),
-            }],
+            none_of: vec![
+                Entry {
+                    text: "http-errors:404".to_owned(),
+                    asks: Asks::HttpErrors(404..=404),
+                },
+                Entry {
+                    text: "http-errors:499".to_owned(),
+                    asks: Asks::HttpErrors(499..=499),
+                },
+            ],
             ..Filter::default()
         },
         Filter {
@@ -1285,7 +1292,8 @@ mod tests {
         let matches =
             |text: &str, facts| any(&set, &[text], Reach::Operator, PathOf::Client, facts);
 
-        // A 404 is an HTTP error and the one that `errors` leaves out.
+        // A 404 and a 499, the client having left, are HTTP errors and the
+        // two that `errors` leaves out.
 
         for (status, http, errors) in [
             (200, false, false),
@@ -1293,6 +1301,7 @@ mod tests {
             (403, true, true),
             (404, true, false),
             (405, true, true),
+            (499, true, false),
             (502, true, true),
         ] {
             assert_eq!(matches("errors", request(status, 5)), errors, "{status}");
