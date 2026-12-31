@@ -9,6 +9,109 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a50 (2026-12-31)
+
+### Added
+
+- Added the `loop` setting, `asyncio` or `uvloop`, which chooses the event loop
+  that ASGI and gRPC applications run on, for an application or for one of its
+  worker groups, with `--loop` on `muructl run`, `serve`, `deploy` and `app set`.
+  The project adds uvloop to its own dependencies, and a release that asks for it
+  and cannot import it fails with a message that says so. ([#1446](https://github.com/muruhq/muru/issues/1446))
+- Added `max_queued_requests`, which limits how many requests may wait for a
+  worker at once in the whole edge (2500 unless set, 500 under `muructl serve`),
+  an application or a worker group: one more is answered 503 `queue_full` at
+  once, so an overload can no longer fill the memory of the edge. `muructl status`
+  shows the limit, and the metrics `muru_queue_limit` and
+  `muru_queue_refused_total` have it and what it refused. ([#1509](https://github.com/muruhq/muru/issues/1509))
+
+### Changed
+
+- Reduced the CPU time a WSGI worker uses to pass a request between its threads,
+  so that applications with very quick handlers serve more requests a second when
+  the machine is at its limit. ([#1486](https://github.com/muruhq/muru/issues/1486))
+- Changed `gil_wait_ms` and `gil_waits` in the access log, and
+  `muru_request_gil_wait_seconds`, to count an ASGI request's wait for the GIL only
+  as it starts. Its waits to run again are in `loop_held_ms` and
+  `muru_request_loop_held_seconds`. ([#1488](https://github.com/muruhq/muru/issues/1488))
+- Reduced the CPU time the edge and the workers use to pass a request between
+  them, so that applications with very quick handlers serve more requests a second
+  when the machine is at its limit. ([#1499](https://github.com/muruhq/muru/issues/1499))
+- Reduced the CPU time the edge uses to count each request in its metrics. ([#1500](https://github.com/muruhq/muru/issues/1500))
+- Reduced the memory the edge allocates and copies for each request, which lowers
+  the CPU time it uses, most of all for requests with many headers. ([#1501](https://github.com/muruhq/muru/issues/1501))
+- Reduced the CPU time a worker uses to start an ASGI request, most of all with
+  asyncio's event loop and on free-threaded Python. Applications with quick
+  handlers serve more requests a second, and a busy worker has fewer threads. ([#1503](https://github.com/muruhq/muru/issues/1503))
+- Built the `muructl` wheels with profile-guided optimization, trained on the
+  kinds of requests a busy site has. The edge uses up to a quarter less CPU time
+  for a small request. ([#1504](https://github.com/muruhq/muru/issues/1504))
+- Changed the reason of a request answered 503 because it waited for a worker for
+  the whole queue timeout from `queue_full` to `queue_timeout`; `queue_full` is now
+  a request refused because too many were waiting already. An alert, filter or
+  error page that names `queue_full` may need all three. ([#1509](https://github.com/muruhq/muru/issues/1509))
+- Changed how long a request waits for a worker in an overload: while none has
+  had one within a tenth of `queue_timeout` for half of it, a request may wait a
+  fifth of `queue_timeout`, 1 second by default where it was 5, and one that would
+  not be reached in time is refused at once, both with 503 `queue_too_slow`. A
+  service whose clients are content to wait longer than that needs a longer
+  `queue_timeout`. ([#1509](https://github.com/muruhq/muru/issues/1509))
+- A request whose client leaves before the response has begun now has a line in
+  the access log and is counted in `muru_requests_total`, with the status 499 and
+  the reason `client_gone`. It is not an error: no error rate counts it, and
+  `access_log = "errors"` leaves it out. ([#1511](https://github.com/muruhq/muru/issues/1511))
+
+### Fixed
+
+- Fixed `max_header_bytes` for limits under 8KB, with which a request head of up
+  to 8KB was accepted. A request head is now refused with a 431 from one byte
+  over the limit, whatever the limit is. ([#1470](https://github.com/muruhq/muru/issues/1470))
+- Fixed the message with which `muructl apply` refuses a release that already
+  exists with different settings, which could leave out what differed or be empty.
+  It now names each setting that differs, with the worker group or the mount it
+  belongs to. ([#1480](https://github.com/muruhq/muru/issues/1480))
+- Fixed a worker with an event loop going silent while a call into C kept the GIL,
+  if word for a waiting ASGI request arrived meanwhile: `muructl requests` now goes
+  on saying which request holds the GIL. ([#1488](https://github.com/muruhq/muru/issues/1488))
+- Fixed an ASGI application losing the next message sent to it, such as one on a
+  WebSocket, after a `receive()` that timed out or was cancelled. ([#1489](https://github.com/muruhq/muru/issues/1489))
+- Fixed the runtime library failing to load on Linux systems with glibc 2.28 or
+  2.29, such as RHEL 8, with `undefined symbol: gettid`. ([#1506](https://github.com/muruhq/muru/issues/1506))
+- Fixed a worker being sent more requests than it has places for when clients
+  left before their responses: the place of an abandoned request is now free once
+  the worker has finished with it, and a request whose client left before the
+  application started on it is never started. In an overload, abandoned requests
+  no longer run in place of those whose clients are still waiting, and the queue
+  timeout applies. ([#1510](https://github.com/muruhq/muru/issues/1510))
+- Fixed an application not being told that its client had left while a response
+  was being streamed, so that an endless one, such as an event stream, kept its
+  place in the worker for good: an ASGI application now receives
+  `http.disconnect`, and a WSGI application's iteration stops and its `close()` is
+  called. ([#1512](https://github.com/muruhq/muru/issues/1512))
+- Fixed an address of an HTTP upstream never being tried again after it was set
+  aside for failures, when the client of its trial request left before the
+  upstream answered. ([#1513](https://github.com/muruhq/muru/issues/1513))
+
+### Documentation
+
+- Measured the servers on the Performance pages again, on a Linux machine, and
+  rewrote the pages to show where the design of each server meets its limits
+  rather than which is fastest. Performance is now a short page, which starts
+  from one worker of each server and then has each as it would be deployed for
+  HTTPS. The pages under it are on throughput, proxies and TLS, workers and load
+  balancing, WSGI and ASGI under load, free threading, and benchmarking your own
+  application, and take the place of the WSGI vs ASGI and Free threading pages.
+  A Scaling model page has an experimental calculator, which estimates how many
+  requests a second Muru could answer with your application, workers and cores,
+  and shows where a request's time goes. ([#1495](https://github.com/muruhq/muru/issues/1495))
+- Corrected the requests a second on the performance pages, which had counted the
+  requests still unanswered when a measurement ended: handlers that take
+  milliseconds, on one worker, come out up to 9% lower. ([#1516](https://github.com/muruhq/muru/issues/1516))
+- Added a performance page on overload: what becomes of the requests, and of the
+  server, when Muru, gunicorn, uvicorn and Granian are sent half as many requests
+  again as they can serve, or a burst, and what to set in Muru.
+
+
 ## 0.1.0a49 (2026-12-25)
 
 ### Added
