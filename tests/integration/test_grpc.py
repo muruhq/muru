@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from collections.abc import Iterator
 from concurrent import futures
 from dataclasses import dataclass
@@ -88,8 +89,10 @@ def generate(project: Path) -> tuple[ModuleType, ModuleType]:
     return greeter_pb2, greeter_pb2_grpc
 
 
-@pytest.fixture(scope="module")
-def service(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Service]:
+@pytest.fixture(scope="module", params=support.EVENT_LOOPS)
+def service(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Service]:
     base = tmp_path_factory.mktemp("grpc")
     project = base / "project"
     shutil.copytree(FIXTURE, project, ignore=shutil.ignore_patterns("__pycache__"))
@@ -100,7 +103,7 @@ def service(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Service]:
         workers=2,
         threads=2,
         chdir=None,
-        args=["--https"],
+        args=["--https", *support.loop_args(request.param)],
         env={"MURU_STATE_DIR": str(cache), "CAROOT": str(base / "caroot")},
         https=True,
     )
@@ -178,11 +181,73 @@ def test_statuses_from_the_handler_and_the_edge(service: Service) -> None:
     assert missing.value.details() == "Method not found: /demo.Greeter/Nope"
 
 
+def test_a_call_over_the_limit_on_those_that_wait_is_unavailable(
+    service: Service, tmp_path: Path
+) -> None:
+    """Issue 1509: with one place in the worker and one in the queue, the
+    third call is refused at once."""
+
+    instance = support.start(
+        str(service.project),
+        workers=1,
+        chdir=None,
+        args=["--concurrency", "1", "--max-queued-requests", "1"],
+        env={"MURU_STATE_DIR": str(tmp_path / "cache")},
+    )
+
+    def waiting() -> bool:
+        url = f"http://127.0.0.1:{instance.dashboard_port}/metrics"
+
+        with urllib.request.urlopen(url, timeout=10) as response:
+            depths = [
+                line
+                for line in response.read().decode().splitlines()
+                if "muru_queue_depth{" in line
+            ]
+
+        return any(line.endswith(" 1") for line in depths)
+
+    try:
+        channel = grpc.insecure_channel(f"127.0.0.1:{instance.port}")
+        stub = service.rpc.GreeterStub(channel)
+        calls = [stub.SayHello.future(service.pb.Hello(name="slow"), timeout=20)]
+        calls.append(stub.SayHello.future(service.pb.Hello(name="slow"), timeout=20))
+        until = time.monotonic() + 3
+
+        while not waiting():
+            assert time.monotonic() < until, "no call waits"
+            time.sleep(0.05)
+
+        started = time.monotonic()
+
+        with pytest.raises(grpc.RpcError) as refused:
+            stub.SayHello(service.pb.Hello(name="refused"), timeout=10)
+
+        assert time.monotonic() - started < 1
+        assert refused.value.code() == grpc.StatusCode.UNAVAILABLE
+        assert refused.value.details() == "Too many requests are waiting for a worker already."
+        assert [call.result().message for call in calls] == ["Hello slow"] * 2
+    finally:
+        instance.stop()
+
+
 def test_calls_are_balanced_across_the_workers(service: Service) -> None:
+    # The handler of an earlier test's call runs on for some seconds past the
+    # call's deadline, and while it does its worker has a place less and is
+    # the second choice (issue 1510).
+
     stub = service.stub()
-    replies = [stub.Whoami(service.pb.Hello(), timeout=10).message for _ in range(8)]
-    pids = {reply.split()[0] for reply in replies}
-    assert len(pids) == 2, "one connection's calls go to both workers"
+    until = time.monotonic() + 10
+
+    while True:
+        replies = [stub.Whoami(service.pb.Hello(), timeout=10).message for _ in range(8)]
+        pids = {reply.split()[0] for reply in replies}
+
+        if len(pids) == 2:
+            break
+
+        assert time.monotonic() < until, "one connection's calls go to both workers"
+        time.sleep(0.1)
 
     # The context knows the client, and the deadline the client set.
 

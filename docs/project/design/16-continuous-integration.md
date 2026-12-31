@@ -20,6 +20,7 @@ GitHub Actions runs every check on pull requests and main, longer suites nightly
 | nightly.yml | schedule (daily), manual | full integration matrix, fault injection, fuzzing (time-boxed per target, crashes uploaded as artifacts and turned into issues), soak (weekly) |
 | bench.yml | manual, nightly on main, pull requests labeled bench | performance scenarios on a dedicated or fixed-size runner, results compared with main |
 | security.yml | pull request, weekly | cargo-deny (licenses, advisories, bans), cargo-audit, pip-audit, dependency review, CodeQL for Rust and Python |
+| muructl.yml | called by release.yml, pull request touching the training or these builds, manual | muructl wheels for every platform, with profile-guided optimization (section 17.3) |
 | release.yml | tag `v*.*.*` | build, test and publish (section 17) |
 | docs.yml | pull request | Sphinx build with warnings as errors and link check (Read the Docs builds previews separately) |
 

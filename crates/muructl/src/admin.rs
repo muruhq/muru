@@ -4087,6 +4087,13 @@ fn print_inspect(response: &pb::DebugResponse) {
             .collect();
         println!("  threads: {}", threads.join(", "));
 
+        // Section 6.6: the loop in use, whoever chose it; none is said of
+        // a worker without one.
+
+        if let Some(event_loop) = settings["loop"].as_str() {
+            println!("  event loop: {event_loop}");
+        }
+
         // Section 6.4: the interval in force, whoever set it.
 
         if let Some(us) = settings["switch_interval_us"].as_u64() {
@@ -5194,6 +5201,18 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
             header += &format!(" {:<6} {:<12}", "LOOP", "LOOP-OLDEST");
         }
 
+        // How long a request may wait, once the workers of a group are
+        // behind and it is less than the queue timeout.
+
+        let behind = list
+            .groups
+            .iter()
+            .any(|group| group.queue_wait_ms.is_some());
+
+        if behind {
+            header += " WAITS-AT-MOST";
+        }
+
         println!("{}", header.trim_end());
 
         for group in &list.groups {
@@ -5227,6 +5246,11 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
                     ("-".to_owned(), "-".to_owned())
                 };
                 line += &format!(" {busy:<6} {oldest:<12}");
+            }
+
+            if behind {
+                let wait = group.queue_wait_ms.map(muru_dashboard::inspect::age);
+                line += &format!(" {}", wait.as_deref().unwrap_or("-"));
             }
 
             println!("{}", line.trim_end());
@@ -5472,6 +5496,7 @@ pub async fn show_status(
 
         println!("run dir  {}", status.run_dir);
         println!("websockets {} open", status.websockets);
+        print!("{}", queue_line(status.max_queued_requests));
 
         if let Some(limits) = &status.limits {
             print_limits(limits);
@@ -5523,6 +5548,7 @@ pub async fn show_status(
     }
 
     println!("websockets {} open", status.websockets);
+    print!("{}", queue_line(status.max_queued_requests));
 
     if !status.no_host.is_empty() {
         println!(
@@ -5589,6 +5615,32 @@ fn tunnel_line(tunnel: &pb::TunnelStatus) -> String {
         url => format!(
             "{url} {} ({} quick tunnel, {reached})",
             tunnel.state, tunnel.provider
+        ),
+    }
+}
+
+/// How many requests may wait for a worker in the whole edge, as one
+/// line of `muructl status` (issue 1509). Nothing for an answer that does
+/// not say, as an instance of an earlier version's does not.
+fn queue_line(limit: Option<u64>) -> String {
+    match limit {
+        None => String::new(),
+        Some(0) => "queue    any number of requests may wait for a worker\n".to_owned(),
+        Some(limit) => format!(
+            "queue    at most {} may wait for a worker\n",
+            counted(limit, "request", "requests")
+        ),
+    }
+}
+
+/// How many requests may wait for a worker of a group, after its size;
+/// nothing for one with no limit of its own.
+fn queued_note(limit: u64) -> String {
+    match limit {
+        0 => String::new(),
+        limit => format!(
+            ", at most {} waiting",
+            counted(limit, "request", "requests")
         ),
     }
 }
@@ -5800,6 +5852,12 @@ pub struct ReleaseArgs {
     /// Threads for synchronous code called from an ASGI application.
     #[arg(long, value_name = "N")]
     pub(crate) sync_threads: Option<u32>,
+
+    /// The event loop ASGI and gRPC applications run on: asyncio,
+    /// Python's own, or uvloop, which the project's environment must
+    /// have installed. It does nothing for WSGI.
+    #[arg(long = "loop", value_name = "LOOP")]
+    pub(crate) event_loop: Option<muru_config::EventLoop>,
 
     /// Requests an ASGI worker's event loop takes at once.
     #[arg(long, value_name = "N")]
@@ -7411,6 +7469,10 @@ impl ReleaseArgs {
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
+            r#loop: self
+                .event_loop
+                .map(|value| value.as_str().to_owned())
+                .unwrap_or_default(),
             concurrency: self.concurrency,
             switch_interval_us: self.switch_interval,
             preload: self
@@ -9326,9 +9388,9 @@ pub enum AppCommand {
     Set(Box<AppSetArgs>),
 
     /// Remove release settings from the application, by key: processes,
-    /// threads, sync_threads, concurrency, switch_interval, max_requests,
-    /// max_lifetime, max_surge, max_unavailable, keep_releases,
-    /// timeouts.KEY, memory.KEY, env.NAME, or env for every variable.
+    /// threads, sync_threads, loop, concurrency, switch_interval,
+    /// max_requests, max_lifetime, max_surge, max_unavailable,
+    /// keep_releases, timeouts.KEY, memory.KEY, env.NAME, or env for every variable.
     Unset(Box<AppUnsetArgs>),
 
     /// Show the release settings the application gives its releases.
@@ -9362,6 +9424,12 @@ pub struct AppSetArgs {
     /// Threads for synchronous code called from an ASGI application.
     #[arg(long, value_name = "N")]
     sync_threads: Option<u32>,
+
+    /// The event loop ASGI and gRPC applications run on: asyncio,
+    /// Python's own, or uvloop, which the project's environment must
+    /// have installed. It does nothing for WSGI.
+    #[arg(long = "loop", value_name = "LOOP")]
+    event_loop: Option<muru_config::EventLoop>,
 
     /// Requests an ASGI worker's event loop takes at once.
     #[arg(long, value_name = "N")]
@@ -9435,8 +9503,9 @@ pub struct AppSetArgs {
     /// Cap what the application may ask for a request, as KEY=VALUE:
     /// max_body_size and websocket_max_message_size as sizes, and queue_timeout, request_deadline,
     /// body_idle_timeout and response_idle_timeout as durations, for
-    /// example max_body_size=50MB. The cap bounds the releases that
-    /// serve, with no new release. Repeatable.
+    /// example max_body_size=50MB; or limit how many of its requests may
+    /// wait for a worker at once, as max_queued_requests=500. The limit
+    /// is on the releases that serve, with no new release. Repeatable.
     #[arg(long = "limit", value_name = "KEY=VALUE", value_parser = parse_limit_setting)]
     limits: Vec<(String, u64)>,
 
@@ -9517,6 +9586,10 @@ impl AppSetArgs {
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
+            r#loop: self
+                .event_loop
+                .map(|value| value.as_str().to_owned())
+                .unwrap_or_default(),
             concurrency: self.concurrency,
             switch_interval_us: self.switch_interval,
             max_requests: self.max_requests,
@@ -9556,8 +9629,9 @@ impl AppSetArgs {
 }
 
 /// Parse KEY=VALUE for --limit: a cap of an application's `limits`, a
-/// size in bytes for max_body_size and websocket_max_message_size and a
-/// duration in milliseconds for the timeouts.
+/// size in bytes for max_body_size and websocket_max_message_size, a
+/// duration in milliseconds for the timeouts and a count for
+/// max_queued_requests, where 0 is no limit.
 fn parse_limit_setting(text: &str) -> Result<(String, u64), String> {
     let keys = muru_controller::app_settings::LIMITS;
     let (key, value) = text
@@ -9571,6 +9645,11 @@ fn parse_limit_setting(text: &str) -> Result<(String, u64), String> {
 
     let number = if key == "max_body_size" || key == "websocket_max_message_size" {
         muru_config::parse_size(value)?
+    } else if key == "max_queued_requests" {
+        let count = value
+            .parse()
+            .map_err(|_| format!("{key} is a number of requests, not {value:?}"))?;
+        return Ok((key.to_owned(), count));
     } else {
         muru_config::parse_duration(value)?.as_millis() as u64
     };
@@ -9802,11 +9881,11 @@ fn report_app_settings(app: &str, settings: &pb::AppSettings, json: bool) -> any
          no running release changes"
     );
 
-    // Section 4.6: its limits are caps, which hold for every release
-    // of it from the next snapshot.
+    // Sections 4.6 and 4.18: its limits hold for every release of it from
+    // the next snapshot.
 
     if !settings.limits.is_empty() {
-        println!("muru: {app}'s limits cap what its releases ask, those serving now included");
+        println!("muru: {app}'s limits hold for every release of it, those serving now included");
     }
 
     for warning in &settings.warnings {
@@ -12219,7 +12298,9 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
             release.threads,
             release.concurrency,
             release.sync_threads,
-        ) + &initial_note(release.initial_processes),
+            &release.r#loop,
+        ) + &initial_note(release.initial_processes)
+            + &queued_note(release.max_queued_requests),
     ));
 
     for group in &release.groups {
@@ -12248,8 +12329,10 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
                     group.processes,
                     group.threads,
                     group.concurrency,
-                    group.sync_threads
-                ) + &initial_note(group.initial_processes),
+                    group.sync_threads,
+                    &group.r#loop,
+                ) + &initial_note(group.initial_processes)
+                    + &queued_note(group.max_queued_requests),
                 if group.optional { ", optional" } else { "" }
             ) + &if (group.max_surge, group.max_unavailable)
                 == (release.max_surge, release.max_unavailable)
@@ -12427,11 +12510,17 @@ fn group_size(
     threads: u32,
     concurrency: u32,
     sync_threads: u32,
+    runs_on: &str,
 ) -> String {
     let processes = counted(processes, "process", "processes");
     let threads = counted(threads, "thread", "threads");
     let event_loop = format!(
-        "an event loop of concurrency {concurrency} with {}",
+        "{} of concurrency {concurrency} with {}",
+        if runs_on == muru_config::EventLoop::Uvloop.as_str() {
+            "a uvloop event loop"
+        } else {
+            "an event loop"
+        },
         counted(sync_threads, "sync thread", "sync threads")
     );
 

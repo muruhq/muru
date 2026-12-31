@@ -124,6 +124,12 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N")]
     sync_threads: Option<String>,
 
+    /// The event loop ASGI and gRPC applications run on: asyncio,
+    /// Python's own and the default, or uvloop, which the project's
+    /// environment must have installed. It does nothing for WSGI.
+    #[arg(long = "loop", value_name = "LOOP")]
+    event_loop: Option<String>,
+
     /// Requests an ASGI worker's event loop takes at once (default 1000).
     #[arg(long, value_name = "N")]
     concurrency: Option<String>,
@@ -193,6 +199,11 @@ pub struct ServeArgs {
     /// Open connections one client address may hold.
     #[arg(long, value_name = "N")]
     max_connections_per_client: Option<String>,
+
+    /// Requests that may wait for a worker at once, 0 for no limit; one
+    /// more gets a 503 at once.
+    #[arg(long, value_name = "N")]
+    max_queued_requests: Option<String>,
 
     /// Requests served on one connection before it is closed.
     #[arg(long, value_name = "N")]
@@ -453,6 +464,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("processes", Kind::Text),
     ("threads", Kind::Text),
     ("sync_threads", Kind::Text),
+    ("loop", Kind::Text),
     ("concurrency", Kind::Text),
     ("switch_interval", Kind::Text),
     ("preload", Kind::Text),
@@ -468,6 +480,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("memory", Kind::List),
     ("max_connections", Kind::Text),
     ("max_connections_per_client", Kind::Text),
+    ("max_queued_requests", Kind::Text),
     ("max_requests_per_connection", Kind::Text),
     ("static", Kind::List),
     ("no_compression", Kind::Flag),
@@ -705,6 +718,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
     text("processes", &args.processes);
     text("threads", &args.threads);
     text("sync_threads", &args.sync_threads);
+    text("loop", &args.event_loop);
     text("concurrency", &args.concurrency);
     text("switch_interval", &args.switch_interval);
     text("preload", &args.preload);
@@ -724,6 +738,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         "max_connections_per_client",
         &args.max_connections_per_client,
     );
+    text("max_queued_requests", &args.max_queued_requests);
     text(
         "max_requests_per_connection",
         &args.max_requests_per_connection,
@@ -1894,6 +1909,7 @@ fn prepare(
         ("interface", "--interface"),
         ("threads", "--threads"),
         ("sync_threads", "--sync-threads"),
+        ("loop", "--loop"),
         ("concurrency", "--concurrency"),
         ("switch_interval", "--switch-interval"),
         ("preload", "--preload"),
@@ -1906,6 +1922,7 @@ fn prepare(
         ("max_unavailable", "--max-unavailable"),
         ("max_connections", "--max-connections"),
         ("max_connections_per_client", "--max-connections-per-client"),
+        ("max_queued_requests", "--max-queued-requests"),
         (
             "max_requests_per_connection",
             "--max-requests-per-connection",
@@ -2002,6 +2019,7 @@ const APPLICATION_KEYS: &[&str] = &[
     "processes",
     "threads",
     "sync_threads",
+    "loop",
     "concurrency",
     "switch_interval",
     "preload",
@@ -2024,6 +2042,7 @@ const NUMBER_KEYS: &[&str] = &[
     "min_ready",
     "max_connections",
     "max_connections_per_client",
+    "max_queued_requests",
     "max_requests_per_connection",
 ];
 

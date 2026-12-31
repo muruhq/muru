@@ -23,8 +23,10 @@ import pytest
 from support import server as support
 
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[support.Server]:
+@pytest.fixture(scope="module", params=support.EVENT_LOOPS)
+def server(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[support.Server]:
     # One test sends a chunked body, which an application has to ask for.
 
     project = support.streamed_project(tmp_path_factory.mktemp("asgi"), "plain_asgi")
@@ -34,7 +36,13 @@ def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[support.Server]
     with (project / "muru.toml").open("a") as settings:
         settings.write("\n[[requests]]\npaths = ['/info/decoded']\nrequest_encoding = 'decode'\n")
 
-    instance = support.start("plain_asgi:application", workers=1, threads=None, chdir=project)
+    instance = support.start(
+        "plain_asgi:application",
+        workers=1,
+        threads=None,
+        chdir=project,
+        args=support.loop_args(request.param),
+    )
 
     try:
         yield instance
@@ -203,6 +211,16 @@ def test_each_request_has_its_own_context(server: support.Server) -> None:
     assert sorted(results) == sorted(f"m{index}".encode() for index in range(8))
 
 
+def test_a_request_starts_with_an_empty_context(server: support.Server) -> None:
+    """Neither what another request set, nor what the module did, is there."""
+
+    assert server.get("/context?mark=other").body == b"other"
+    results: list[bytes] = []
+    in_threads(40, lambda _: results.append(server.get("/context/start").body))
+
+    assert results == [b"none none"] * 40
+
+
 def test_concurrency_is_not_bounded_by_threads(server: support.Server) -> None:
     # Many slow requests at once, on one worker with one loop: they overlap.
 
@@ -321,8 +339,11 @@ def test_an_unread_body_does_not_hold_up_the_next_request(server: support.Server
         connection.close()
 
 
-def test_lifespan_shutdown_runs_on_stop() -> None:
-    instance = support.start("plain_asgi:application", workers=1, threads=None)
+@pytest.mark.parametrize("loop", support.EVENT_LOOPS)
+def test_lifespan_shutdown_runs_on_stop(loop: str) -> None:
+    instance = support.start(
+        "plain_asgi:application", workers=1, threads=None, args=support.loop_args(loop)
+    )
 
     try:
         assert instance.get("/").status == 200

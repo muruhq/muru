@@ -12,7 +12,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -24,6 +23,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::asgi::{Asgi, Channel};
 use crate::cpu::{self, ThreadClock};
 use crate::progress::{self, Place, Told};
+use crate::queue::Queue;
 
 /// A request the soft timeout interrupted (section 7.6).
 pub struct Interrupted {
@@ -380,9 +380,11 @@ pub fn name_this_thread(name: &str) {
 pub fn native_thread_id() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: gettid has no preconditions.
+        // By its number, since glibc has a function for it only from 2.30
+        // and the wheels are for 2.28 (issue 1506).
+        // SAFETY: gettid takes no arguments and has no preconditions.
 
-        (unsafe { libc::gettid() }) as u64
+        (unsafe { libc::syscall(libc::SYS_gettid) }) as u64
     }
 
     #[cfg(target_os = "macos")]
@@ -829,6 +831,10 @@ impl Shared {
     /// Wait for the pools' threads to end, until `deadline`. A thread still
     /// running a request then is left to end with the process.
     pub fn join_pools(&self, deadline: Instant) {
+        if let Some(asgi) = &self.asgi {
+            asgi.starts.stop(deadline);
+        }
+
         self.pool.join(deadline);
 
         for mount in self.mounts.values() {
@@ -1849,47 +1855,48 @@ impl Sides {
 
 /// A fixed pool of long-lived application threads.
 pub struct Pool {
-    sender: Mutex<Option<mpsc::Sender<Job>>>,
+    queue: Arc<Queue<Job>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Pool {
     /// Start `threads` application threads, named for the pool.
     pub fn start(name: &str, threads: usize) -> std::io::Result<Self> {
-        let (sender, receiver) = mpsc::channel::<Job>();
-        let receiver = Arc::new(Mutex::new(receiver));
+        // Made before its threads, so that the ones already started end with
+        // it when the system refuses another.
 
-        let mut handles = Vec::with_capacity(threads);
+        let pool = Self {
+            queue: Arc::new(Queue::new()),
+            handles: Mutex::new(Vec::with_capacity(threads)),
+        };
 
         for index in 0..threads {
-            let receiver = Arc::clone(&receiver);
+            let queue = Arc::clone(&pool.queue);
             let number = THREADS_STARTED.fetch_add(1, Ordering::Relaxed);
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-{index}"))
-                .spawn(move || thread_main(receiver, number))?;
-            handles.push(handle);
+                .spawn(move || thread_main(queue, number))?;
+            pool.handles
+                .lock()
+                .expect("pool handles poisoned")
+                .push(handle);
         }
 
-        Ok(Self {
-            sender: Mutex::new(Some(sender)),
-            handles: Mutex::new(handles),
-        })
+        Ok(pool)
     }
 
     /// Queue a job for the next idle thread. Returns false once the pool is
     /// shutting down.
     pub fn spawn(&self, job: Job) -> bool {
-        let sender = self.sender.lock().expect("pool sender poisoned");
+        // Each thread holds the queue for as long as it runs, so a pool
+        // that is its only holder has none left to run the job.
 
-        match sender.as_ref() {
-            Some(sender) => sender.send(job).is_ok(),
-            None => false,
-        }
+        Arc::strong_count(&self.queue) > 1 && self.queue.put(job)
     }
 
     /// Stop accepting jobs; the queued ones finish and the threads end.
     pub fn close(&self) {
-        self.sender.lock().expect("pool sender poisoned").take();
+        self.queue.close();
     }
 
     /// Wait for the closed pool's threads to end, until `deadline`. Must be
@@ -1911,10 +1918,17 @@ impl Pool {
     }
 }
 
+impl Drop for Pool {
+    /// Let the threads end once they have run what is queued.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// One application thread: attach once, then run jobs until the pool
 /// closes, inside `muru._pool.serve_jobs`, so the thread always has a
 /// Python frame that a reader from outside can start from (section 11.7).
-fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>, number: u32) {
+fn thread_main(queue: Arc<Queue<Job>>, number: u32) {
     let _app_thread = Enlisted::new(number);
     let name = std::thread::current().name().map(str::to_owned);
 
@@ -1924,7 +1938,7 @@ fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>, number: u32) {
 
     Python::attach(|py| {
         let started = Arc::new(AtomicBool::new(false));
-        let inner = Arc::clone(&receiver);
+        let inner = Arc::clone(&queue);
         let entered = Arc::clone(&started);
         let framed = py.import("muru._pool").and_then(|module| {
             let serve = pyo3::types::PyCFunction::new_closure(py, None, None, move |args, _| {
@@ -1941,7 +1955,7 @@ fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>, number: u32) {
             && !started.load(Ordering::SeqCst)
         {
             tracing::warn!(%error, "application thread without its waiting frame");
-            serve_jobs(py, &receiver);
+            serve_jobs(py, &queue);
         }
     });
 }
@@ -2134,19 +2148,18 @@ pub(crate) fn job_used(reading: Option<u64>) {
 }
 
 /// Run jobs until the pool closes.
-fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
+fn serve_jobs(py: Python<'_>, queue: &Queue<Job>) {
     loop {
-        // Wait for work with the interpreter detached. Only one idle
-        // thread holds the receiver at a time; the others wait for it.
-        // From the job arriving to holding the GIL again is the thread's
-        // GIL wait (section 7.3).
+        // Wait for work with the interpreter detached. From the job
+        // arriving to holding the GIL again is the thread's GIL wait
+        // (section 7.3).
 
         let (next, ready, ready_mono_ns) = py.detach(|| {
-            let next = receiver.lock().expect("pool receiver poisoned").recv();
+            let next = queue.take();
             let ready = std::time::Instant::now();
             let ready_mono_ns = muru_proto::clock::monotonic_ns();
 
-            if let Ok(job) = &next {
+            if let Some(job) = &next {
                 job.taken(ready_mono_ns);
             }
 
@@ -2163,7 +2176,7 @@ fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
         });
 
         match next {
-            Ok(job) => {
+            Some(job) => {
                 run_in_context(py, job);
 
                 if let Some(thread) = this_app_thread() {
@@ -2176,7 +2189,7 @@ fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
                     usage.end(muru_proto::clock::monotonic_ns(), used);
                 }
             }
-            Err(_) => break,
+            None => break,
         }
     }
 }

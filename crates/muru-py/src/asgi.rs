@@ -2,28 +2,32 @@
 //! (design specification section 6.6).
 //!
 //! The loop is Python's own. `muru._asgi` starts it on a thread after the
-//! fork and hands `serve` the loop, a runner that schedules one task per
-//! request, and the resolver that completes futures. The link task delivers
-//! request events through a [`Channel`], the object behind the
-//! application's `receive` and `send`: `receive()` returns a future that
-//! the link completes from Rust with the next message, and `send()`
+//! fork and hands `serve` the loop and a runner that schedules one task per
+//! request, which a thread of its own calls for (`starts.rs`), since that
+//! takes the GIL. The link task delivers request events through a
+//! [`Channel`], the object behind the application's `receive` and `send`:
+//! `receive()` returns a future that the loop completes from Rust once the
+//! link has the next message and has woken it (`wakes.rs`), and `send()`
 //! validates a message and queues it for the coalescing writer, returning a
 //! future only when the writer is behind and the application must wait.
 
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use muru_proto::worker::v1 as pb;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::pool::Shared;
+use crate::starts::Ready;
+use crate::wakes::{Wake, Wakes};
 use crate::wsgi::{self, Outgoing};
 
 /// What `serve` needs from `muru._asgi` to run an ASGI application.
@@ -33,14 +37,43 @@ pub struct Asgi {
     /// Called on the loop with (scope, channel) to start a request's task
     /// on the default mount, when that mount is ASGI.
     pub runner: Option<Arc<Py<PyAny>>>,
-    /// Completes a future with a value unless it is already done.
-    pub resolver: Py<PyAny>,
+    /// What the link has for the loop to do.
+    pub wakes: Py<Wakes>,
     /// How many requests the loop holds at once: the async slots in HELLO.
     pub concurrency: usize,
     /// The threads of the loop's pool for synchronous code (section
     /// 6.6), which `sync_to_async` and `asyncio.to_thread` run on; 0
     /// when the worker was not told.
     pub sync_threads: usize,
+    /// The thread that starts requests on the loop.
+    pub starts: crate::starts::Starts,
+}
+
+/// The queue of wakes for an event loop, which watches it from now on.
+pub fn watch_wakes(py: Python<'_>, event_loop: &Py<PyAny>) -> PyResult<Py<Wakes>> {
+    let wakes = Bound::new(py, Wakes::new()?)?;
+    let event_loop = event_loop.bind(py);
+
+    // The loop runs the wakes in the context the descriptor is added in,
+    // and a request's task starts with a copy of that. So it is an empty
+    // one, not this thread's, which the application's import may have set
+    // variables in.
+
+    let context = py
+        .import(intern!(py, "contextvars"))?
+        .call_method0(intern!(py, "Context"))?;
+    let options = PyDict::new(py);
+    options.set_item(intern!(py, "context"), context)?;
+    event_loop.call_method(
+        intern!(py, "call_soon_threadsafe"),
+        (
+            event_loop.getattr(intern!(py, "add_reader"))?,
+            wakes.get().descriptor(),
+            &wakes,
+        ),
+        Some(&options),
+    )?;
+    Ok(wakes.unbind())
 }
 
 /// A message on its way to the application's `receive()`.
@@ -62,8 +95,12 @@ enum Message {
 /// a message.
 struct Inbox {
     queue: VecDeque<Message>,
-    /// A future from `receive()` waiting for the next message.
+    /// The last future `receive()` gave out that had no message yet. The
+    /// application may have given up on it since.
     waiter: Option<Py<PyAny>>,
+    /// When the loop was told that there is something for the waiter,
+    /// until it looks.
+    woken: Option<u64>,
     /// No more body will arrive: every later `receive()` gets a disconnect.
     closed: bool,
     /// How a WebSocket ended, for the disconnect message.
@@ -95,26 +132,137 @@ const DRAIN_REASON: &str = "the server is going away";
 /// Body chunks held for the application before the link stops reading.
 const INBOX_CAPACITY: usize = 8;
 
+/// What a request has received and its application has not taken yet.
+struct Receiver {
+    inbox: Mutex<Inbox>,
+    /// One permit per queued message; taking it gives the permit back.
+    permits: tokio::sync::Semaphore,
+    /// The request is a WebSocket upgrade (section 5.6).
+    websocket: bool,
+    /// The request is a gRPC call (section 6.13).
+    grpc: bool,
+    /// Where the request's time goes (section 5.3).
+    timing: Option<Arc<crate::timing::Timing>>,
+}
+
+impl Receiver {
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().expect("inbox poisoned")
+    }
+
+    /// The next message for the application, if it need not wait for one.
+    fn next(&self, inbox: &mut Inbox) -> Option<Message> {
+        if let Some(message) = inbox.queue.pop_front() {
+            self.permits.add_permits(1);
+            return Some(message);
+        }
+
+        inbox.closed.then(|| {
+            let (code, reason) = inbox.close.clone();
+            Message::Disconnect { code, reason }
+        })
+    }
+
+    /// Complete a future with a message.
+    fn give(&self, future: &Bound<'_, PyAny>, message: &Message) -> PyResult<()> {
+        let value = message_dict(future.py(), message, self.websocket, self.grpc)?;
+        future.call_method1(intern!(future.py(), "set_result"), (value,))?;
+        Ok(())
+    }
+}
+
+impl Wake for Receiver {
+    /// Give the future that waits in `receive()` what has arrived.
+    ///
+    /// The message stays in the inbox until here, so that the application's
+    /// next `receive()` has it when this one was cancelled (issue 1489).
+    fn run(&self, py: Python<'_>) {
+        let (waiter, woken) = {
+            let mut inbox = self.inbox();
+            (inbox.waiter.take(), inbox.woken.take())
+        };
+
+        let Some(waiter) = waiter else {
+            return;
+        };
+
+        if let (Some(timing), Some(woken)) = (&self.timing, woken) {
+            timing.loop_waited(woken);
+        }
+
+        let waiter = waiter.bind(py);
+
+        if is_done(waiter) {
+            return;
+        }
+
+        // A handoff to WSGI may have taken what there was.
+
+        let message = {
+            let mut inbox = self.inbox();
+            let message = self.next(&mut inbox);
+
+            if message.is_none() {
+                inbox.waiter = Some(waiter.clone().unbind());
+            }
+
+            message
+        };
+
+        if let Some(message) = message
+            && let Err(error) = self.give(waiter, &message)
+        {
+            tracing::debug!(%error, "completing an ASGI receive() failed");
+        }
+    }
+}
+
+/// The output that waited for the writer has gone: `send()` may return.
+struct Sent {
+    future: Py<PyAny>,
+    timing: Option<Arc<crate::timing::Timing>>,
+    /// When the loop was told.
+    woken: u64,
+}
+
+impl Wake for Sent {
+    fn run(&self, py: Python<'_>) {
+        if let Some(timing) = &self.timing {
+            timing.loop_waited(self.woken);
+        }
+
+        let future = self.future.bind(py);
+
+        if !is_done(future)
+            && let Err(error) = future.call_method1(intern!(py, "set_result"), (py.None(),))
+        {
+            tracing::debug!(%error, "completing an ASGI send() failed");
+        }
+    }
+}
+
+/// Whether a future has a result already or was cancelled.
+fn is_done(future: &Bound<'_, PyAny>) -> bool {
+    future
+        .call_method0(intern!(future.py(), "done"))
+        .and_then(|done| done.is_truthy())
+        .unwrap_or(true)
+}
+
 /// The link side of one ASGI request: `receive` and `send` for the application.
 #[pyclass(frozen, module = "muru._native")]
 pub struct Channel {
-    inbox: Mutex<Inbox>,
+    receiver: Arc<Receiver>,
     state: Mutex<SendState>,
     tx: mpsc::Sender<Outgoing>,
     runtime: tokio::runtime::Handle,
     event_loop: Py<PyAny>,
-    resolver: Py<PyAny>,
-    /// One permit per queued body chunk; `receive()` gives it back.
-    permits: Arc<tokio::sync::Semaphore>,
+    wakes: Py<Wakes>,
     /// Signaled once the response is over, so the link stops holding chunks.
     complete: tokio::sync::Notify,
     completed: AtomicBool,
     /// The client is waiting for 100 Continue until the application reads.
     announce: AtomicBool,
-    /// The request is a WebSocket upgrade (section 5.6).
-    websocket: bool,
-    /// The request is a gRPC call (section 6.13).
-    grpc: bool,
     /// Mirrors `SendState.accepted`, for the link's read side.
     accepted: AtomicBool,
     /// The worker's shared state and the request's id in it, so a
@@ -135,8 +283,6 @@ pub struct Channel {
     trace: Option<Arc<crate::record::Trace>>,
     /// Where the request's time goes before its head (section 5.3).
     timing: Option<Arc<crate::timing::Timing>>,
-    /// The timing as the resolver takes it with each wake of the task.
-    tally: Option<Py<LoopTally>>,
     /// The request is scheduled on the event loop and its task has not
     /// started, so the worker counts it as waiting (section 7.3).
     waiting: AtomicBool,
@@ -148,11 +294,6 @@ impl Drop for Channel {
         self.off_the_loop();
     }
 }
-
-/// A request's timing, as a wake of its task carries it to the resolver
-/// on the event loop, which tells it how long the wake waited there.
-#[pyclass(frozen, module = "muru._native")]
-pub struct LoopTally(Arc<crate::timing::Timing>);
 
 impl Channel {
     /// The request no longer waits for the event loop to start its task,
@@ -186,26 +327,30 @@ impl Channel {
         let (trace, timing) = shared.request_marks(request);
 
         Self {
-            inbox: Mutex::new(Inbox {
-                queue: VecDeque::new(),
-                waiter: None,
-                closed: false,
-                close: (1005, String::new()),
-                handed_off: false,
-                forward: None,
-                body_ended: false,
+            receiver: Arc::new(Receiver {
+                inbox: Mutex::new(Inbox {
+                    queue: VecDeque::new(),
+                    waiter: None,
+                    woken: None,
+                    closed: false,
+                    close: (1005, String::new()),
+                    handed_off: false,
+                    forward: None,
+                    body_ended: false,
+                }),
+                permits: tokio::sync::Semaphore::new(INBOX_CAPACITY),
+                websocket: head.scope == pb::Scope::Websocket as i32,
+                grpc: head.scope == pb::Scope::Grpc as i32,
+                timing: timing.clone(),
             }),
             state: Mutex::new(SendState::default()),
             tx,
             runtime,
             event_loop: asgi.event_loop.clone_ref(py),
-            resolver: asgi.resolver.clone_ref(py),
-            permits: Arc::new(tokio::sync::Semaphore::new(INBOX_CAPACITY)),
+            wakes: asgi.wakes.clone_ref(py),
             complete: tokio::sync::Notify::new(),
             completed: AtomicBool::new(false),
             announce: AtomicBool::new(head.expect_continue),
-            websocket: head.scope == pb::Scope::Websocket as i32,
-            grpc: head.scope == pb::Scope::Grpc as i32,
             accepted: AtomicBool::new(false),
             shared,
             request,
@@ -213,32 +358,9 @@ impl Channel {
             timed_out: AtomicBool::new(false),
             cancelled: Arc::new(AtomicBool::new(false)),
             trace,
-            tally: timing
-                .as_ref()
-                .and_then(|timing| Py::new(py, LoopTally(Arc::clone(timing))).ok()),
             timing,
             waiting: AtomicBool::new(false),
         }
-    }
-
-    /// The loop waited this long for the GIL on the request's behalf.
-    fn gil_waited(&self, waited: std::time::Duration) {
-        if let Some(trace) = &self.trace {
-            trace.gil(waited);
-        }
-
-        if let Some(timing) = &self.timing {
-            timing.gil_waited(waited);
-        }
-    }
-
-    /// What a wake of the request's task carries to the resolver, so
-    /// that the task's wait for the event loop is timed (section 5.3):
-    /// the request's tally and when the wake was scheduled. None once
-    /// the request has no timing.
-    fn wake_marks(&self, py: Python<'_>) -> Option<(Py<LoopTally>, u64)> {
-        let tally = self.tally.as_ref()?.clone_ref(py);
-        Some((tally, muru_proto::clock::monotonic_ns()))
     }
 
     /// The request's output stream.
@@ -246,9 +368,14 @@ impl Channel {
         self.tx.clone()
     }
 
+    /// The link's runtime, which the request's waits run on.
+    pub(crate) fn runtime(&self) -> tokio::runtime::Handle {
+        self.runtime.clone()
+    }
+
     /// Whether the request was handed to WSGI.
     pub(crate) fn handed_to_wsgi(&self) -> bool {
-        self.inbox.lock().expect("inbox poisoned").handed_off
+        self.receiver.inbox().handed_off
     }
 
     /// Whether anything of the response has been sent.
@@ -262,7 +389,7 @@ impl Channel {
     /// the flag set when the client goes away.
     pub(crate) fn hand_to_wsgi(&self) -> (mpsc::Receiver<Bytes>, Arc<AtomicBool>) {
         let (tx, rx) = mpsc::channel(INBOX_CAPACITY + 1);
-        let mut inbox = self.inbox.lock().expect("inbox poisoned");
+        let mut inbox = self.receiver.inbox();
         let mut drained = 0;
         let mut ended = inbox.closed || inbox.body_ended;
 
@@ -286,13 +413,13 @@ impl Channel {
         }
 
         drop(inbox);
-        self.permits.add_permits(drained);
+        self.receiver.permits.add_permits(drained);
         (rx, Arc::clone(&self.cancelled))
     }
 
     /// The channel the body goes to after a handoff, while it is open.
     fn forward_sender(&self) -> Option<mpsc::Sender<Bytes>> {
-        self.inbox.lock().expect("inbox poisoned").forward.clone()
+        self.receiver.inbox().forward.clone()
     }
 
     /// Pass a body chunk to the WSGI callable the request was handed to.
@@ -302,7 +429,7 @@ impl Channel {
         }
 
         if !more {
-            self.inbox.lock().expect("inbox poisoned").forward = None;
+            self.receiver.inbox().forward = None;
         }
 
         true
@@ -358,7 +485,7 @@ impl Channel {
     }
 
     async fn deliver_message_inner(&self, message: Message) {
-        let Ok(permit) = self.permits.acquire().await else {
+        let Ok(permit) = self.receiver.permits.acquire().await else {
             return;
         };
         permit.forget();
@@ -385,7 +512,7 @@ impl Channel {
         // Wait for room, unless the response ends first.
 
         let permit = tokio::select! {
-            permit = self.permits.acquire() => permit,
+            permit = self.receiver.permits.acquire() => permit,
             _ = self.complete.notified() => return false,
         };
 
@@ -403,7 +530,7 @@ impl Channel {
         permit.forget();
 
         if let Some(Message::Body { data, more }) = self.push(Message::Body { data, more }) {
-            self.permits.add_permits(1);
+            self.receiver.permits.add_permits(1);
 
             if let Some(tx) = self.forward_sender() {
                 return self.forward(tx, data, more).await;
@@ -450,7 +577,7 @@ impl Channel {
     /// The WebSocket has ended with a close code: the next `receive()` and
     /// every one after it gets `websocket.disconnect`.
     pub fn disconnect_with(&self, code: u16, reason: &str) {
-        let mut inbox = self.inbox.lock().expect("inbox poisoned");
+        let mut inbox = self.receiver.inbox();
 
         if inbox.closed {
             return;
@@ -463,16 +590,17 @@ impl Channel {
 
         inbox.closed = true;
         inbox.close = (code, reason.to_owned());
-
-        if let Some(waiter) = inbox.waiter.take() {
-            drop(inbox);
-            self.wake(waiter, &self.disconnect_message());
-        }
+        self.arrived(inbox);
     }
 
-    fn disconnect_message(&self) -> Message {
-        let (code, reason) = self.inbox.lock().expect("inbox poisoned").close.clone();
-        Message::Disconnect { code, reason }
+    /// Something for the application is in the inbox: have the loop give it
+    /// to a `receive()` that waits, unless it has been told to already.
+    fn arrived(&self, mut inbox: MutexGuard<'_, Inbox>) {
+        if inbox.waiter.is_some() && inbox.woken.is_none() {
+            inbox.woken = Some(muru_proto::clock::monotonic_ns());
+            drop(inbox);
+            self.wakes.get().push(Arc::clone(&self.receiver) as _);
+        }
     }
 
     /// The response is over: release the link from holding body chunks.
@@ -482,10 +610,11 @@ impl Channel {
         self.complete.notify_one();
     }
 
-    /// Queue a message, or hand it straight to a waiting `receive()`.
+    /// Queue a message for the application, and tell the loop when a
+    /// `receive()` waits for it.
     /// Gives the message back when the request has been handed to WSGI.
     fn push(&self, message: Message) -> Option<Message> {
-        let mut inbox = self.inbox.lock().expect("inbox poisoned");
+        let mut inbox = self.receiver.inbox();
 
         if inbox.handed_off {
             return Some(message);
@@ -495,46 +624,9 @@ impl Channel {
             inbox.body_ended = true;
         }
 
-        match inbox.waiter.take() {
-            Some(waiter) => {
-                drop(inbox);
-
-                // Delivered straight to the waiting receive(), so the chunk
-                // never sits in the queue and its permit comes back now.
-
-                self.permits.add_permits(1);
-                self.wake(waiter, &message);
-            }
-            None => inbox.queue.push_back(message),
-        }
-
+        inbox.queue.push_back(message);
+        self.arrived(inbox);
         None
-    }
-
-    /// Complete a waiting future on the loop's thread.
-    fn wake(&self, waiter: Py<PyAny>, message: &Message) {
-        let ready = std::time::Instant::now();
-
-        Python::attach(|py| {
-            let waited = ready.elapsed();
-            crate::signals::GIL_WAIT.record(waited);
-            self.gil_waited(waited);
-            let delivered =
-                message_dict(py, message, self.websocket, self.grpc).and_then(|value| {
-                    let marks = self.wake_marks(py);
-                    self.event_loop.bind(py).call_method1(
-                        "call_soon_threadsafe",
-                        (self.resolver.bind(py), waiter.bind(py), value, marks),
-                    )
-                });
-
-            // The loop refusing the call means it is closed: the worker is
-            // stopping and the request with it.
-
-            if let Err(error) = delivered {
-                tracing::debug!(%error, "waking an ASGI receive() failed");
-            }
-        });
     }
 
     /// Queue output for the writer.
@@ -570,9 +662,8 @@ impl Channel {
             let future = self.event_loop.bind(py).call_method0("create_future")?;
             let waiter = future.clone().unbind();
             let tx = self.tx.clone();
-            let event_loop = self.event_loop.clone_ref(py);
-            let resolver = self.resolver.clone_ref(py);
-            let tally = self.tally.as_ref().map(|tally| tally.clone_ref(py));
+            let wakes = self.wakes.clone_ref(py);
+            let timing = self.timing.clone();
             let rest: Vec<Outgoing> = std::iter::once(item).chain(items).collect();
             self.runtime.spawn(async move {
                 for item in rest {
@@ -581,17 +672,11 @@ impl Channel {
                     }
                 }
 
-                Python::attach(|py| {
-                    let marks = tally.map(|tally| (tally, muru_proto::clock::monotonic_ns()));
-                    let woken = event_loop.bind(py).call_method1(
-                        "call_soon_threadsafe",
-                        (resolver.bind(py), waiter.bind(py), py.None(), marks),
-                    );
-
-                    if let Err(error) = woken {
-                        tracing::debug!(%error, "waking an ASGI send() failed");
-                    }
-                });
+                wakes.get().push(Arc::new(Sent {
+                    future: waiter,
+                    timing,
+                    woken: muru_proto::clock::monotonic_ns(),
+                }));
             });
             return Ok(Some(future.unbind()));
         }
@@ -906,26 +991,17 @@ impl Channel {
         }
 
         // Complete the future now when a message is already there, else
-        // leave it for the link to complete.
+        // leave it for when the link has one.
 
-        let future = self.event_loop.bind(py).call_method0("create_future")?;
-        let mut inbox = self.inbox.lock().expect("inbox poisoned");
+        let future = self
+            .event_loop
+            .bind(py)
+            .call_method0(intern!(py, "create_future"))?;
+        let mut inbox = self.receiver.inbox();
 
-        if let Some(message) = inbox.queue.pop_front() {
+        if let Some(message) = self.receiver.next(&mut inbox) {
             drop(inbox);
-            self.permits.add_permits(1);
-            future.call_method1(
-                "set_result",
-                (message_dict(py, &message, self.websocket, self.grpc)?,),
-            )?;
-        } else if inbox.closed {
-            let (code, reason) = inbox.close.clone();
-            drop(inbox);
-            let message = Message::Disconnect { code, reason };
-            future.call_method1(
-                "set_result",
-                (message_dict(py, &message, self.websocket, self.grpc)?,),
-            )?;
+            self.receiver.give(&future, &message)?;
         } else {
             inbox.waiter = Some(future.clone().unbind());
         }
@@ -934,13 +1010,23 @@ impl Channel {
     }
 
     /// The request's task runs on the event loop for the first time
-    /// (section 5.3): its wait for the loop is over.
-    fn running(&self) {
+    /// (section 5.3): its wait for the loop is over. Returns false for a
+    /// request the edge gave up meanwhile, which is ended here and not
+    /// started, since nobody wants its response (section 5.5).
+    fn running(&self, py: Python<'_>) -> bool {
         self.off_the_loop();
 
         if let Some(timing) = &self.timing {
             timing.running();
         }
+
+        if !self.receiver.inbox().closed {
+            return true;
+        }
+
+        self.state.lock().expect("send state poisoned").body_ended = true;
+        let _ = self.enqueue(py, vec![crate::link::given_up(), Outgoing::Finished]);
+        false
     }
 
     /// Take one response message. Returns None when it was queued, or a
@@ -960,11 +1046,11 @@ impl Channel {
 
         let mut state = self.state.lock().expect("send state poisoned");
 
-        if self.grpc {
+        if self.receiver.grpc {
             return self.send_grpc(py, &kind, message, &mut state);
         }
 
-        if self.websocket
+        if self.receiver.websocket
             && let Some(result) = self.send_websocket(py, &kind, message, &mut state)?
         {
             return Ok(result);
@@ -1063,7 +1149,7 @@ impl Channel {
                 self.enqueue(py, items)
             }
             "http.response.pathsend" | "http.response.zerocopysend" => {
-                if self.websocket {
+                if self.receiver.websocket {
                     return Err(PyRuntimeError::new_err(format!(
                         "{kind} is not advertised in scope['extensions'] and cannot be sent"
                     )));
@@ -1142,7 +1228,7 @@ impl Channel {
             return;
         }
 
-        if self.websocket && !head_sent {
+        if self.receiver.websocket && !head_sent {
             self.decline(py, 403);
             return;
         }
@@ -1216,29 +1302,6 @@ impl Channel {
     fn timed_out(&self) -> bool {
         self.timed_out.load(Ordering::SeqCst)
     }
-}
-
-/// Complete `future` with `value` unless it is already done (cancelled,
-/// for instance). Scheduled on the loop with call_soon_threadsafe, with
-/// the `marks` of a request's wake when it has a timing: its tally and
-/// when the wake was scheduled, which says how long the wake waited for
-/// the event loop (section 5.3).
-#[pyfunction]
-#[pyo3(signature = (future, value, marks = None))]
-pub fn resolve_future(
-    future: &Bound<'_, PyAny>,
-    value: &Bound<'_, PyAny>,
-    marks: Option<(PyRef<'_, LoopTally>, u64)>,
-) -> PyResult<()> {
-    if let Some((tally, scheduled)) = marks {
-        tally.0.loop_waited(scheduled);
-    }
-
-    if !future.call_method0("done")?.is_truthy()? {
-        future.call_method1("set_result", (value,))?;
-    }
-
-    Ok(())
 }
 
 /// Build the dictionary the application receives for a message.
@@ -1741,77 +1804,133 @@ fn add_handoff(
     muru.set_item("asgi_to_wsgi", Bound::new(py, bridge)?)
 }
 
-/// Start a request on the event loop: build its scope and channel and
-/// schedule the runner. `request` is the request's id in the shared
-/// state, `trace` its record, when the edge asked for one, whose log
-/// records are kept from now, and `timing` where its time goes. Fails
-/// when the loop is gone, which means the worker is stopping.
-#[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct part of the request
-pub fn start(
-    shared: &Arc<Shared>,
-    asgi: &Asgi,
-    runner: &Py<PyAny>,
-    head: &Arc<pb::RequestHead>,
-    uploads: &[RawFd],
-    tx: mpsc::Sender<Outgoing>,
-    request: u64,
-    offer: Offer,
-    trace: Option<&crate::record::Trace>,
-    timing: &crate::timing::Timing,
-) -> Result<Py<Channel>, String> {
-    let ready = std::time::Instant::now();
-    let ready_mono_ns = muru_proto::clock::monotonic_ns();
-    timing.taken(ready_mono_ns);
+/// What starting a request on the event loop needs.
+pub(crate) struct Request {
+    pub shared: Arc<Shared>,
+    /// Called on the loop with the scope and the channel.
+    pub runner: Arc<Py<PyAny>>,
+    pub head: Arc<pb::RequestHead>,
+    /// The descriptors of the uploads, which the request's task on the link
+    /// keeps open.
+    pub uploads: Vec<RawFd>,
+    /// Where the request's output goes.
+    pub tx: mpsc::Sender<Outgoing>,
+    /// The request's id in the shared state.
+    pub id: u64,
+    pub offer: Offer,
+    /// Its record, when the edge asked for one, whose log records are kept
+    /// from the start on.
+    pub trace: Option<Arc<crate::record::Trace>>,
+    /// Where its time goes.
+    pub timing: Arc<crate::timing::Timing>,
+    /// The link's runtime, which its waits run on.
+    pub runtime: tokio::runtime::Handle,
+}
 
-    Python::attach(|py| {
-        let waited = ready.elapsed();
+/// Where the channel of a request goes once it is started, or why it could
+/// not be.
+pub(crate) type Reply = tokio::sync::oneshot::Sender<Result<Py<Channel>, String>>;
+
+/// A request to start, and who asks.
+pub(crate) struct Start {
+    pub request: Request,
+    pub reply: Reply,
+}
+
+impl Request {
+    /// Build the request's scope and channel, for the loop to start its task
+    /// with. The calling thread was there to do it from `ready`, and then
+    /// waited `waited` for the GIL.
+    pub(crate) fn start(
+        self,
+        py: Python<'_>,
+        ready: Ready,
+        waited: std::time::Duration,
+    ) -> Result<Started, String> {
+        let shared = self.shared;
+
+        let Some(asgi) = &shared.asgi else {
+            return Err("the worker has no event loop".to_owned());
+        };
+
         crate::signals::GIL_WAIT.record(waited);
 
-        if let Some(trace) = trace {
-            crate::record::start_logs(py, &head.request_id, trace);
+        if let Some(trace) = &self.trace {
+            crate::record::start_logs(py, &self.head.request_id, trace);
         }
 
         let channel = Channel::new(
             py,
             asgi,
-            tx,
-            head,
-            Arc::clone(shared),
-            request,
-            tokio::runtime::Handle::current(),
+            self.tx,
+            &self.head,
+            Arc::clone(&shared),
+            self.id,
+            self.runtime,
         );
 
-        // Section 5.3: this thread started the request, then waited for
-        // the GIL.
+        // Section 5.3: this thread had the request, then waited for the GIL.
 
         if let Some(trace) = &channel.trace {
-            trace.gil(waited);
+            trace.gil(ready.at, waited);
         }
 
-        timing.picked_up(ready_mono_ns, waited);
+        self.timing.picked_up(ready.mono_ns, waited);
 
         let channel = Bound::new(py, channel).map_err(|error| error.to_string())?;
-        shared.request_channel(request, channel.clone().unbind());
-        let scope = build_scope(py, head, uploads).map_err(|error| error.to_string())?;
+        shared.request_channel(self.id, channel.clone().unbind());
+        let scope =
+            build_scope(py, &self.head, &self.uploads).map_err(|error| error.to_string())?;
 
         // Section 6.14: every http scope can hand its request to WSGI, and
         // says so with an error when the mount does not enable it.
 
-        if head.scope == pb::Scope::Http as i32 {
-            add_handoff(py, &scope, shared, head, uploads, &channel, request, offer)
-                .map_err(|error| error.to_string())?;
+        if self.head.scope == pb::Scope::Http as i32 {
+            add_handoff(
+                py,
+                &scope,
+                &shared,
+                &self.head,
+                &self.uploads,
+                &channel,
+                self.id,
+                self.offer,
+            )
+            .map_err(|error| error.to_string())?;
         }
 
         // The scope is built; from here the request waits for the event
         // loop to run its task.
 
-        timing.scheduled();
+        self.timing.scheduled();
         channel.get().on_the_loop();
 
-        asgi.event_loop
-            .bind(py)
-            .call_method1("call_soon_threadsafe", (runner.bind(py), scope, &channel))
-            .map_err(|error| error.to_string())?;
-        Ok(channel.unbind())
-    })
+        Ok(Started {
+            runner: self.runner,
+            scope: scope.unbind(),
+            channel: channel.unbind(),
+        })
+    }
+}
+
+/// A request whose task the event loop is to start.
+pub(crate) struct Started {
+    runner: Arc<Py<PyAny>>,
+    scope: Py<PyDict>,
+    channel: Py<Channel>,
+}
+
+impl Started {
+    pub(crate) fn channel(&self, py: Python<'_>) -> Py<Channel> {
+        self.channel.clone_ref(py)
+    }
+}
+
+impl Wake for Started {
+    fn run(&self, py: Python<'_>) {
+        if let Err(error) = self.runner.call1(py, (&self.scope, &self.channel)) {
+            wsgi::report(py, &error, "starting the request on the event loop failed");
+            self.channel.get().fail(py, wsgi::describe(py, &error));
+        }
+    }
 }

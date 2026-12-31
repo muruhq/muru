@@ -236,6 +236,7 @@ def test_print_config_says_where_each_setting_came_from(tmp_path: Path) -> None:
     assert source("threads") == table
     assert source("processes") == "command line"
     assert source("sync_threads") == "default"
+    assert source("loop") == "default"
     assert source("port") == run_table
     assert source("access_log") == local
     assert source("reload") == "command line"

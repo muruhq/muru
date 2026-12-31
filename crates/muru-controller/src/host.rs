@@ -1160,6 +1160,8 @@ pub struct HostSpec {
     pub threads: usize,
     /// Threads for synchronous code called from an ASGI application.
     pub sync_threads: usize,
+    /// The event loop ASGI and gRPC applications run on (section 6.6).
+    pub event_loop: muru_config::EventLoop,
     /// Requests an ASGI worker's event loop takes at once.
     pub concurrency: usize,
     /// The preload mode.
@@ -1611,6 +1613,8 @@ pub struct HostGroup {
     pub threads: usize,
     /// Threads for synchronous code called from an ASGI application.
     pub sync_threads: usize,
+    /// The event loop ASGI and gRPC applications run on (section 6.6).
+    pub event_loop: muru_config::EventLoop,
     /// Requests an ASGI worker's event loop takes at once.
     pub concurrency: usize,
     /// The group's timeouts, resolved over the release's (section 7.1).
@@ -1930,6 +1934,15 @@ impl HostProcess {
                 ),
             ));
 
+            // Given only where it is not the release's, so that a runtime
+            // library without the setting is not asked for it.
+
+            if group.event_loop != spec.event_loop {
+                command
+                    .arg("--group-loop")
+                    .arg(format!("{}={}", group.name, group.event_loop));
+            }
+
             if let Some(us) = group.switch_interval_us {
                 command
                     .arg("--group-switch-interval")
@@ -2007,6 +2020,10 @@ impl HostProcess {
 
         if let Some(count) = spec.max_requests {
             command.arg("--max-requests").arg(count.to_string());
+        }
+
+        if spec.event_loop != muru_config::EventLoop::default() {
+            command.arg("--loop").arg(spec.event_loop.as_str());
         }
 
         if let Some(us) = spec.switch_interval_us {

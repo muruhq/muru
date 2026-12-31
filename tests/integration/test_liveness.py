@@ -58,7 +58,9 @@ def kill_capture(server: support.Server, request_id: str) -> dict[str, Any]:
         time.sleep(0.1)
 
 
-def start(gil_stall: str, app: str = "plain_wsgi:application") -> support.Server:
+def start(
+    gil_stall: str, app: str = "plain_wsgi:application", loop: str = "asyncio"
+) -> support.Server:
     return support.start(
         app,
         workers=1,
@@ -70,6 +72,7 @@ def start(gil_stall: str, app: str = "plain_wsgi:application") -> support.Server
             "hard_drain_grace=1s",
             "--timeout",
             "shutdown=1s",
+            *support.loop_args(loop),
         ],
     )
 
@@ -78,9 +81,16 @@ def start(gil_stall: str, app: str = "plain_wsgi:application") -> support.Server
     not support.workers_have_a_gil(),
     reason="a free-threaded build has no interpreter lock to hold",
 )
-@pytest.mark.parametrize("app", ["plain_wsgi:application", "plain_asgi:application"])
-def test_a_worker_holding_the_gil_is_replaced(app: str) -> None:
-    server = start("2s", app)
+@pytest.mark.parametrize(
+    ("app", "loop"),
+    [
+        ("plain_wsgi:application", "asyncio"),
+        ("plain_asgi:application", "asyncio"),
+        ("plain_asgi:application", "uvloop"),
+    ],
+)
+def test_a_worker_holding_the_gil_is_replaced(app: str, loop: str) -> None:
+    server = start("2s", app, loop)
 
     try:
         stuck = pid_serving(server)

@@ -1371,6 +1371,10 @@ fn limits_from(document: &muru_config::Document) -> Result<muru_edge::Limits, St
         limits.max_connections_per_client = count;
     }
 
+    if let Some(count) = table.max_queued_requests {
+        limits.max_queued_requests = count;
+    }
+
     if let Some(count) = table.max_requests_per_connection {
         limits.max_requests_per_connection = count;
     }

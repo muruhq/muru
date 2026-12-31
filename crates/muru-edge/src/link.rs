@@ -33,11 +33,12 @@ use hyper::body::{Body, Frame};
 use muru_proto::buffers;
 use muru_proto::descriptors::FdReader;
 use muru_proto::frame::{self, flag, kind};
+use muru_proto::socket::{self, LinkWriter};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
+use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::access::{AccessLog, Record};
@@ -83,7 +84,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BODY_SIZE: u64 = 10 * 1024 * 1024;
 
 pub(crate) type Reader = BufReader<FdReader>;
-pub(crate) type Writer = OwnedWriteHalf;
+pub(crate) type Writer = LinkWriter;
 
 /// One idle connection to a worker.
 pub(crate) struct Conn {
@@ -349,6 +350,9 @@ enum Moving {
 /// own is held against its side's count.
 struct MountSlots {
     reserved: usize,
+    /// The most requests it may have at once, when it has slots of its
+    /// own.
+    most: usize,
     own: Option<Arc<Semaphore>>,
     allowance: Option<Arc<Semaphore>>,
     connections: Option<Arc<Semaphore>>,
@@ -372,6 +376,7 @@ impl WorkerSlots {
                 let handoff = usize::try_from(pool.handoff_threads).unwrap_or(usize::MAX);
                 let slots = MountSlots {
                     reserved,
+                    most: max,
                     own: (max > 0).then(|| Arc::new(Semaphore::new(reserved))),
                     allowance: (max > reserved).then(|| Arc::new(Semaphore::new(max - reserved))),
                     connections: (connections > 0).then(|| Arc::new(Semaphore::new(connections))),
@@ -982,6 +987,8 @@ pub struct LinkPool {
     connects: Option<Arc<crate::metrics::ConnectTally>>,
     /// Where the waits for a slot of them are, likewise.
     queue: Option<Arc<crate::metrics::QueueTally>>,
+    /// How many requests may wait for a slot (issue 1509).
+    rooms: crate::queue::Rooms,
 }
 
 /// One request's place in the queue for a slot, given back when it gets
@@ -1023,6 +1030,52 @@ pub(crate) struct Lease {
     pub(crate) connect: Option<Duration>,
 }
 
+/// Why a pool has no slot for a request.
+#[derive(Debug)]
+pub(crate) enum Unserved {
+    /// It has no worker to give it to.
+    NoWorker(io::Error),
+    /// As many requests as may wait for a worker do already (issue 1509).
+    QueueFull,
+    /// The workers are too far behind: they would not have reached it in
+    /// the time it may wait, or did not in the shorter time they leave it.
+    QueueTooSlow,
+}
+
+impl From<io::Error> for Unserved {
+    fn from(error: io::Error) -> Self {
+        Self::NoWorker(error)
+    }
+}
+
+impl Unserved {
+    /// What a request that found no slot is answered: the reason, and the
+    /// sentence that says it.
+    pub(crate) fn reason(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::NoWorker(_) => (
+                "no_workers",
+                "No worker is available to handle the request.",
+            ),
+            Self::QueueFull => (
+                "queue_full",
+                "Too many requests are waiting for a worker already.",
+            ),
+            Self::QueueTooSlow => (
+                "queue_too_slow",
+                "The workers are too far behind to reach the request in time.",
+            ),
+        }
+    }
+
+    fn problem(&self) -> Problem {
+        let (reason, message) = self.reason();
+        let mut problem = Problem::new(StatusCode::SERVICE_UNAVAILABLE, reason, message);
+        problem.retry_after = Some(1);
+        problem
+    }
+}
+
 impl LinkPool {
     /// Connect once to every worker socket and size its pool from what its
     /// HELLO declares (section 5.1): the edge acts on the capabilities, not
@@ -1044,7 +1097,11 @@ impl LinkPool {
         kept: &Kept,
         tallies: GroupTallies,
     ) -> anyhow::Result<Self> {
-        let GroupTallies { connects, queue } = tallies;
+        let GroupTallies {
+            connects,
+            queue,
+            rooms,
+        } = tallies;
         let mut workers: Vec<Arc<WorkerSlots>> = Vec::with_capacity(sockets.len());
         let mut unreachable = Vec::new();
 
@@ -1101,6 +1158,7 @@ impl LinkPool {
             connected: true,
             connects,
             queue,
+            rooms,
         })
     }
 
@@ -1172,6 +1230,7 @@ impl LinkPool {
             connected: false,
             connects: None,
             queue: None,
+            rooms: crate::queue::Rooms::default(),
         }
     }
 
@@ -1182,6 +1241,7 @@ impl LinkPool {
 
         Self {
             queue: Some(crate::metrics::QUEUES.tally(app, release, group)),
+            rooms: crate::queue::Rooms::of(app, release, group),
             wake: Some(key),
             ..Self::empty()
         }
@@ -1210,8 +1270,9 @@ impl LinkPool {
     /// Take a connection from the worker with the most free slots for the
     /// mount, waiting for the first to free one if every worker is busy.
     #[cfg(test)]
-    pub(crate) async fn acquire(&self, mount: &str) -> io::Result<Lease> {
-        self.acquire_avoiding(mount, None, false, &mut false).await
+    pub(crate) async fn acquire(&self, mount: &str) -> Result<Lease, Unserved> {
+        self.acquire_avoiding(mount, None, false, Duration::from_secs(5), &mut false)
+            .await
     }
 
     /// As `acquire`, but not from `avoid` while there is another worker:
@@ -1221,13 +1282,34 @@ impl LinkPool {
     /// while the request has a slot and waits on a connection it is
     /// opening, so a caller that gives up the wait can tell a worker
     /// that did not answer from workers that stayed busy (issue 1328).
+    /// A request that would wait is refused when as many wait already as
+    /// may, or when it would not be reached within `timeout`, which is its
+    /// queue timeout; while the workers are behind it may wait for less
+    /// than that, and only then is the wait ended here and not by the
+    /// caller (issue 1509).
     pub(crate) async fn acquire_avoiding(
         &self,
         mount: &str,
         avoid: Option<usize>,
         upgrade: bool,
+        timeout: Duration,
         opening: &mut bool,
-    ) -> io::Result<Lease> {
+    ) -> Result<Lease, Unserved> {
+        self.acquire_placed(mount, avoid, upgrade, timeout, opening, None)
+            .await
+    }
+
+    /// As `acquire_avoiding`, for a request that may have waited already,
+    /// for its group to be woken, and has its `places` in the queue.
+    async fn acquire_placed(
+        &self,
+        mount: &str,
+        avoid: Option<usize>,
+        upgrade: bool,
+        timeout: Duration,
+        opening: &mut bool,
+        mut places: Option<crate::queue::Places>,
+    ) -> Result<Lease, Unserved> {
         if self.workers.is_empty() {
             let Some(key) = &self.wake else {
                 return Err(io::Error::other(if !self.connected {
@@ -1236,7 +1318,19 @@ impl LinkPool {
                     "the group has no worker in routing"
                 } else {
                     "none of the group's workers could be connected to"
-                }));
+                })
+                .into());
+            };
+
+            // The group is wanted all the same when the request is
+            // refused.
+
+            let places = match self.enter(false) {
+                Ok(places) => places,
+                Err(refused) => {
+                    crate::wake::wakes().tell(key);
+                    return Err(refused);
+                }
             };
 
             // The request counts as waiting here, where the metrics see
@@ -1251,7 +1345,9 @@ impl LinkPool {
             let pool = crate::wake::wakes().wait(key).await?;
             drop(queued);
             drop(waiting);
-            let mut lease = Box::pin(pool.acquire_avoiding(mount, None, upgrade, opening)).await?;
+            let mut lease =
+                Box::pin(pool.acquire_placed(mount, None, upgrade, timeout, opening, Some(places)))
+                    .await?;
             lease.woken.get_or_insert(pool);
             return Ok(lease);
         }
@@ -1296,10 +1392,14 @@ impl LinkPool {
 
             // The last branch is polled once the others have found no slot
             // free, so the time is counted for a request that waits, and
-            // one that does not costs nothing.
+            // one that does not costs nothing. It ends only for a request
+            // that may not wait, or no longer; one sent again has waited
+            // before, and may, as has one whose group had to start.
 
             let mut queued = None;
+            let mut turn = None;
             let side = side_name(self.workers[chosen].on_loop(mount));
+            let admitted = avoid.is_some() || connecting.is_some();
 
             let (best, permit, borrowed) = tokio::select! {
                 biased;
@@ -1308,13 +1408,45 @@ impl LinkPool {
                     (chosen, permit, borrowed)
                 }
                 taken = self.first_slot(mount, upgrade, &others), if !others.is_empty() => taken?,
-                never = async {
+                refused = async {
+                    let mut shortened = None;
+
+                    if let Some((line, slots)) = self.line(chosen, mount, upgrade) {
+                        let admitted = admitted || places.is_some();
+
+                        match self.rooms.join(line, slots, timeout, admitted) {
+                            Some((joined, wait)) => {
+                                turn = Some(joined);
+                                shortened = wait;
+                            }
+                            None => return self.too_slow(),
+                        }
+                    }
+
+                    if places.is_none() {
+                        match self.enter(admitted) {
+                            Ok(entered) => places = Some(entered),
+                            Err(refused) => return refused,
+                        }
+                    }
+
                     queued = self.queue.as_ref().map(|queue| queue.wait(side));
-                    std::future::pending::<std::convert::Infallible>().await
-                } => match never {},
+
+                    match shortened {
+                        Some(wait) => tokio::time::sleep(wait).await,
+                        None => std::future::pending().await,
+                    }
+
+                    self.too_slow()
+                } => return Err(refused),
             };
 
+            if let Some(turn) = turn {
+                self.rooms.served(turn);
+            }
+
             drop(queued);
+            places = None;
             drop(waiting);
             let worker = &self.workers[best];
 
@@ -1349,7 +1481,7 @@ impl LinkPool {
                             tried.push(best);
                             continue;
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(error.into()),
                     }
                 }
             };
@@ -1367,6 +1499,67 @@ impl LinkPool {
                 connect: connecting,
             });
         }
+    }
+
+    /// Take a request's places in the queue, or refuse it.
+    fn enter(&self, admitted: bool) -> Result<crate::queue::Places, Unserved> {
+        self.rooms.enter(admitted).map_err(|limit| {
+            if let Some(queue) = &self.queue {
+                queue.refuse(limit);
+            }
+
+            Unserved::QueueFull
+        })
+    }
+
+    /// The line a request to the mount waits in, and how many slots it is
+    /// for: those of the mount when it has its own, else those of the side
+    /// it runs on. None for a WebSocket that waits for one of a bounded
+    /// number to close, which says nothing of how the workers fare.
+    fn line<'a>(
+        &self,
+        worker: usize,
+        mount: &'a str,
+        upgrade: bool,
+    ) -> Option<((&'a str, &'static str), usize)> {
+        let worker = &self.workers[worker];
+        let on_loop = worker.on_loop(mount);
+        let own = worker.mounts.get(mount);
+
+        if upgrade && own.is_some_and(|slots| slots.connections.is_some()) {
+            return None;
+        }
+
+        if own.is_some_and(|slots| slots.own.is_some()) {
+            let most = |worker: &Arc<WorkerSlots>| {
+                let slots = worker.mounts.get(mount);
+                slots.map_or(0, |slots| slots.most)
+            };
+            let slots = self.workers.iter().map(most).sum();
+            return Some(((mount, side_name(on_loop)), slots));
+        }
+
+        let slots = |worker: &Arc<WorkerSlots>| {
+            let side = worker.side(on_loop).or_else(|| worker.side(!on_loop));
+            side.map_or(0, |side| side.slots)
+        };
+        let slots = self.workers.iter().map(slots).sum();
+        Some((("", side_name(on_loop)), slots))
+    }
+
+    /// Refuse a request that the workers are too far behind for.
+    fn too_slow(&self) -> Unserved {
+        if let Some(queue) = &self.queue {
+            queue.refuse(crate::queue::Limit::Wait);
+        }
+
+        Unserved::QueueTooSlow
+    }
+
+    /// How long a request may wait for a slot now, while the workers are
+    /// behind, when that is less than its queue timeout.
+    pub fn shortened(&self) -> Option<Duration> {
+        self.rooms.shortened()
     }
 
     /// A slot from whichever of the workers frees one first (issue 1089),
@@ -1531,9 +1724,8 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
         tracing::warn!(%error, "the worker link kept the system's send buffer");
     }
 
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
-    let mut writer = write_half;
+    let (reader, mut writer) = socket::split(stream)?;
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
@@ -1632,8 +1824,6 @@ pub(crate) struct Return {
     /// Set when the body could not be read: a broken chunked encoding,
     /// or a client that went away mid-body.
     client_failed: AtomicBool,
-    /// Set once the response direction has ended, intact or not.
-    ended: AtomicBool,
     /// The request's stored uploads (section 4.11), dropped with it.
     uploads: Mutex<Option<crate::uploads::Received>>,
     /// Where the worker's part of the request's record goes, when the
@@ -1651,6 +1841,10 @@ struct ReturnState {
     broken: bool,
     reported: u8,
     permit: Option<Slot>,
+    /// The client has gone, so the worker is to be sent ABORT.
+    abandoned: bool,
+    /// The worker has been sent ABORT.
+    aborted: bool,
 }
 
 impl Return {
@@ -1670,6 +1864,8 @@ impl Return {
                 broken: false,
                 reported: 0,
                 permit: Some(permit),
+                abandoned: false,
+                aborted: false,
             }),
             abort: Notify::new(),
             proceed: Notify::new(),
@@ -1677,7 +1873,6 @@ impl Return {
             client_stalled: AtomicBool::new(false),
             client_too_large: AtomicBool::new(false),
             client_failed: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
             uploads: Mutex::new(None),
             record: Mutex::new(None),
             settled: watch::Sender::new(Some(true)),
@@ -1743,7 +1938,6 @@ impl Return {
     }
 
     pub(crate) fn give_reader(self: &Arc<Self>, reader: Option<Reader>) {
-        self.ended.store(true, Ordering::Relaxed);
         let expected = self.record.lock().expect("record poisoned").take();
 
         // Section 11.7: the RECORD frame comes before the connection is
@@ -1824,10 +2018,65 @@ impl Return {
         writer
     }
 
-    pub(crate) fn give_writer(&self, writer: Option<Writer>) {
+    pub(crate) fn give_writer(self: &Arc<Self>, writer: Option<Writer>) {
         let mut state = self.state.lock().expect("return state poisoned");
+
+        // The client left as the request's body ended, so whoever sent
+        // that had no time to send the ABORT.
+
+        let writer = match writer {
+            Some(writer) if state.abandoned && !state.aborted => {
+                state.aborted = true;
+                drop(state);
+                self.send_abort(writer);
+                return;
+            }
+            writer => writer,
+        };
+
         state.writer = writer;
         self.report(&mut state);
+    }
+
+    /// Take back the writer of a request direction that ended with ABORT.
+    pub(crate) fn give_aborted(self: &Arc<Self>, writer: Option<Writer>) {
+        self.state.lock().expect("return state poisoned").aborted = true;
+        self.give_writer(writer);
+    }
+
+    /// The client has gone: tell the worker with ABORT, whether its body is
+    /// still being sent on or has ended (section 5.5). The response is left
+    /// for the caller to read to its end.
+    pub(crate) fn abandon(self: &Arc<Self>) {
+        let writer = {
+            let mut state = self.state.lock().expect("return state poisoned");
+            state.abandoned = true;
+
+            if state.aborted || state.writer.is_none() {
+                None
+            } else {
+                state.aborted = true;
+                state.reported = state.reported.saturating_sub(1);
+                state.writer.take()
+            }
+        };
+
+        match writer {
+            Some(writer) => self.send_abort(writer),
+            None => self.abort_request(),
+        }
+    }
+
+    /// Send ABORT, then report the writer, which keeps the connection out
+    /// of the pool until the frame is written.
+    fn send_abort(self: &Arc<Self>, mut writer: Writer) {
+        let back = Arc::clone(self);
+
+        tokio::spawn(async move {
+            let payload = pb::Abort::default().encode_to_vec();
+            let written = frame::write(&mut writer, kind::ABORT, 0, payload.into()).await;
+            back.give_writer(written.is_ok().then_some(writer));
+        });
     }
 
     fn report(&self, state: &mut ReturnState) {
@@ -1861,31 +2110,129 @@ impl Return {
     }
 }
 
-impl Drop for Return {
-    /// Dropped with the response still in progress means the client went
-    /// away before the worker answered. Section 5.5 asks for an ABORT so
-    /// the application learns of it; the connection is then closed rather
-    /// than drained for reuse, which is left for the daemon's edge.
+/// The read half of a request's connection while the edge waits for the
+/// worker's response head.
+///
+/// Dropped with the wait still on, which is what hyper does with a request
+/// whose client goes away, it has the worker told, and reads what the
+/// worker still sends in the background. The request keeps its place in
+/// the worker meanwhile, since the worker is as busy with it as before
+/// (section 5.5, issue 1510). A request past its deadline ends likewise.
+pub(crate) struct Awaited {
+    /// None once the wait is over.
+    reader: Option<Reader>,
+    reading: frame::Reading,
+    back: Arc<Return>,
+    /// The request's mount, which a handoff counts it against.
+    mount: String,
+    idle_timeout: Duration,
+}
+
+impl Awaited {
+    pub(crate) fn new(
+        reader: Reader,
+        back: Arc<Return>,
+        mount: String,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            reader: Some(reader),
+            reading: frame::Reading::default(),
+            back,
+            mount,
+            idle_timeout,
+        }
+    }
+
+    /// The next frame from the worker.
+    pub(crate) async fn frame(&mut self) -> io::Result<Option<frame::Frame>> {
+        match self.reader.as_mut() {
+            Some(reader) => self.reading.frame(reader).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The wait is over: take the read half.
+    pub(crate) fn take(&mut self) -> Option<Reader> {
+        self.reader.take()
+    }
+
+    /// The wait is over and the connection is no good: close it.
+    pub(crate) fn give_up(&mut self) {
+        self.reader = None;
+        self.back.give_reader(None);
+    }
+}
+
+impl Drop for Awaited {
     fn drop(&mut self) {
-        if self.ended.load(Ordering::Relaxed) {
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+
+        // Without a runtime the edge is stopping, and there is nothing to
+        // read or write with.
+
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
 
-        // Drop runs inside the runtime when a request's task is dropped;
-        // without one there is nothing to write from.
+        self.back.abandon();
 
-        let writer = self
-            .state
-            .lock()
-            .expect("return state poisoned")
-            .writer
-            .take();
+        tokio::spawn(finish_abandoned(
+            reader,
+            std::mem::take(&mut self.reading),
+            Arc::clone(&self.back),
+            std::mem::take(&mut self.mount),
+            self.idle_timeout,
+        ));
+    }
+}
 
-        if let (Some(mut writer), Ok(runtime)) = (writer, tokio::runtime::Handle::try_current()) {
-            runtime.spawn(async move {
-                let payload = pb::Abort::default().encode_to_vec();
-                let _ = frame::write(&mut writer, kind::ABORT, 0, payload.into()).await;
-            });
+/// Read what a worker sends of a request the edge has given up before its
+/// response head, so that its place in the worker is free once the worker
+/// has finished with it and not before. There is no limit on the wait for
+/// the head: a request that never ends keeps its thread for as long, and
+/// the hard timeout, which replaces the worker, closes the connection.
+async fn finish_abandoned(
+    mut reader: Reader,
+    mut reading: frame::Reading,
+    back: Arc<Return>,
+    mount: String,
+    idle_timeout: Duration,
+) {
+    loop {
+        match reading.frame(&mut reader).await {
+            Ok(Some(next))
+                if matches!(
+                    next.kind,
+                    kind::CONTINUE | kind::HOLD | kind::TOTALS | kind::PROGRESS
+                ) => {}
+            Ok(Some(next)) if next.kind == kind::DETACH => {
+                let detach = pb::Detach::decode(next.payload).unwrap_or_default();
+                back.detach(detach.target == pb::detach::Target::Loop as i32, &mount);
+            }
+            Ok(Some(next)) if next.kind == kind::RESPONSE && !next.is_end() => {
+                drain_response(reader, reading, &back, idle_timeout).await;
+                return;
+            }
+            Ok(Some(next)) if next.kind == kind::RESPONSE || next.kind == kind::END => {
+                back.give_reader(Some(reader));
+                back.abort_request();
+                return;
+            }
+            ended => {
+                // The other connections kept to a worker that is stopping
+                // are as good as closed.
+
+                if matches!(&ended, Ok(Some(next)) if next.kind == kind::STOPPING) {
+                    back.pool.forget_idle(back.worker);
+                }
+
+                back.give_reader(None);
+                back.abort_request();
+                return;
+            }
         }
     }
 }
@@ -2238,8 +2585,19 @@ pub(crate) fn requested_host(parts: &http::request::Parts) -> String {
     crate::routing::host_only(header).to_owned()
 }
 
-/// The access log record of a request in progress.
-pub(crate) struct Recording {
+/// The status and the reason of a request whose client left before its
+/// response began (issue 1511). Nobody is sent the status, which is the
+/// one nginx logs for the same thing.
+const CLIENT_GONE: (u16, &str) = (499, "client_gone");
+
+/// The access log record of a request in progress. One dropped before it
+/// is completed is that of a client that left before the response began,
+/// since hyper drops such a request where it stands, and is completed as
+/// that.
+pub(crate) struct Recording(Option<Recorded>);
+
+/// What a [`Recording`] has of its request.
+pub(crate) struct Recorded {
     log: Arc<AccessLog>,
     /// Logged as a hop rather than a line of its own (section 4.12).
     silent: bool,
@@ -2260,6 +2618,82 @@ pub(crate) struct Recording {
     received: Arc<std::sync::atomic::AtomicU64>,
     /// Where a development run notes the times for the response.
     noted: Option<Arc<crate::development::Request>>,
+    /// Since when the request waits for a worker, while it does.
+    waiting: Option<Instant>,
+    /// When the request went to its worker or upstream, until the head of
+    /// its response arrives.
+    dispatched: Option<Instant>,
+}
+
+impl std::ops::Deref for Recording {
+    type Target = Recorded;
+
+    fn deref(&self) -> &Recorded {
+        self.0.as_ref().expect("a recording is whole until it ends")
+    }
+}
+
+impl std::ops::DerefMut for Recording {
+    fn deref_mut(&mut self) -> &mut Recorded {
+        self.0.as_mut().expect("a recording is whole until it ends")
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let Some(mut recorded) = self.0.take() else {
+            return;
+        };
+
+        // A request the edge cuts off as it stops, or one that a panic
+        // ends, is not one whose client left.
+
+        if recorded.log.is_cutting() || std::thread::panicking() {
+            return;
+        }
+
+        if let Some(waiting) = recorded.waiting {
+            recorded.record.queue = waiting.elapsed();
+        }
+
+        if let Some(dispatched) = recorded.dispatched {
+            recorded.record.application = dispatched.elapsed();
+        }
+
+        let (status, reason) = CLIENT_GONE;
+        recorded.complete(status, reason, 0);
+    }
+}
+
+/// A client's request while the edge waits for something before it has a
+/// recording: an authentication handler's answer, or the delay of a rate
+/// limit. Dropped before the wait is over, it records that the client
+/// left, as a [`Recording`] does.
+pub(crate) struct Pending<'a> {
+    asked: Option<(&'a Context<'a>, &'a http::request::Parts)>,
+}
+
+impl<'a> Pending<'a> {
+    pub(crate) fn new(context: &'a Context<'a>, parts: &'a http::request::Parts) -> Self {
+        Self {
+            asked: Some((context, parts)),
+        }
+    }
+
+    /// The wait is over.
+    pub(crate) fn over(mut self) {
+        self.asked = None;
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some((context, parts)) = self.asked {
+            let mut recording = Recording::new(context, parts);
+            recording.started = context.arrived;
+            drop(recording);
+        }
+    }
 }
 
 /// Record a response the edge produced itself, such as a static file,
@@ -2275,17 +2709,6 @@ pub(crate) fn record(
 }
 
 impl Recording {
-    /// The worker says how far the request has got (section 5.5): what
-    /// its listing shows, and the CPU time its record has should the
-    /// worker say no more of it.
-    pub(crate) fn progressed(&mut self, said: &pb::Progress) {
-        if let Some(cpu_us) = said.cpu_us {
-            self.record.cpu = Some(Duration::from_micros(cpu_us));
-        }
-
-        self.in_flight.progressed(said);
-    }
-
     pub(crate) fn new(context: &Context<'_>, parts: &http::request::Parts) -> Self {
         // Section 11.2: the combined format names the referrer and the
         // user agent, which are kept only while it is written.
@@ -2376,7 +2799,7 @@ impl Recording {
 
         record.client_times.read = context.read.filter(|_| first_hop);
 
-        Self {
+        Self(Some(Recorded {
             log: Arc::clone(&context.access_log),
             silent: context.handler.is_some(),
             in_flight: context.access_log.begin(&record),
@@ -2386,7 +2809,46 @@ impl Recording {
             head_at: None,
             received: Arc::clone(&context.received),
             noted: context.noted.clone(),
+            waiting: None,
+            dispatched: None,
+        }))
+    }
+
+    /// The request is over: what it has recorded, which its drop then
+    /// leaves alone.
+    fn end(mut self) -> Recorded {
+        self.0.take().expect("a recording is whole until it ends")
+    }
+
+    /// Section 4.10: the request went on by internal redirect. The hop
+    /// counts in the metrics of the application that answered it; the
+    /// line is written once the chain ends.
+    pub(crate) fn hop(self, status: u16) {
+        self.end().hop(status);
+    }
+
+    /// The worker accepted a WebSocket: the request ends here, its line
+    /// written with the handshake's time, and the socket is listed and
+    /// counted as open until the returned guard is closed.
+    pub(crate) fn open_websocket(self) -> crate::access::WebSocket {
+        self.end().open_websocket()
+    }
+
+    pub(crate) fn complete(self, status: u16, reason: &str, bytes: u64) {
+        self.end().complete(status, reason, bytes);
+    }
+}
+
+impl Recorded {
+    /// The worker says how far the request has got (section 5.5): what
+    /// its listing shows, and the CPU time its record has should the
+    /// worker say no more of it.
+    pub(crate) fn progressed(&mut self, said: &pb::Progress) {
+        if let Some(cpu_us) = said.cpu_us {
+            self.record.cpu = Some(Duration::from_micros(cpu_us));
         }
+
+        self.in_flight.progressed(said);
     }
 
     /// The response head arrived from a worker or an upstream after
@@ -2402,6 +2864,7 @@ impl Recording {
         import_wait: Duration,
     ) {
         self.record.application = application;
+        self.dispatched = None;
         self.head_at = Some(self.started.elapsed());
 
         if let Some(noted) = &self.noted
@@ -2422,10 +2885,25 @@ impl Recording {
     /// The request starts its wait for a worker slot at `queued`: its
     /// time at the edge until then is the `edge` phase, taken the first
     /// time, since a request sent again waits again.
-    fn queued(&mut self, queued: Instant) {
+    pub(crate) fn queued(&mut self, queued: Instant) {
+        self.waiting = Some(queued);
+        self.dispatched = None;
+
         if self.record.phases.edge.is_none() {
             self.record.phases.edge = Some(queued.saturating_duration_since(self.entered));
         }
+    }
+
+    /// The wait for a worker slot that began at `queued` is over, whether
+    /// one was found or not.
+    pub(crate) fn waited(&mut self, queued: Instant) {
+        self.waiting = None;
+        self.record.queue = queued.elapsed();
+    }
+
+    /// The request goes to its worker, or upstream.
+    pub(crate) fn sent(&mut self, dispatched: Instant) {
+        self.dispatched = Some(dispatched);
     }
 
     /// The request opened a connection to its worker, in `connect`,
@@ -2444,20 +2922,14 @@ impl Recording {
         self.record.received += self.received.swap(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Section 4.10: the request went on by internal redirect. The hop
-    /// counts in the metrics of the application that answered it; the
-    /// line is written once the chain ends.
-    pub(crate) fn hop(mut self, status: u16) {
+    fn hop(mut self, status: u16) {
         self.record.status = status;
         self.record.total = self.started.elapsed();
         self.take_received();
         self.log.record_hop(&self.record);
     }
 
-    /// The worker accepted a WebSocket: the request ends here, its line
-    /// written with the handshake's time, and the socket is listed and
-    /// counted as open until the returned guard is closed.
-    pub(crate) fn open_websocket(mut self) -> crate::access::WebSocket {
+    fn open_websocket(mut self) -> crate::access::WebSocket {
         self.record.status = 101;
         self.record.total = self.started.elapsed();
         let opened = self.record.clone();
@@ -2471,7 +2943,7 @@ impl Recording {
         log.open_websocket(opened)
     }
 
-    pub(crate) fn complete(mut self, status: u16, reason: &str, bytes: u64) {
+    fn complete(mut self, status: u16, reason: &str, bytes: u64) {
         self.record.status = status;
         self.record.reason = reason.to_owned();
         self.record.bytes = bytes;
@@ -2604,7 +3076,11 @@ pub(crate) fn redirect(
 
     let host = canonical
         .map(str::to_owned)
-        .or_else(|| asked.as_deref().map(crate::routing::host_only))
+        .or_else(|| {
+            asked
+                .as_deref()
+                .map(|asked| crate::routing::host_only(asked).to_owned())
+        })
         .unwrap_or_else(|| match https.map_or(context.local.ip(), |to| to.ip()) {
             std::net::IpAddr::V4(ip) => ip.to_string(),
             std::net::IpAddr::V6(ip) => format!("[{ip}]"),
@@ -2621,7 +3097,7 @@ pub(crate) fn redirect(
             let port = context.forwarded_port.or_else(|| {
                 let asked = asked.as_deref()?;
                 asked
-                    .strip_prefix(crate::routing::host_only(asked).as_str())?
+                    .strip_prefix(crate::routing::host_only(asked))?
                     .strip_prefix(':')?
                     .parse()
                     .ok()
@@ -3039,7 +3515,7 @@ async fn handle_inner(
     // send.
 
     let (back, mut reader, response, upgrading, dispatched, held) = 'send: loop {
-        let (back, mut reader, mut writer, end, upgrading) = loop {
+        let (back, reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
             recording.queued(queued);
 
@@ -3051,27 +3527,30 @@ async fn handle_inner(
 
             let acquired = tokio::time::timeout(
                 queue_timeout,
-                pool.acquire_avoiding(&head.mount, avoid, upgrade.is_some(), &mut opening),
+                pool.acquire_avoiding(
+                    &head.mount,
+                    avoid,
+                    upgrade.is_some(),
+                    queue_timeout,
+                    &mut opening,
+                ),
             )
             .await;
 
             // The time waited is recorded whether a worker was found or not,
-            // so a 503 for a full queue logs the whole wait.
+            // so a 503 for the queue timeout logs the whole wait.
 
-            recording.record.queue = queued.elapsed();
+            recording.waited(queued);
 
             let lease = match acquired {
                 Ok(Ok(lease)) => lease,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "no worker connection");
-                    let mut problem = Problem::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "no_workers",
-                        "No worker is available to handle the request.",
-                    );
-                    problem.retry_after = Some(1);
+                Ok(Err(unserved)) => {
+                    if let Unserved::NoWorker(error) = &unserved {
+                        tracing::warn!(%error, "no worker connection");
+                    }
+
                     *failing.recording.lock().expect("recording poisoned") = Some(recording);
-                    return failing.respond(problem);
+                    return failing.respond(unserved.problem());
                 }
                 Err(_) if opening => {
                     // Issue 1328: the request had its slot, and its time
@@ -3107,7 +3586,7 @@ async fn handle_inner(
                     } else {
                         Problem::new(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            "queue_full",
+                            "queue_timeout",
                             "Every worker stayed busy for the whole queue timeout.",
                         )
                     };
@@ -3189,18 +3668,13 @@ async fn handle_inner(
 
             let written = match &received {
                 Some(upload) if !upload.files.is_empty() => {
-                    let encoded = frame::encode(kind::REQUEST, frame_flags, &head.encode_to_vec());
+                    let encoded = frame::encode_message(kind::REQUEST, frame_flags, &head);
                     muru_proto::descriptors::write_with_fds(&mut writer, &encoded, &upload.fds())
                         .await
                 }
                 _ => {
-                    frame::write(
-                        &mut writer,
-                        kind::REQUEST,
-                        frame_flags,
-                        head.encode_to_vec().into(),
-                    )
-                    .await
+                    let encoded = frame::encode_message(kind::REQUEST, frame_flags, &head);
+                    writer.write_all(&encoded).await
                 }
             };
 
@@ -3236,8 +3710,8 @@ async fn handle_inner(
         };
 
         let dispatched = Instant::now();
-        let _ = failing.dispatched.set(dispatched);
-        *failing.recording.lock().expect("recording poisoned") = Some(recording);
+        failing.put_recording(Some(recording));
+        failing.sent(dispatched);
 
         // The stored files stay until the request ends: an unnamed one
         // vanishes with its last descriptor, a named one is removed. The
@@ -3281,7 +3755,14 @@ async fn handle_inner(
             }
         }
 
-        let request_mount = head.mount.clone();
+        // From here a client that leaves drops this with the request.
+
+        let mut awaited = Awaited::new(
+            reader,
+            Arc::clone(&back),
+            head.mount.clone(),
+            limits.response_idle_timeout,
+        );
 
         // Section 5.5 (issue 1276): while a debugger holds the request
         // at a breakpoint the deadline's clock is stopped, and the time
@@ -3291,16 +3772,16 @@ async fn handle_inner(
 
         let response = loop {
             let next = if held.is_some() {
-                frame::read(&mut reader).await
+                awaited.frame().await
             } else {
-                match tokio::time::timeout_at(deadline.into(), frame::read(&mut reader)).await {
+                match tokio::time::timeout_at(deadline.into(), awaited.frame()).await {
                     Ok(next) => next,
                     Err(_) => {
-                        // Section 7.6: the deadline cancels the request. Dropping
-                        // the connection stops the application's iteration.
+                        // Section 7.6: the deadline cancels the request, as
+                        // `awaited` is dropped. Its place in the worker is
+                        // free once the worker is done with it.
 
-                        back.give_reader(None);
-                        back.abort_request();
+                        drop(awaited);
                         return failing.respond(failing.past_deadline("application"));
                     }
                 }
@@ -3347,7 +3828,7 @@ async fn handle_inner(
 
                     let detach = pb::Detach::decode(next.payload).unwrap_or_default();
                     let to_loop = detach.target == pb::detach::Target::Loop as i32;
-                    back.detach(to_loop, &request_mount);
+                    back.detach(to_loop, &head.mount);
 
                     if let Some(recording) = failing
                         .recording
@@ -3369,7 +3850,7 @@ async fn handle_inner(
                     // made of the part it had is not delivered.
 
                     if let Some(response) = failing.body_cut(&back) {
-                        back.give_reader(None);
+                        awaited.give_up();
                         return response;
                     }
 
@@ -3379,7 +3860,7 @@ async fn handle_inner(
                     // The application failed before producing a head: the
                     // worker says why, and the connection is still good.
 
-                    back.give_reader(Some(reader));
+                    back.give_reader(awaited.take());
                     back.abort_request();
 
                     // An application that read a body cut short fails on
@@ -3434,7 +3915,7 @@ async fn handle_inner(
                                 "the worker is stopping and did not start the request; sending it again"
                             );
                             received = back.uploads.lock().expect("uploads poisoned").take();
-                            back.give_reader(None);
+                            awaited.give_up();
                             retried = true;
                             avoid = Some(back.worker);
                             recording = taken;
@@ -3445,7 +3926,7 @@ async fn handle_inner(
                             // worker that will not send it.
 
                             *back.record.lock().expect("record poisoned") = record;
-                            back.give_reader(None);
+                            awaited.give_up();
                             *failing.recording.lock().expect("recording poisoned") = taken;
                             return failing.respond(Problem::new(
                                 StatusCode::BAD_GATEWAY,
@@ -3463,19 +3944,19 @@ async fn handle_inner(
                         kind = next.kind,
                         "the worker sent an unexpected frame before the response head"
                     );
-                    back.give_reader(None);
+                    awaited.give_up();
                     return failing.worker_crashed(&format!(
                     "The worker sent an unexpected frame, of type {}, before the response head.",
                     next.kind
                 ));
                 }
                 Ok(None) => {
-                    back.give_reader(None);
+                    awaited.give_up();
                     return failing.worker_crashed("The worker sent no response head.");
                 }
                 Err(error) => {
                     tracing::warn!(%error, "reading the response head failed");
-                    back.give_reader(None);
+                    awaited.give_up();
                     return failing.worker_crashed("The worker failed.");
                 }
             }
@@ -3483,7 +3964,9 @@ async fn handle_inner(
 
         break 'send (
             back,
-            reader,
+            awaited
+                .take()
+                .expect("the wait keeps the read half until it is over"),
             response,
             upgrading,
             dispatched,
@@ -3679,7 +4162,8 @@ async fn handle_inner(
         back.long_lived();
     }
 
-    let mut builder = Response::builder().status(crate::status_code(head.status));
+    let status = crate::status_code(head.status);
+    let mut builder = Response::builder().status(status);
 
     if let Some(headers) = builder.headers_mut() {
         crate::copy_headers(headers, head.headers);
@@ -3727,9 +4211,28 @@ async fn handle_inner(
             .boxed_unsync();
         builder.body(empty)
     } else {
+        // A body dropped sooner than this is one whose client has gone. An
+        // error page's or an authorization decision's is dropped by the
+        // edge, which has what it wanted.
+
+        let bodiless = parts.method == http::Method::HEAD
+            || context.handler.is_some()
+            || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+
+        let wanted = if bodiless {
+            Some(0)
+        } else {
+            builder
+                .headers_ref()
+                .and_then(|headers| headers.get(http::header::CONTENT_LENGTH))
+                .and_then(|value| value.to_str().ok()?.parse().ok())
+        };
+
         let stream = futures::stream::unfold(
             BodyState {
                 reader: Some(reader),
+                reading: frame::Reading::default(),
+                wanted,
                 back,
                 recording,
                 bytes: 0,
@@ -3768,6 +4271,22 @@ pub(crate) fn redirect_from(
     flags: RedirectFlags,
 ) -> Option<Redirect> {
     const HEADER_PREFIX: &str = "x-muru-redirect-header-";
+
+    // Nearly every response names no target, which its headers' names say
+    // without any being copied.
+
+    let names_target = |header: &pb::Header| {
+        let is = |name: &str| header.name.eq_ignore_ascii_case(name.as_bytes());
+
+        is("x-muru-redirect")
+            || (flags.accel_redirect && is("x-accel-redirect"))
+            || (flags.cgi_local_redirect && is("location"))
+    };
+
+    if !head.headers.iter().any(names_target) {
+        return None;
+    }
+
     let mut target: Option<String> = None;
     let mut accel: Option<String> = None;
     let mut location: Option<String> = None;
@@ -4004,17 +4523,28 @@ fn carries_body(next: &frame::Frame, reader: &mut Reader) -> bool {
         return true;
     }
 
-    next.kind == kind::BODY
+    // A gRPC call's messages, or those of a WebSocket whose client left
+    // before it was accepted, are drained as a body is.
+
+    matches!(next.kind, kind::BODY | kind::MESSAGE)
 }
 
 /// Read the rest of a response the edge has no use for, so the worker
 /// connection goes back to the pool intact (section 4.10).
-async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Duration) {
+///
+/// `reading` has the part already read of a frame whose reader left off in
+/// the middle of it.
+pub(crate) async fn drain_response(
+    mut reader: Reader,
+    mut reading: frame::Reading,
+    back: &Arc<Return>,
+    idle_timeout: Duration,
+) {
     let mut quiet_since = Instant::now();
 
     loop {
         let left = idle_timeout.saturating_sub(quiet_since.elapsed());
-        let next = tokio::time::timeout(left, read_drained(&mut reader)).await;
+        let next = tokio::time::timeout(left, read_drained(&mut reader, &mut reading)).await;
 
         // A worker says how far a request has got while its response is
         // stuck, so that is no sign that the response is not idle.
@@ -4064,7 +4594,14 @@ async fn set_aside(
         back.give_reader(Some(reader));
         back.abort_request();
     } else {
-        drain_response(reader, back, limits.response_idle_timeout).await;
+        // In a task of its own, which goes on should the client leave.
+
+        let back = Arc::clone(back);
+        let idle_timeout = limits.response_idle_timeout;
+        let drained = tokio::spawn(async move {
+            drain_response(reader, frame::Reading::default(), &back, idle_timeout).await;
+        });
+        let _ = drained.await;
     }
 
     !settles || back.request_settled().await
@@ -4073,7 +4610,14 @@ async fn set_aside(
 /// Read one frame of a response being drained. A BODY frame's payload is
 /// skipped through the reader's buffer rather than read whole, since
 /// nothing uses it, and the frame comes back with none.
-async fn read_drained(reader: &mut Reader) -> io::Result<Option<frame::Frame>> {
+async fn read_drained(
+    reader: &mut Reader,
+    reading: &mut frame::Reading,
+) -> io::Result<Option<frame::Frame>> {
+    if reading.is_partial() {
+        return reading.frame(reader).await;
+    }
+
     let Some(header) = frame::read_header(reader).await? else {
         return Ok(None);
     };
@@ -4122,6 +4666,15 @@ impl Failing<'_> {
     /// The recording, for the response that is not a failure.
     pub(crate) fn take_recording(&self) -> Option<Recording> {
         self.recording.lock().expect("recording poisoned").take()
+    }
+
+    /// The request went to its worker or upstream at `dispatched`.
+    pub(crate) fn sent(&self, dispatched: Instant) {
+        let _ = self.dispatched.set(dispatched);
+
+        if let Some(recording) = self.recording.lock().expect("recording poisoned").as_mut() {
+            recording.sent(dispatched);
+        }
     }
 
     /// Note something of the request in flight on its listing (section
@@ -4310,9 +4863,13 @@ impl Failing<'_> {
                 "mount_not_loaded",
                 description,
             ),
-            "queue_full" => {
-                Problem::new(StatusCode::SERVICE_UNAVAILABLE, "queue_full", description)
-            }
+            // The name a runtime library of an earlier version has for it
+            // is the first.
+            "queue_full" | "queue_timeout" => Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "queue_timeout",
+                description,
+            ),
             _ => Problem::new(StatusCode::BAD_GATEWAY, "worker_crashed", description),
         };
 
@@ -4495,6 +5052,13 @@ const BODY_PIECE: usize = 64 * 1024;
 /// The response body in flight: the read half until the body ends.
 struct BodyState {
     reader: Option<Reader>,
+    /// The frame being read, which a body dropped part way leaves off in
+    /// the middle of.
+    reading: frame::Reading,
+    /// How much of the body hyper asks for before it drops it with the
+    /// response sent: the declared length, or none of it for a response
+    /// that has no body, or one the edge itself asked for.
+    wanted: Option<u64>,
     back: Arc<Return>,
     recording: Option<Recording>,
     bytes: u64,
@@ -4535,21 +5099,20 @@ enum Next {
 
 /// Read the next frame of a response body, or only the header of a BODY
 /// frame larger than `BODY_PIECE`.
-async fn next_frame(reader: &mut Reader) -> io::Result<Option<Next>> {
-    let Some(header) = frame::read_header(reader).await? else {
+async fn next_frame(reader: &mut Reader, reading: &mut frame::Reading) -> io::Result<Option<Next>> {
+    let Some(header) = reading.header(reader).await? else {
         return Ok(None);
     };
 
     if header.kind == kind::BODY && header.len > BODY_PIECE {
+        reading.leave_payload();
         return Ok(Some(Next::Piece(Piece {
             remaining: header.len,
             last: header.is_end(),
         })));
     }
 
-    frame::read_payload(reader, header)
-        .await
-        .map(|frame| Some(Next::Frame(frame)))
+    Ok(reading.frame(reader).await?.map(Next::Frame))
 }
 
 /// The range of a file the edge is sending for a FILE frame.
@@ -4604,9 +5167,11 @@ impl BodyState {
 impl Drop for BodyState {
     /// hyper drops a body once the declared length is written, which can be
     /// before the END frame has been read, and when the client goes away.
-    /// Drain to the end in the background so the connection can go back
-    /// to the pool, within the idle timeout, so a worker that never ends
-    /// the response costs the connection rather than a slot for good.
+    /// The worker is told of the latter, so that an endless response ends
+    /// (section 5.5, issue 1512). Drain to the end in the background so the
+    /// connection can go back to the pool, within the idle timeout, so a
+    /// worker that never ends the response costs the connection rather than
+    /// a slot for good.
     fn drop(&mut self) {
         self.record();
 
@@ -4623,10 +5188,15 @@ impl Drop for BodyState {
             return;
         }
 
+        if self.wanted.is_none_or(|wanted| self.bytes < wanted) {
+            self.back.abandon();
+        }
+
         // A large BODY frame passed on in part has the rest of it to read
         // before the frames that follow.
 
         let piece = self.piece.take();
+        let reading = std::mem::take(&mut self.reading);
         let back = Arc::clone(&self.back);
         let idle_timeout = self.idle_timeout;
 
@@ -4649,7 +5219,7 @@ impl Drop for BodyState {
                 }
             }
 
-            drain_response(reader, &back, idle_timeout).await;
+            drain_response(reader, reading, &back, idle_timeout).await;
         });
     }
 }
@@ -4760,11 +5330,11 @@ async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
         let reader = state.reader.as_mut()?;
 
         let read = if held {
-            Ok(next_frame(reader).await)
+            Ok(next_frame(reader, &mut state.reading).await)
         } else {
             let since = *quiet_since.get_or_insert_with(Instant::now);
             let left = idle_timeout.saturating_sub(since.elapsed());
-            tokio::time::timeout(left, next_frame(reader)).await
+            tokio::time::timeout(left, next_frame(reader, &mut state.reading)).await
         };
 
         let next = match read {
@@ -5218,7 +5788,7 @@ fn replay_stopped(
 }
 
 /// End the request direction with END and return the writer.
-async fn end_body(mut writer: Writer, back: &Return) {
+async fn end_body(mut writer: Writer, back: &Arc<Return>) {
     let end = pb::End::default().encode_to_vec();
 
     if frame::write(&mut writer, kind::END, 0, end.into())
@@ -5234,12 +5804,12 @@ async fn end_body(mut writer: Writer, back: &Return) {
 
 /// End the request direction with ABORT and return the writer, for a
 /// body the client has already sent in full.
-async fn abort_written(mut writer: Writer, back: &Return, read: bool) {
+async fn abort_written(mut writer: Writer, back: &Arc<Return>, read: bool) {
     let payload = pb::Abort::default().encode_to_vec();
 
     match frame::write(&mut writer, kind::ABORT, 0, payload.into()).await {
-        Ok(()) => back.give_writer(Some(writer)),
-        Err(_) => back.give_writer(None),
+        Ok(()) => back.give_aborted(Some(writer)),
+        Err(_) => back.give_aborted(None),
     }
 
     back.body_settled(read);
@@ -5260,8 +5830,8 @@ async fn abort(
     let payload = pb::Abort::default().encode_to_vec();
 
     match frame::write(&mut writer, kind::ABORT, 0, payload.into()).await {
-        Ok(()) => back.give_writer(Some(writer)),
-        Err(_) => back.give_writer(None),
+        Ok(()) => back.give_aborted(Some(writer)),
+        Err(_) => back.give_aborted(None),
     }
 
     // hyper closes the client connection after the response if the body is
@@ -5313,17 +5883,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use muru_proto::descriptors::FdReader;
+    use bytes::Bytes;
     use muru_proto::frame::{self, kind};
+    use muru_proto::socket;
     use muru_proto::worker::v1 as pb;
     use prost::Message;
     use tokio::io::BufReader;
     use tokio::net::{UnixListener, UnixStream};
 
     use super::{
-        Conn, Held, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, LoopLoad, REPLAY_LIMIT,
-        Replay, Side, Slot, busier, connect_within, is_event_stream,
+        Awaited, Conn, Held, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, LoopLoad,
+        REPLAY_LIMIT, Replay, Return, Side, Slot, Unserved, busier, connect_within,
+        is_event_stream, redirect_from,
     };
+    use crate::routing::RedirectFlags;
 
     /// A worker that answers HELLO on every connection and counts them.
     fn fake_worker(path: &Path) -> Arc<AtomicUsize> {
@@ -5347,8 +5920,8 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 count.fetch_add(1, Ordering::SeqCst);
-                let (read_half, mut writer) = stream.into_split();
-                let mut reader = BufReader::new(FdReader::new(read_half));
+                let (reader, mut writer) = socket::split(stream).unwrap();
+                let mut reader = BufReader::new(reader);
                 let reply = hello.clone();
 
                 tokio::spawn(async move {
@@ -5376,6 +5949,64 @@ mod tests {
         LinkPool::connect(std::slice::from_ref(&path), &Kept::default())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_keeps_its_slot_until_the_worker_ends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = pb::Hello {
+            protocol_version: pb::PROTOCOL_VERSION.to_owned(),
+            slots: 1,
+            ..Default::default()
+        };
+        let pool = Arc::new(pool_of(dir.path(), hello).await);
+        let busy = || pool.workers()[0].in_flight;
+
+        // The client leaves with the request sent, or while the task that
+        // sends its body is about to end it with END.
+
+        for body_ending in [false, true] {
+            let mut opening = false;
+            let lease = pool
+                .acquire_avoiding("default", None, false, Duration::from_secs(5), &mut opening)
+                .await
+                .unwrap();
+            let (near, far) = UnixStream::pair().unwrap();
+            let (reader, writer) = socket::split(near).unwrap();
+            let (far_reader, mut far_writer) = socket::split(far).unwrap();
+            let mut far_reader = BufReader::new(far_reader);
+            let back = Return::new(Arc::clone(&pool), lease.worker, None, lease.permit);
+            let mut writer = Some(writer);
+
+            if !body_ending {
+                back.give_writer(writer.take());
+            }
+
+            drop(Awaited::new(
+                BufReader::new(reader),
+                Arc::clone(&back),
+                "default".to_owned(),
+                Duration::from_secs(5),
+            ));
+
+            if let Some(writer) = writer.take() {
+                back.give_writer(Some(writer));
+            }
+
+            let told = frame::read(&mut far_reader).await.unwrap().unwrap();
+            assert_eq!(told.kind, kind::ABORT);
+            assert_eq!(busy(), 1);
+
+            frame::write(&mut far_writer, kind::END, 0, Bytes::new())
+                .await
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+
+            while busy() > 0 {
+                assert!(Instant::now() < until, "the slot was never given back");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
     }
 
     /// A named mount without slots of its own, on one side.
@@ -5814,7 +6445,7 @@ mod tests {
 
         for _ in 0..10 {
             let mut lease = pool
-                .acquire_avoiding("", None, true, &mut false)
+                .acquire_avoiding("", None, true, Duration::from_secs(5), &mut false)
                 .await
                 .unwrap();
             assert_eq!(lease.worker, 2);
@@ -5905,6 +6536,7 @@ mod tests {
         let tallies = crate::metrics::GroupTallies {
             connects: None,
             queue: Some(Arc::default()),
+            rooms: crate::queue::Rooms::default(),
         };
         let kept = Kept::default();
         let pool = LinkPool::connect_counted(&paths, &kept, tallies);
@@ -5963,13 +6595,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_over_the_limit_on_those_that_wait_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = pb::Hello {
+            protocol_version: pb::PROTOCOL_VERSION.to_owned(),
+            slots: 1,
+            ..Default::default()
+        };
+        let mut pool = pool_of(dir.path(), hello).await;
+        pool.rooms = crate::queue::Rooms::of("limited-link", "r1", "default");
+        crate::queue::group_room("limited-link", "r1", "default").set_limit(1);
+        let pool = Arc::new(pool);
+
+        // One that finds a worker free does not count.
+
+        let busy = pool.acquire("").await.unwrap();
+        let waiter = Arc::clone(&pool);
+        let waiting = tokio::spawn(async move { waiter.acquire("").await.unwrap() });
+
+        while pool.waiting() < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let refused = tokio::time::timeout(Duration::from_secs(5), pool.acquire(""))
+            .await
+            .expect("it is refused and does not wait");
+        assert!(matches!(refused, Err(Unserved::QueueFull)));
+
+        // One sent again waits, though as many do already.
+
+        let mut opening = false;
+        let timeout = Duration::from_secs(5);
+        let again = pool.acquire_avoiding("", Some(0), false, timeout, &mut opening);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), again)
+                .await
+                .is_err()
+        );
+
+        // The one that waited gets the worker, and there is room again.
+
+        drop(busy);
+        let _busy = waiting.await.unwrap();
+        assert!(waits(&pool, "").await);
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_less_while_the_workers_are_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = pb::Hello {
+            protocol_version: pb::PROTOCOL_VERSION.to_owned(),
+            slots: 1,
+            mount_pools: vec![pb::MountPool {
+                mount: "own".to_owned(),
+                reserved: 1,
+                max: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut pool = pool_of(dir.path(), hello).await;
+        pool.rooms = crate::queue::Rooms::of("behind-link", "r1", "default");
+        pool.queue = Some(Arc::default());
+        let pool = Arc::new(pool);
+        let timeout = Duration::from_millis(400);
+
+        let ask = |mount: &'static str, times: usize| {
+            for _ in 0..times {
+                let pool = Arc::clone(&pool);
+                tokio::spawn(async move {
+                    let mut opening = false;
+                    let lease = pool.acquire_avoiding(mount, None, false, timeout, &mut opening);
+                    let lease = tokio::time::timeout(timeout, lease).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    drop(lease);
+                });
+            }
+        };
+
+        // More come than the one worker serves, for as long as it takes.
+
+        let mut refused = None;
+
+        for _ in 0..400 {
+            ask("", 2);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            if pool.shortened().is_some() {
+                let began = Instant::now();
+                let mut opening = false;
+                let asked = pool.acquire_avoiding("", None, false, timeout, &mut opening);
+
+                if let Err(unserved) = asked.await {
+                    refused = Some((unserved, began.elapsed()));
+                    break;
+                }
+            }
+        }
+
+        let (unserved, waited) = refused.expect("a request was refused");
+        assert!(matches!(unserved, Unserved::QueueTooSlow));
+        assert!(waited < timeout, "{waited:?}");
+        assert_eq!(unserved.reason().0, "queue_too_slow");
+
+        // A mount with a slot of its own has a line of its own.
+
+        let own = pool.acquire("own").await.unwrap();
+        assert!(waits(&pool, "own").await);
+        drop(own);
+        assert!(pool.acquire("own").await.is_ok());
+    }
+
+    #[tokio::test]
     async fn a_waiting_request_sent_again_does_not_take_the_worker_it_avoids() {
         let dir = tempfile::tempdir().unwrap();
         let (pool, mut held) = two_busy_workers(dir.path()).await;
         let waiter = Arc::clone(&pool);
         let mut retried = tokio::spawn(async move {
             waiter
-                .acquire_avoiding("", Some(0), false, &mut false)
+                .acquire_avoiding("", Some(0), false, Duration::from_secs(5), &mut false)
                 .await
                 .unwrap()
         });
@@ -6037,7 +6781,9 @@ mod tests {
 
         let key = ("between".to_owned(), "r1".to_owned(), "default".to_owned());
         let empty = LinkPool::connect(&[], &Kept::default()).await.unwrap();
-        let error = empty.acquire("").await.err().unwrap();
+        let Err(Unserved::NoWorker(error)) = empty.acquire("").await else {
+            panic!("a pool with no workers served a request");
+        };
         assert_eq!(error.to_string(), "the group has no worker in routing");
 
         let waiting = LinkPool::waking(key.clone());
@@ -6113,8 +6859,8 @@ mod tests {
     /// A connection for an idle pool, with the worker's end of it.
     fn idle_conn() -> (Conn, std::os::unix::net::UnixStream) {
         let (edge, worker) = UnixStream::pair().unwrap();
-        let (read_half, writer) = edge.into_split();
-        let reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
+        let (reader, writer) = socket::split(edge).unwrap();
+        let reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
         let conn = Conn {
             reader,
             writer,
@@ -6240,6 +6986,7 @@ mod tests {
             crate::metrics::GroupTallies {
                 connects: Some(Arc::clone(&connects)),
                 queue: None,
+                rooms: crate::queue::Rooms::default(),
             },
         )
         .await
@@ -6379,5 +7126,50 @@ mod tests {
 
         assert_eq!(connects.counted(ConnectOutcome::Ok), 0);
         assert_eq!(connects.counted(ConnectOutcome::Refused), 1);
+    }
+
+    #[test]
+    fn a_redirect_is_found_whatever_the_case_of_its_header_and_only_where_the_mount_takes_it() {
+        let head = |name: &'static str, value: &'static str| pb::ResponseHead {
+            status: 200,
+            headers: vec![
+                pb::Header {
+                    name: Bytes::from_static(b"Set-Cookie"),
+                    value: Bytes::from_static(b"a=1"),
+                },
+                pb::Header {
+                    name: Bytes::from_static(name.as_bytes()),
+                    value: Bytes::from_static(value.as_bytes()),
+                },
+            ],
+            ..Default::default()
+        };
+        let none = RedirectFlags::default();
+        let accel = RedirectFlags {
+            accel_redirect: true,
+            ..none
+        };
+        let local = RedirectFlags {
+            cgi_local_redirect: true,
+            ..none
+        };
+        let target = |head: &pb::ResponseHead, flags| {
+            redirect_from(head, true, flags).map(|redirect| redirect.target)
+        };
+
+        let own = head("X-Muru-Redirect", " /next ");
+        assert_eq!(target(&own, none).as_deref(), Some("/next"));
+        let redirect = redirect_from(&own, true, none).expect("a target was named");
+        assert_eq!(redirect.merged["set-cookie"], "a=1");
+
+        for (name, takes) in [("X-Accel-Redirect", accel), ("Location", local)] {
+            let head = head(name, "/next");
+            assert_eq!(target(&head, takes).as_deref(), Some("/next"), "{name}");
+            assert_eq!(target(&head, none), None, "{name}");
+        }
+
+        assert_eq!(target(&head("Location", "/next"), accel), None);
+        assert_eq!(target(&head("X-Muru-Redirect-Host", "a"), local), None);
+        assert_eq!(target(&head("X-Muru-Redirect", "//elsewhere"), none), None);
     }
 }

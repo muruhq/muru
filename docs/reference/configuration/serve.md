@@ -136,9 +136,11 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `listen_group` | string | the group of the socket's directory | The group of the Unix socket `listen` names, as a name or a number. |
 | `listen_mode` | string | `"0660"` | The mode of the Unix socket `listen` names, in octal. |
 | `log_format` | string | `"text"` | The lines on standard output: `text` (the default), or `json` for a log collector. |
+| `loop` | string | `"asyncio"` | The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI. `asyncio`: Python's own. `uvloop`: uvloop's, which the project's environment must have installed, or the release fails. |
 | `max_connections` | integer | `65536` | Connections open at once. |
 | `max_connections_per_client` | integer | `256` | Connections one client may have open. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced. |
+| `max_queued_requests` | integer | `500` | Requests that may wait for a worker at once; one more is answered 503. 0 for no limit. |
 | `max_requests` | integer |  | Requests a worker serves before it is replaced. |
 | `max_requests_per_connection` | integer | `0` | Requests one connection may carry. |
 | `max_surge` | integer | `1` | How many workers a group may run over its count while workers are swapped. |

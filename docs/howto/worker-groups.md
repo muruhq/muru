@@ -46,8 +46,9 @@ threads = 1
 `/sites/acme/deploys` and what lies under it, and `/reports/*` covers
 `/reports/daily` and not `/reports` itself. The most specific match
 across all groups wins, and everything unclaimed goes to the default
-group. A group's `processes`, `threads`, `sync_threads` and `concurrency`
-default to the release's own values. A group needs at least one path, or
+group. A group's `processes`, `threads`, `sync_threads`,
+[`loop`](asgi.md#running-on-uvloop) and `concurrency` default to the
+release's own values. A group needs at least one path, or
 a `match`, and one process, cannot be named `default`, and takes a name of
 lowercase letters, digits and hyphens.
 
@@ -146,6 +147,13 @@ timeouts, `request_deadline`, `body_idle_timeout` and
 [timeouts](timeouts.md#what-the-application-asks) describes, and a group that
 sets one is refused.
 
+The time is [shorter while the group's workers are
+behind](timeouts.md#when-the-workers-are-behind), whatever the other groups'
+are. `max_queued_requests` is [how many requests may
+wait](timeouts.md#how-many-requests-may-wait) for one of the group's
+workers at once, the release's when absent. A slow group with a low limit
+refuses early, while the other groups go on queueing.
+
 A group's `start_timeout` is how long each of its workers may take from
 its fork to being ready, and a release's start waits for the longest of
 its own and those of its groups that are not optional, as
@@ -243,9 +251,10 @@ before the fork; differences must be applied after it.
 `muructl deploy` takes the groups from the source's table; `muructl apply`
 takes them from the release's `groups` tables when present. A release is
 ready when every worker of every required group listens, and `muructl
-events` counts the workers listening. Groups are part of the release, so a declared release
-whose groups differ from what is recorded is refused like any other
-changed setting; `muructl deployment export` writes each group with every size
+events` counts the workers listening. Groups are part of the release, so a
+declared release whose groups differ from what is recorded is refused like
+any other changed setting, and the message names each group and setting that
+differs, such as `group reports: sync_threads 5, recorded 4`; `muructl deployment export` writes each group with every size
 spelled out, and a restarted daemon takes every group's workers back.
 `muructl release show` lists a release's groups with their paths and
 sizes.

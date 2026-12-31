@@ -506,7 +506,11 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
         "--chdir",
         str(project),
         "--print-config",
-        env={"MURU_SERVE_CONFIG": str(mounted), "MURU_SERVE_THREADS": "5"},
+        env={
+            "MURU_SERVE_CONFIG": str(mounted),
+            "MURU_SERVE_THREADS": "5",
+            "MURU_SERVE_LOOP": "uvloop",
+        },
         app=None,
         wait=False,
     )
@@ -526,6 +530,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     ), output
     assert source("entrypoint") == str(config)
     assert source("sync_threads") == str(config)
+    assert source("loop") == "MURU_SERVE_LOOP"
     assert source("threads") == "MURU_SERVE_THREADS"
     assert source("processes") == "command line"
     assert source("access_log") == f"[serve] in {config}"
@@ -546,6 +551,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
 
     document = tomllib.loads(output)
     assert document["threads"] == 5 and document["sync_threads"] == 2
+    assert document["loop"] == "uvloop"
     assert document["serve"]["access_log"] == "errors"
     assert document["serve"]["compression"] is True
     assert document["serve"]["timeout"] == ["hard=30s", "start=20s", "deadline=90s"]
@@ -768,12 +774,23 @@ def test_probe_answers_over_the_run_directory(tmp_path: Path) -> None:
     serve = start(tmp_path, "--admin-listen", "off")
 
     try:
-        ready = subprocess.run(
-            [str(muructl), "probe", "ready", "--run-dir", str(serve.run_dir)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        # The port answers before the serve calls itself ready.
+
+        deadline = time.monotonic() + 15
+
+        while True:
+            ready = subprocess.run(
+                [str(muructl), "probe", "ready", "--run-dir", str(serve.run_dir)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+            if ready.returncode == 0 or time.monotonic() > deadline:
+                break
+
+            time.sleep(0.05)
+
         assert ready.returncode == 0, ready.stdout
         assert ready.stdout.strip() == "ok"
 
@@ -789,6 +806,7 @@ def test_probe_answers_over_the_run_directory(tmp_path: Path) -> None:
         )
         assert status.returncode == 0, status.stdout + status.stderr
         assert "plain-wsgi" in status.stdout, status.stdout
+        assert "at most 500 requests may wait" in status.stdout, status.stdout
 
         # The commands that take an application name the one served when
         # given none.

@@ -180,6 +180,7 @@ serving  http://0.0.0.0:8080
 socket   /run/muru/admin.sock
 run dir  /run/muru/release
 websockets 0 open
+queue    at most 500 requests may wait for a worker
 cpu      no CPU quota, 10 CPUs from cpuset.cpus.effective
 memory   no memory.max
 caps     max_body_size 100MB (built-in), queue_timeout 30s (built-in), request_deadline 10m (built-in), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)

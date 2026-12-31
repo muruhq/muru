@@ -116,6 +116,10 @@ shop@r7              default      3       1.2s           8/8      1m02s         
 shop@r7              reports      0       -              2/4      4.1s           -      -
 ```
 
+A column `WAITS-AT-MOST` follows while the workers of a group are [so far
+behind](timeouts.md#when-the-workers-are-behind) that a request may wait for
+less than its queue timeout, with how long it may.
+
 `--list` lists them, the oldest first, with `--limit` (100) on how many:
 
 ```console
@@ -138,6 +142,12 @@ AGE     PHASE     STAGE     KIND   WORKER   PID     THREAD   QUEUED   CPU     ST
 | `STATUS`, `HEAD` | The response's status, and how long after the worker took the request its head arrived |
 | `BYTES` | How much of the body has been sent |
 | `ROUTE` | The path of the route that took it, as it is configured, and `-` for an application that is served without a route, as under a development run |
+
+A request whose client has left is not in the list, though a thread that
+is in the middle of it goes on to its end. Its place in the worker is not
+given to another request until then, so `THREADS` and the `muru_slots_busy`
+[metric](metrics.md) count it. `muructl debug stacks` shows where such a
+thread is.
 
 A `MOUNT` and a `CLASS` column show when a request in the list is on a
 named mount or has a client class other than `default`. The target has as
@@ -298,7 +308,9 @@ standard error says how many requests there were for those shown, as
 `muructl: 5 of 212 requests shown`.
 
 The command works against the daemon, a development run and `muructl
-serve`. A request still in flight is not printed until it finishes;
+serve`. A request whose client left before its response is printed as it
+leaves, with the status 499, though its worker may go on with it for a
+while. A request still in flight is not printed until it finishes;
 [`muructl requests`](#requests-in-flight) without `--follow` shows those.
 
 ### Choosing requests with filters
@@ -993,7 +1005,8 @@ SETTINGS OF THE SERVING RELEASES
     processes = 2                       (deploy flags)
     at their defaults:
       build.when = auto, bytecode = source (precompiled), interface = auto,
-      preload = auto, threads = 1, sync_threads = 8, concurrency = 1000
+      preload = auto, threads = 1, sync_threads = 8, loop = asyncio,
+      concurrency = 1000
 
 DAEMON SETTINGS
   limits.max_body_size = 2MB

@@ -231,6 +231,7 @@ python = "/Users/you/site/.venv/bin/python"
 processes = 1
 threads = 4
 sync_threads = 8
+loop = "asyncio"
 concurrency = 1000
 preload = "auto"
 max_surge = 1

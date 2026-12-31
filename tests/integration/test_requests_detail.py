@@ -106,6 +106,12 @@ async def looping(scope, receive, send):
     if scope["path"].endswith("/to-thread"):
         return scope["extensions"]["muru"]["asgi_to_wsgi"].handoff(application)
 
+    if scope["path"].endswith("/listen"):
+        while (await receive())["type"] != "http.disconnect":
+            pass
+
+        return
+
     if scope["path"].endswith("/sync"):
         await asyncio.to_thread(time.sleep, seconds(query))
     elif scope["path"].endswith("/block"):
@@ -293,6 +299,31 @@ def test_a_request_that_holds_the_gil_has_its_thread_told(detail: Detail) -> Non
     detail.settle()
 
 
+def test_a_worker_takes_requests_while_word_for_another_waits_for_the_gil(
+    detail: Detail,
+) -> None:
+    # Issue 1486: a request on the event loop waits to hear that its client
+    # has gone, which takes the GIL to tell it, and another request has that.
+
+    if detail.server.get("/gil").body != b"True":
+        pytest.skip("this Python has no GIL")
+
+    with socket.create_connection(("127.0.0.1", detail.server.port), timeout=20) as listener:
+        listener.sendall(b"GET /loop/listen HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        detail.once("/loop/listen", lambda row: row.stage == "handler")
+        detail.send("/hold?seconds=3")
+        detail.once("/hold?seconds=3", lambda row: row.stage == "handler")
+
+    # Once the worker has been told of that, it still takes the next one.
+
+    time.sleep(0.3)
+    detail.send("/next?seconds=0")
+    taken = detail.once("/next?seconds=0", lambda row: row.HasField("thread"))
+    assert taken.stage == "gil" and not taken.HasField("gil_ms")
+    assert "/hold?seconds=3" not in detail.finishing.targets()
+    detail.settle()
+
+
 def test_a_request_on_the_event_loop_is_on_no_thread(detail: Detail) -> None:
     detail.send("/loop/wait?seconds=2")
     detail.send("/loop/sync?seconds=2")
@@ -405,7 +436,7 @@ def figure(detail: Detail, family: str, label: str) -> float:
         found.extend(float(line.split()[-1]) for line in lines if line.startswith(start))
         return bool(found)
 
-    # A worker first reports up to a second after it starts.
+    # A worker's figures are there a second or two after it starts.
 
     wait_for(is_there)
     return found[0]
@@ -423,10 +454,14 @@ def test_the_time_held_and_waited_is_counted_as_it_passes(detail: Detail) -> Non
     held, waited, running, queued = figures()
     assert (running, queued) == (0, 0)
 
-    # Both threads held, and two requests that wait for either.
+    # Both threads held, and two requests that wait for either. The two are
+    # sent before either is looked for: the reader is told what changed only
+    # every half second, and the time it takes is not waited.
 
     for target in ("/a?seconds=3", "/b?seconds=3"):
         detail.send(target)
+
+    for target in ("/a?seconds=3", "/b?seconds=3"):
         detail.once(target, lambda row: row.state == "running")
 
     for target in ("/c?seconds=0", "/d?seconds=0"):
@@ -440,8 +475,8 @@ def test_the_time_held_and_waited_is_counted_as_it_passes(detail: Detail) -> Non
     assert not {"/a?seconds=3", "/b?seconds=3"} & set(detail.finishing.targets())
     detail.settle()
 
-    # Three seconds on each thread, and nearly as long for each that
-    # waited.
+    # Three seconds on each thread, and for each that waited what was left
+    # of them when it was sent.
 
     wait_for(lambda: figures()[0] - held >= 5.9 and figures()[2:] == [0, 0])
     assert 4 < figures()[1] - waited < 20
@@ -602,7 +637,10 @@ def test_a_run_that_does_not_measure_cpu_time_gives_none(tmp_path: Path) -> None
         told = run.once("/compute?seconds=1", lambda row: row.stage == "handler")
         assert told.HasField("thread") and not told.HasField("cpu_ms"), told
         assert run.record("/compute?seconds=1")["cpu_ms"] is None
-        assert figure(run, "worker_threads_held_seconds_total", 'worker="0"') > 0
+
+        # What the worker last reported may be from before the request.
+
+        wait_for(lambda: figure(run, "worker_threads_held_seconds_total", 'worker="0"') > 0)
         assert "muru_request_cpu_seconds_count" not in run_metrics(run.server)
     finally:
         run.stop()

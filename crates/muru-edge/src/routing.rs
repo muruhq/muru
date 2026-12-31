@@ -12,6 +12,7 @@
 //! request. Within a release, the most specific worker group path selects
 //! the group's workers, else the default group's (section 7.1).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -304,6 +305,8 @@ pub struct GroupSockets {
     /// How long a request may wait for one of the group's workers
     /// (section 4.6), over its release's; the release's when none.
     pub queue_timeout: Option<std::time::Duration>,
+    /// How many requests may wait for one of them at once; 0 for no limit.
+    pub max_queued_requests: usize,
 }
 
 /// A named mount of a release, as a snapshot or a development run names it.
@@ -1057,6 +1060,8 @@ impl AppPools {
         let mut connected = Vec::new();
 
         for group in groups {
+            crate::queue::group_room(app, release, &group.name)
+                .set_limit(group.max_queued_requests);
             let pool = Arc::new(
                 LinkPool::connect_counted(&group.sockets, kept, counted(&group.name)).await?,
             );
@@ -1550,6 +1555,15 @@ impl AppPools {
         (&self.app, &self.release)
     }
 
+    /// Issue 1509: the same pools, with how many requests may wait for a
+    /// worker of the default group, and of all the application's groups
+    /// together; 0 for no limit.
+    pub fn with_queue_limits(self, default: usize, app: usize) -> Self {
+        crate::queue::group_room(&self.app, &self.release, DEFAULT_GROUP).set_limit(default);
+        crate::queue::app_room(&self.app).set_limit(app);
+        self
+    }
+
     /// Section 7.4: the same pools, with each named group that has no
     /// workers waiting to be woken instead of refusing requests.
     pub fn with_waking(mut self, groups: &[String]) -> Self {
@@ -1973,6 +1987,10 @@ impl Routing {
             .with_maintenance(maintenance)
             .with_limits(crate::RequestLimits::from_message(app.limits.as_ref()))
             .with_cap(crate::RequestLimits::from_message(app.cap.as_ref()))
+            .with_queue_limits(
+                usize::try_from(app.max_queued_requests).unwrap_or(usize::MAX),
+                usize::try_from(app.max_queued_requests_app).unwrap_or(usize::MAX),
+            )
             .with_waking(&app.waking_groups)
             .with_grpc_web(&app.grpc_web_origins)
             .with_sticky(app.sticky)
@@ -2227,7 +2245,7 @@ impl Routing {
                 match name.strip_prefix("*.") {
                     Some(suffix) => routing.wildcards.push((format!(".{suffix}"), index)),
                     None => {
-                        routing.exact.insert(name, index);
+                        routing.exact.insert(name.into_owned(), index);
                     }
                 }
             }
@@ -2261,7 +2279,7 @@ impl Routing {
                     .map_err(|error| anyhow::anyhow!("host {}: compression: {error}", host.name))?
                     .map(Arc::new),
                 canonical: (host.canonical_redirect && !host.canonical.is_empty())
-                    .then(|| normalize(&host.canonical)),
+                    .then(|| normalize(&host.canonical).into_owned()),
                 maintenance: host
                     .maintenance
                     .as_ref()
@@ -2897,7 +2915,7 @@ impl Routing {
             let canonical = host
                 .canonical
                 .as_ref()
-                .filter(|canonical| name.map(normalize).as_ref() != Some(*canonical))
+                .filter(|canonical| name.map(normalize).as_deref() != Some(canonical.as_str()))
                 .cloned();
 
             if https || canonical.is_some() {
@@ -3012,7 +3030,8 @@ impl Routing {
                 prefix: route.path.clone(),
                 fallback,
                 server_name: Some(if host.server_name.is_empty() {
-                    name.map(normalize).unwrap_or_default()
+                    name.map(|name| normalize(name).into_owned())
+                        .unwrap_or_default()
                 } else {
                     host.server_name.clone()
                 }),
@@ -3069,7 +3088,7 @@ impl Routing {
         // canonical name when the host says so (section 4.3).
 
         let server_name = if host.server_name.is_empty() {
-            name.map(normalize)
+            name.map(|name| normalize(name).into_owned())
         } else {
             Some(host.server_name.clone())
         };
@@ -3259,7 +3278,7 @@ impl Routing {
     /// declared host an automatic host is like.
     pub fn names_of(&self, name: Option<&str>, listener: &str) -> [Option<String>; 2] {
         [
-            name.map(normalize),
+            name.map(|name| normalize(name).into_owned()),
             self.host_named(name, listener)
                 .and_then(|host| host.like.clone()),
         ]
@@ -3285,7 +3304,7 @@ impl Routing {
         let name = host.map(normalize);
 
         if let Some(name) = &name {
-            if let Some(index) = self.exact.get(name).filter(|index| answers(index)) {
+            if let Some(index) = self.exact.get(name.as_ref()).filter(|index| answers(index)) {
                 return Some(*index);
             }
 
@@ -3351,38 +3370,40 @@ fn groups_of(app: &pb::AppWorkers) -> Vec<GroupSockets> {
             methods: group.methods.clone(),
             sockets: paths(&group.sockets),
             queue_timeout: crate::RequestLimits::from_message(group.limits.as_ref()).queue_timeout,
+            max_queued_requests: usize::try_from(group.max_queued_requests).unwrap_or(usize::MAX),
         })
         .collect()
 }
 
-/// A host name as the tables hold it: lower case, no port, no trailing dot.
-pub fn normalize(host: &str) -> String {
-    let mut name = host_only(host).to_ascii_lowercase();
+/// A host name as the tables hold it: lower case, no port, no trailing
+/// dot. Clients send names that way already, so that few are copied.
+pub fn normalize(host: &str) -> Cow<'_, str> {
+    let name = host_only(host).trim_end_matches('.');
 
-    while name.ends_with('.') {
-        name.pop();
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
     }
-
-    name
 }
 
 /// The host part of a Host header: the port is removed, brackets around
 /// an IPv6 address are kept.
-pub(crate) fn host_only(host: &str) -> String {
+pub(crate) fn host_only(host: &str) -> &str {
     let host = host.trim();
 
     if host.starts_with('[') {
         return match host.find(']') {
-            Some(end) => host[..=end].to_owned(),
-            None => host.to_owned(),
+            Some(end) => &host[..=end],
+            None => host,
         };
     }
 
     match host.rsplit_once(':') {
         Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
-            name.to_owned()
+            name
         }
-        _ => host.to_owned(),
+        _ => host,
     }
 }
 
@@ -4774,5 +4795,7 @@ mod tests {
         assert_eq!(host_only("[::1]"), "[::1]");
         assert_eq!(host_only("127.0.0.1:8080 "), "127.0.0.1");
         assert_eq!(normalize("Shop.Example.COM."), "shop.example.com");
+        assert_eq!(normalize(" shop.example.com..:80"), "shop.example.com");
+        assert_eq!(normalize("."), "");
     }
 }

@@ -153,6 +153,18 @@ pub fn encode(kind: u8, flags: u8, payload: &[u8]) -> BytesMut {
     buffer
 }
 
+/// Encode a frame whose payload is a protobuf message, straight into the
+/// frame's buffer.
+pub fn encode_message(kind: u8, flags: u8, message: &impl prost::Message) -> BytesMut {
+    let len = message.encoded_len();
+    let mut buffer = BytesMut::with_capacity(HEADER_LEN + len);
+    put_header(&mut buffer, kind, flags, len);
+    message
+        .encode(&mut buffer)
+        .expect("a buffer that grows has room");
+    buffer
+}
+
 /// Write one frame. Small payloads go out in one write with the header;
 /// large ones are written after it, without being copied.
 pub async fn write<W: AsyncWrite + Unpin>(
@@ -240,6 +252,84 @@ pub async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Fra
     read_payload(reader, header).await.map(Some)
 }
 
+/// A frame being read, kept apart from the wait for its bytes, so that a
+/// wait that is given up part way loses nothing: the next call goes on
+/// from what has arrived.
+#[derive(Debug, Default)]
+pub struct Reading {
+    start: [u8; HEADER_LEN],
+    /// How many bytes of the header have arrived.
+    filled: usize,
+    payload: BytesMut,
+}
+
+impl Reading {
+    /// The header of the frame, read if it has not been. Returns `None` on
+    /// an end of stream before the whole of it.
+    pub async fn header<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<Option<Header>> {
+        while self.filled < HEADER_LEN {
+            let read = reader.read(&mut self.start[self.filled..]).await?;
+
+            if read == 0 {
+                return Ok(None);
+            }
+
+            self.filled += read;
+        }
+
+        parse_header(&self.start).map(Some)
+    }
+
+    /// Take the header as all that is wanted of the frame here: the caller
+    /// reads its payload, and the next call is for the next frame.
+    pub fn leave_payload(&mut self) {
+        self.filled = 0;
+    }
+
+    /// The rest of the frame, once its header is read, or the whole of the
+    /// next. Returns `None` on an end of stream before its header is whole.
+    pub async fn frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<Option<Frame>> {
+        let Some(header) = self.header(reader).await? else {
+            return Ok(None);
+        };
+
+        if self.payload.capacity() < header.len {
+            self.payload.reserve(header.len);
+        }
+
+        while self.payload.len() < header.len {
+            let wanted = header.len - self.payload.len();
+
+            if reader
+                .read_buf(&mut (&mut self.payload).limit(wanted))
+                .await?
+                == 0
+            {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+
+        self.filled = 0;
+
+        Ok(Some(Frame {
+            kind: header.kind,
+            flags: header.flags,
+            payload: std::mem::take(&mut self.payload).freeze(),
+        }))
+    }
+
+    /// Whether part of a frame has been read and not the whole.
+    pub fn is_partial(&self) -> bool {
+        self.filled > 0
+    }
+}
+
 /// Read one frame's header, leaving its payload to be read. Returns `None`
 /// on a clean end of stream at a frame boundary.
 pub async fn read_header<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Header>> {
@@ -251,6 +341,10 @@ pub async fn read_header<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opt
         Err(error) => return Err(error),
     }
 
+    parse_header(&header).map(Some)
+}
+
+fn parse_header(header: &[u8; HEADER_LEN]) -> io::Result<Header> {
     let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
 
     if len > MAX_PAYLOAD {
@@ -260,11 +354,11 @@ pub async fn read_header<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opt
         ));
     }
 
-    Ok(Some(Header {
+    Ok(Header {
         kind: header[4],
         flags: header[5],
         len,
-    }))
+    })
 }
 
 /// Read the whole payload of the frame whose header was just read.
@@ -327,7 +421,73 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
-    use crate::descriptors::FdReader;
+    use crate::socket;
+
+    #[tokio::test]
+    async fn a_read_given_up_part_way_goes_on_from_there() {
+        use tokio::io::AsyncWriteExt;
+
+        let (near, far) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(near);
+        let mut far = far;
+        let mut reading = Reading::default();
+        let mut sent = encode(kind::BODY, 0, b"payload").to_vec();
+        sent.extend_from_slice(&encode(kind::END, flag::END, b""));
+
+        // A byte at a time, with the wait for the rest given up after each.
+
+        for (index, byte) in sent.iter().enumerate() {
+            far.write_all(&[*byte]).await.unwrap();
+            let read = tokio::time::timeout(
+                std::time::Duration::from_millis(5),
+                reading.frame(&mut reader),
+            )
+            .await;
+
+            match read {
+                Ok(read) => {
+                    let frame = read.unwrap().unwrap();
+                    assert!(!reading.is_partial());
+
+                    if index + 1 == sent.len() {
+                        assert_eq!(frame.kind, kind::END);
+                    } else {
+                        assert_eq!(
+                            (frame.kind, &frame.payload[..]),
+                            (kind::BODY, &b"payload"[..])
+                        );
+                        assert_eq!(index + 1, HEADER_LEN + 7);
+                    }
+                }
+                Err(_) => assert!(reading.is_partial()),
+            }
+        }
+
+        drop(far);
+        assert!(reading.frame(&mut reader).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn a_message_encoded_into_its_frame_is_the_frame_of_the_encoded_message() {
+        use prost::Message;
+
+        let mut head = crate::worker::v1::RequestHead {
+            method: "GET".to_owned(),
+            raw_path: Bytes::from_static(b"/orders"),
+            ..Default::default()
+        };
+
+        // One of a few bytes, and one longer than the buffer starts with
+        // for a frame that `write` sends in one piece.
+
+        for size in [0, 20 * 1024] {
+            head.query = vec![b'q'; size].into();
+            assert_eq!(
+                encode_message(kind::REQUEST, flag::END, &head),
+                encode(kind::REQUEST, flag::END, &head.encode_to_vec())
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_message_larger_than_a_piece_crosses_in_frames_and_is_put_together() {
@@ -371,9 +531,9 @@ mod tests {
     #[tokio::test]
     async fn a_payload_read_whole_in_pieces_or_skipped_arrives_intact_and_a_short_one_fails() {
         let (left, right) = UnixStream::pair().unwrap();
-        let (_, mut writer) = left.into_split();
-        let (read_half, _) = right.into_split();
-        let mut reader = BufReader::with_capacity(1024, FdReader::new(read_half));
+        let (_, mut writer) = socket::split(left).unwrap();
+        let (reader, _writer) = socket::split(right).unwrap();
+        let mut reader = BufReader::with_capacity(1024, reader);
         let payload: Bytes = (0..1_000_000u32)
             .map(|n| n as u8)
             .collect::<Vec<_>>()

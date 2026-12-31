@@ -41,7 +41,8 @@ An application's table and its releases.
 | `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-inputvalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
 | `group` | string | the user's primary group | The group, else the user's primary group. |
 | `keep_releases` | integer | the daemon's keep_releases, else every release is kept | How many of the application's releases are kept beside the one that serves and the one a rollback restores. After a release takes all of the application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs. |
-| `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release. |
+| `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release. `max_queued_requests` is the application's own limit and not a cap. |
+| `loop` | string | the source's, else asyncio | The event loop a worker runs its ASGI and gRPC applications on, for every release, over the source's. It does nothing in a worker that serves only WSGI. `asyncio`: Python's own. `uvloop`: uvloop's, which the project's environment must have installed, or the release fails. |
 | `max_lifetime` | string | the source's, else never | How long a worker lives before it is replaced, for every release, over the source's. |
 | `max_requests` | integer | the source's, else never | Requests a worker serves before it is replaced, for every release, over the source's. |
 | `max_surge` | integer | the source's, else 1 | How many workers a group may run over its count while workers are swapped, for every release, over the source's. |
@@ -114,14 +115,13 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 (config-deployment-app-name-limits)=
 ## `[app.NAME.limits]`
 
-The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
-
-The same keys apply at `[host.NAME.limits]` and `[route.limits]`.
+An application's `limits` table: the operator's caps on what it may ask for a request, and how many of its requests may wait for a worker.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `body_idle_timeout` | string | the wider cap, else 5m | The longest a client may pause while sending a body. |
 | `max_body_size` | string | the wider cap, else 100MB | The largest request body, for example 100MB. |
+| `max_queued_requests` | integer | `0` | How many of the application's requests may wait for a worker at once, those of all its worker groups together: one more is answered 503. 0 for no limit but the edge's. |
 | `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
 | `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
@@ -188,9 +188,11 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `lazy_imports` | boolean | the source's | Defer imports with unwrapt; when given, it takes the place of the source's `lazy_imports`. |
 | `liveness` | table, {ref}`[app.NAME.release.ID.liveness] <config-deployment-app-name-release-id-liveness>` |  | A check that each running instance of an `http` release still answers; one that fails it is stopped and started again. |
 | `logging` | table, {ref}`[app.NAME.release.ID.logging] <config-deployment-app-name-release-id-logging>` |  | How Python logging is set up in the workers. |
+| `loop` | string | `"asyncio"` | The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI. `asyncio`: Python's own. `uvloop`: uvloop's, which the project's environment must have installed, or the release fails. |
 | `maintenance` | table, {ref}`[host.NAME.maintenance] <config-deployment-host-name-maintenance>` |  | What maintenance mode lets through. |
 | `max_body_size` | string | `"10MB"` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced, for example 1h, with jitter; off when absent. |
+| `max_queued_requests` | integer | `0` | How many requests may wait for a worker at once, in each worker group, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's. |
 | `max_requests` | integer |  | Requests a worker serves before it is replaced, with jitter; off when absent. |
 | `max_surge` | integer | `1` | How many workers a group may run over its count while workers are swapped: recycled, or restarted on request. A replacement is started before the old worker stops while the group is within it; with 0 the old worker stops first. |
 | `max_unavailable` | integer | `0` | How many workers a group may run under its count while workers are swapped. Both this and `max_surge` 0 is refused. |
@@ -287,8 +289,10 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `concurrency` | integer | the release's | Requests an ASGI worker's event loop takes at once. |
+| `loop` | string | the release's | The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI. `asyncio`: Python's own. `uvloop`: uvloop's, which the project's environment must have installed, or the release fails. |
 | `match` | table, {ref}`[request_filter.match] <config-deployment-request-filter-match>` |  | What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path. |
 | `max_lifetime` | string | the release's | How long a worker of the group lives before it is replaced, for example 1h, with jitter. |
+| `max_queued_requests` | integer | the release's | How many requests may wait for one of the group's workers at once, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's. |
 | `max_requests` | integer | the release's | Requests a worker of the group serves before it is replaced, with jitter. |
 | `max_surge` | integer | the release's | How many workers the group may run over its count while workers are swapped. |
 | `max_unavailable` | integer | the release's | How many workers the group may run under its count while workers are swapped. |
@@ -616,7 +620,7 @@ A virtual host, the `[host.NAME]` table.
 | `error_override` | table, {ref}`[host.NAME.error_override] <config-deployment-host-name-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[host.NAME.error_pages.STATUS] <config-deployment-host-name-error-pages-status>` |  | Custom error pages, by status or status:reason. |
 | `https_redirect` | boolean or string | `false` | Redirect plain HTTP requests to HTTPS: `true` or `"temporary"` answers 307, `"permanent"` answers 308, which a client remembers. |
-| `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most an application reached through the host may have for a request: caps on what it asks, within the daemon's `[limits]`. An application's own `limits` and a route's are used in their place. |
+| `limits` | table, {ref}`[host.NAME.limits] <config-deployment-host-name-limits>` |  | The most an application reached through the host may have for a request: caps on what it asks, within the daemon's `[limits]`. An application's own `limits` and a route's are used in their place. |
 | `listeners` | array of strings |  | The listener addresses it answers on; every listener when empty. |
 | `maintenance` | table, {ref}`[host.NAME.maintenance] <config-deployment-host-name-maintenance>` |  | What the host's maintenance mode lets through, while `muructl maintenance on --host` has it on. |
 | `names` | array of strings |  | The names it answers to: exact names, or `*.example.com` for one label. Compared case-insensitively, without a port or trailing dot. |
@@ -666,6 +670,22 @@ The same keys apply at `[route.error_pages.STATUS]`, `[app.NAME.release.ID.error
 | `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included. |
 | `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`. |
 | `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
+
+(config-deployment-host-name-limits)=
+## `[host.NAME.limits]`
+
+The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
+
+The same keys apply at `[route.limits]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `body_idle_timeout` | string | the wider cap, else 5m | The longest a client may pause while sending a body. |
+| `max_body_size` | string | the wider cap, else 100MB | The largest request body, for example 100MB. |
+| `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
+| `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
+| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+| `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
 
 (config-deployment-host-name-maintenance)=
 ## `[host.NAME.maintenance]`
@@ -924,7 +944,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `host` | string | required | The virtual host. |
 | `index` | array of strings | `["index.html"]` | The files tried, in order, when a directory is requested. |
 | `internal` | boolean | `false` | Reachable only through internal redirects: a client's request for the path is answered 404. |
-| `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most the route's application may have for a request: caps on what it asks, in place of the application's and the host's `limits` and within the daemon's `[limits]`. A cap lowers what the application asks and never supplies a value. On a route with no application behind it, an upstream's or a static directory's, these are the values themselves, within the host's and the daemon's caps. |
+| `limits` | table, {ref}`[host.NAME.limits] <config-deployment-host-name-limits>` |  | The most the route's application may have for a request: caps on what it asks, in place of the application's and the host's `limits` and within the daemon's `[limits]`. A cap lowers what the application asks and never supplies a value. On a route with no application behind it, an upstream's or a static directory's, these are the values themselves, within the host's and the daemon's caps. |
 | `match` | table, {ref}`[rate_limit.NAME.match] <config-deployment-rate-limit-name-match>` |  | The client classes the route takes; every request without it. Among routes with the same path, one naming the request's class comes first. |
 | `max_file_size` | string |  | The largest uploaded file, for example 512MB; no limit without it. |
 | `max_files` | integer | `100` | The most files in one request. |

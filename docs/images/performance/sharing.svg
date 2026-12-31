@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 580" width="960" height="580" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Requests given to a worker when another had fewer in progress">
+<rect width="960" height="580" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
+<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">Requests given to a worker when another had fewer in progress</text>
+<text x="940.0" y="28.0" font-size="12" fill="#191919" text-anchor="end" font-weight="600">Lower is better</text>
+<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">4 worker processes each; visits arriving at random moments. Linux, servers and load generator on separate cores.</text>
+<rect x="20" y="61" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="35.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Muru WSGI</text>
+<rect x="120" y="61" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="135.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">gunicorn</text>
+<rect x="213" y="61" width="10" height="10" rx="2" fill="#008a17"/>
+<text x="228.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Granian WSGI</text>
+<rect x="334" y="61" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="349.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Muru ASGI</text>
+<rect x="434" y="61" width="10" height="10" rx="2" fill="#ee7fac"/>
+<text x="449.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">uvicorn</text>
+<rect x="520" y="61" width="10" height="10" rx="2" fill="#6a4ce2"/>
+<text x="535.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Granian ASGI</text>
+<text x="62.0" y="92.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">Nothing in front, percent</text>
+<line x1="62" x2="922" y1="282.0" y2="282.0" stroke="#e6e6e6"/>
+<text x="56.0" y="286.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="62" x2="922" y1="239.5" y2="239.5" stroke="#e6e6e6"/>
+<text x="56.0" y="243.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">25</text>
+<line x1="62" x2="922" y1="197.0" y2="197.0" stroke="#e6e6e6"/>
+<text x="56.0" y="201.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">50</text>
+<line x1="62" x2="922" y1="154.5" y2="154.5" stroke="#e6e6e6"/>
+<text x="56.0" y="158.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">75</text>
+<line x1="62" x2="922" y1="112.0" y2="112.0" stroke="#e6e6e6"/>
+<text x="56.0" y="116.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">100</text>
+<text x="169.5" y="298.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Computing, 50% load</text>
+<path d="M74.0,282.0 V282.0 Q74.0,281.4 74.6,281.4 H103.2 Q103.8,281.4 103.8,282.0 V282.0 Z" fill="#257de0"/>
+<text x="88.9" y="277.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.36</text>
+<path d="M105.8,282.0 V272.5 Q105.8,268.5 109.8,268.5 H131.7 Q135.7,268.5 135.7,272.5 V282.0 Z" fill="#f2a600"/>
+<text x="120.8" y="264.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">7.9</text>
+<path d="M137.7,282.0 V215.8 Q137.7,211.8 141.7,211.8 H163.5 Q167.5,211.8 167.5,215.8 V282.0 Z" fill="#008a17"/>
+<text x="152.6" y="207.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">41</text>
+<path d="M169.5,282.0 V282.0 Q169.5,281.2 170.3,281.2 H198.5 Q199.3,281.2 199.3,282.0 V282.0 Z" fill="#f47230"/>
+<text x="184.4" y="277.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.47</text>
+<path d="M201.3,282.0 V272.2 Q201.3,268.2 205.3,268.2 H227.2 Q231.2,268.2 231.2,272.2 V282.0 Z" fill="#ee7fac"/>
+<text x="216.2" y="264.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">8.1</text>
+<path d="M233.2,282.0 V206.4 Q233.2,202.4 237.2,202.4 H259.0 Q263.0,202.4 263.0,206.4 V282.0 Z" fill="#6a4ce2"/>
+<text x="248.1" y="198.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">47</text>
+<text x="384.5" y="298.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Computing, 75% load</text>
+<path d="M289.0,282.0 V282.0 Q289.0,280.1 290.9,280.1 H317.0 Q318.8,280.1 318.8,282.0 V282.0 Z" fill="#257de0"/>
+<text x="303.9" y="276.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.1</text>
+<path d="M320.8,282.0 V243.3 Q320.8,239.3 324.8,239.3 H346.7 Q350.7,239.3 350.7,243.3 V282.0 Z" fill="#f2a600"/>
+<text x="335.8" y="235.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">25</text>
+<path d="M352.7,282.0 V188.0 Q352.7,184.0 356.7,184.0 H378.5 Q382.5,184.0 382.5,188.0 V282.0 Z" fill="#008a17"/>
+<text x="367.6" y="180.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">58</text>
+<path d="M384.5,282.0 V282.0 Q384.5,279.9 386.6,279.9 H412.2 Q414.3,279.9 414.3,282.0 V282.0 Z" fill="#f47230"/>
+<text x="399.4" y="275.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.3</text>
+<path d="M416.3,282.0 V234.8 Q416.3,230.8 420.3,230.8 H442.2 Q446.2,230.8 446.2,234.8 V282.0 Z" fill="#ee7fac"/>
+<text x="431.2" y="226.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">30</text>
+<path d="M448.2,282.0 V177.1 Q448.2,173.1 452.2,173.1 H474.0 Q478.0,173.1 478.0,177.1 V282.0 Z" fill="#6a4ce2"/>
+<text x="463.1" y="169.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">64</text>
+<text x="599.5" y="298.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Waiting, 50% load</text>
+<path d="M504.0,282.0 V282.0 Q504.0,281.3 504.7,281.3 H533.1 Q533.8,281.3 533.8,282.0 V282.0 Z" fill="#257de0"/>
+<text x="518.9" y="277.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.43</text>
+<path d="M535.8,282.0 V162.0 Q535.8,158.0 539.8,158.0 H561.7 Q565.7,158.0 565.7,162.0 V282.0 Z" fill="#f2a600"/>
+<text x="550.8" y="154.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">73</text>
+<path d="M567.7,282.0 V177.5 Q567.7,173.5 571.7,173.5 H593.5 Q597.5,173.5 597.5,177.5 V282.0 Z" fill="#008a17"/>
+<text x="582.6" y="169.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">64</text>
+<path d="M599.5,282.0 V282.0 Q599.5,281.3 600.2,281.3 H628.6 Q629.3,281.3 629.3,282.0 V282.0 Z" fill="#f47230"/>
+<text x="614.4" y="277.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.42</text>
+<path d="M631.3,282.0 V158.5 Q631.3,154.5 635.3,154.5 H657.2 Q661.2,154.5 661.2,158.5 V282.0 Z" fill="#ee7fac"/>
+<text x="646.2" y="150.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">75</text>
+<path d="M663.2,282.0 V178.2 Q663.2,174.2 667.2,174.2 H689.0 Q693.0,174.2 693.0,178.2 V282.0 Z" fill="#6a4ce2"/>
+<text x="678.1" y="170.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">63</text>
+<text x="814.5" y="298.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Waiting, 75% load</text>
+<path d="M719.0,282.0 V282.0 Q719.0,281.4 719.6,281.4 H748.2 Q748.8,281.4 748.8,282.0 V282.0 Z" fill="#257de0"/>
+<text x="733.9" y="277.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.36</text>
+<path d="M750.8,282.0 V154.0 Q750.8,150.0 754.8,150.0 H776.7 Q780.7,150.0 780.7,154.0 V282.0 Z" fill="#f2a600"/>
+<text x="765.8" y="146.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">78</text>
+<path d="M782.7,282.0 V166.6 Q782.7,162.6 786.7,162.6 H808.5 Q812.5,162.6 812.5,166.6 V282.0 Z" fill="#008a17"/>
+<text x="797.6" y="158.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">70</text>
+<path d="M814.5,282.0 V282.0 Q814.5,281.4 815.1,281.4 H843.7 Q844.3,281.4 844.3,282.0 V282.0 Z" fill="#f47230"/>
+<text x="829.4" y="277.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.38</text>
+<path d="M846.3,282.0 V165.2 Q846.3,161.2 850.3,161.2 H872.2 Q876.2,161.2 876.2,165.2 V282.0 Z" fill="#ee7fac"/>
+<text x="861.2" y="157.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">71</text>
+<path d="M878.2,282.0 V174.5 Q878.2,170.5 882.2,170.5 H904.0 Q908.0,170.5 908.0,174.5 V282.0 Z" fill="#6a4ce2"/>
+<text x="893.1" y="166.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">66</text>
+<text x="62.0" y="342.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">Behind nginx, percent</text>
+<line x1="62" x2="922" y1="532.0" y2="532.0" stroke="#e6e6e6"/>
+<text x="56.0" y="536.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="62" x2="922" y1="489.5" y2="489.5" stroke="#e6e6e6"/>
+<text x="56.0" y="493.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">25</text>
+<line x1="62" x2="922" y1="447.0" y2="447.0" stroke="#e6e6e6"/>
+<text x="56.0" y="451.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">50</text>
+<line x1="62" x2="922" y1="404.5" y2="404.5" stroke="#e6e6e6"/>
+<text x="56.0" y="408.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">75</text>
+<line x1="62" x2="922" y1="362.0" y2="362.0" stroke="#e6e6e6"/>
+<text x="56.0" y="366.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">100</text>
+<text x="169.5" y="548.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Computing, 50% load</text>
+<path d="M74.0,532.0 V532.0 Q74.0,531.3 74.7,531.3 H103.2 Q103.8,531.3 103.8,532.0 V532.0 Z" fill="#257de0"/>
+<text x="88.9" y="527.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.39</text>
+<path d="M105.8,532.0 V465.9 Q105.8,461.9 109.8,461.9 H131.7 Q135.7,461.9 135.7,465.9 V532.0 Z" fill="#f2a600"/>
+<text x="120.8" y="457.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">41</text>
+<path d="M137.7,532.0 V394.5 Q137.7,390.5 141.7,390.5 H163.5 Q167.5,390.5 167.5,394.5 V532.0 Z" fill="#008a17"/>
+<text x="152.6" y="386.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">83</text>
+<path d="M169.5,532.0 V532.0 Q169.5,531.2 170.3,531.2 H198.6 Q199.3,531.2 199.3,532.0 V532.0 Z" fill="#f47230"/>
+<text x="184.4" y="527.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.45</text>
+<path d="M201.3,532.0 V458.4 Q201.3,454.4 205.3,454.4 H227.2 Q231.2,454.4 231.2,458.4 V532.0 Z" fill="#ee7fac"/>
+<text x="216.2" y="450.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">46</text>
+<path d="M233.2,532.0 V402.7 Q233.2,398.7 237.2,398.7 H259.0 Q263.0,398.7 263.0,402.7 V532.0 Z" fill="#6a4ce2"/>
+<text x="248.1" y="394.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">78</text>
+<text x="384.5" y="548.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Computing, 75% load</text>
+<path d="M289.0,532.0 V532.0 Q289.0,530.1 290.9,530.1 H317.0 Q318.8,530.1 318.8,532.0 V532.0 Z" fill="#257de0"/>
+<text x="303.9" y="526.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.1</text>
+<path d="M320.8,532.0 V425.9 Q320.8,421.9 324.8,421.9 H346.7 Q350.7,421.9 350.7,425.9 V532.0 Z" fill="#f2a600"/>
+<text x="335.8" y="417.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">65</text>
+<path d="M352.7,532.0 V387.6 Q352.7,383.6 356.7,383.6 H378.5 Q382.5,383.6 382.5,387.6 V532.0 Z" fill="#008a17"/>
+<text x="367.6" y="379.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">87</text>
+<path d="M384.5,532.0 V532.0 Q384.5,530.0 386.5,530.0 H412.3 Q414.3,530.0 414.3,532.0 V532.0 Z" fill="#f47230"/>
+<text x="399.4" y="526.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.2</text>
+<path d="M416.3,532.0 V421.3 Q416.3,417.3 420.3,417.3 H442.2 Q446.2,417.3 446.2,421.3 V532.0 Z" fill="#ee7fac"/>
+<text x="431.2" y="413.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">67</text>
+<path d="M448.2,532.0 V393.1 Q448.2,389.1 452.2,389.1 H474.0 Q478.0,389.1 478.0,393.1 V532.0 Z" fill="#6a4ce2"/>
+<text x="463.1" y="385.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">84</text>
+<text x="599.5" y="548.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Waiting, 50% load</text>
+<path d="M504.0,532.0 V532.0 Q504.0,531.4 504.6,531.4 H533.3 Q533.8,531.4 533.8,532.0 V532.0 Z" fill="#257de0"/>
+<text x="518.9" y="527.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.33</text>
+<path d="M535.8,532.0 V409.9 Q535.8,405.9 539.8,405.9 H561.7 Q565.7,405.9 565.7,409.9 V532.0 Z" fill="#f2a600"/>
+<text x="550.8" y="401.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">74</text>
+<path d="M567.7,532.0 V371.0 Q567.7,367.0 571.7,367.0 H593.5 Q597.5,367.0 597.5,371.0 V532.0 Z" fill="#008a17"/>
+<text x="582.6" y="363.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">97</text>
+<path d="M599.5,532.0 V532.0 Q599.5,531.5 600.0,531.5 H628.9 Q629.3,531.5 629.3,532.0 V532.0 Z" fill="#f47230"/>
+<text x="614.4" y="527.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.27</text>
+<path d="M631.3,532.0 V419.2 Q631.3,415.2 635.3,415.2 H657.2 Q661.2,415.2 661.2,419.2 V532.0 Z" fill="#ee7fac"/>
+<text x="646.2" y="411.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">69</text>
+<path d="M663.2,532.0 V366.1 Q663.2,362.1 667.2,362.1 H689.0 Q693.0,362.1 693.0,366.1 V532.0 Z" fill="#6a4ce2"/>
+<text x="678.1" y="358.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">100</text>
+<text x="814.5" y="548.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Waiting, 75% load</text>
+<path d="M719.0,532.0 V532.0 Q719.0,531.4 719.6,531.4 H748.2 Q748.8,531.4 748.8,532.0 V532.0 Z" fill="#257de0"/>
+<text x="733.9" y="527.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.35</text>
+<path d="M750.8,532.0 V398.7 Q750.8,394.7 754.8,394.7 H776.7 Q780.7,394.7 780.7,398.7 V532.0 Z" fill="#f2a600"/>
+<text x="765.8" y="390.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">81</text>
+<path d="M782.7,532.0 V380.0 Q782.7,376.0 786.7,376.0 H808.5 Q812.5,376.0 812.5,380.0 V532.0 Z" fill="#008a17"/>
+<text x="797.6" y="372.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">92</text>
+<path d="M814.5,532.0 V532.0 Q814.5,531.5 815.0,531.5 H843.8 Q844.3,531.5 844.3,532.0 V532.0 Z" fill="#f47230"/>
+<text x="829.4" y="527.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">0.32</text>
+<path d="M846.3,532.0 V426.8 Q846.3,422.8 850.3,422.8 H872.2 Q876.2,422.8 876.2,426.8 V532.0 Z" fill="#ee7fac"/>
+<text x="861.2" y="418.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">64</text>
+<path d="M878.2,532.0 V378.9 Q878.2,374.9 882.2,374.9 H904.0 Q908.0,374.9 908.0,378.9 V532.0 Z" fill="#6a4ce2"/>
+<text x="893.1" y="370.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">92</text>
+</svg>

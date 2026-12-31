@@ -392,6 +392,11 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
             app(args.sync_threads.is_some(), "sync_threads"),
         ),
         Row::new(
+            "loop",
+            resolved.event_loop,
+            app(args.event_loop.is_some(), "loop"),
+        ),
+        Row::new(
             "concurrency",
             resolved.concurrency,
             app(args.concurrency.is_some(), "concurrency"),
@@ -486,6 +491,16 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
             "max_requests",
             requests,
             app(args.max_requests.is_some(), "max_requests"),
+        ));
+    }
+
+    // The flag of the same name is the whole run's, and not the release's.
+
+    if resolved.max_queued_requests > 0 {
+        top.push(Row::new(
+            "max_queued_requests",
+            resolved.max_queued_requests,
+            app(false, "max_queued_requests"),
         ));
     }
 
@@ -1097,6 +1112,7 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
         Row::new("processes", resolved.processes, app("processes")),
         Row::new("threads", resolved.threads, app("threads")),
         Row::new("sync_threads", resolved.sync_threads, app("sync_threads")),
+        Row::new("loop", resolved.event_loop, app("loop")),
         Row::new("concurrency", resolved.concurrency, app("concurrency")),
         Row::new("preload", resolved.preload, app("preload")),
     ];
@@ -1161,6 +1177,14 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
 
     if let Some(requests) = resolved.max_requests {
         top.push(Row::new("max_requests", requests, app("max_requests")));
+    }
+
+    if resolved.max_queued_requests > 0 {
+        top.push(Row::new(
+            "max_queued_requests",
+            resolved.max_queued_requests,
+            app("max_queued_requests"),
+        ));
     }
 
     if let Some(us) = resolved.switch_interval_us {

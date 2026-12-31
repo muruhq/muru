@@ -585,6 +585,21 @@
       },
       "type": "object"
     },
+    "EventLoop": {
+      "description": "The event loop a worker runs ASGI and gRPC applications on.",
+      "oneOf": [
+        {
+          "const": "asyncio",
+          "description": "Python's own.",
+          "type": "string"
+        },
+        {
+          "const": "uvloop",
+          "description": "uvloop's, which the project's environment must have installed, or the release fails.",
+          "type": "string"
+        }
+      ]
+    },
     "FactoryPhase": {
       "description": "When a factory entrypoint is called.",
       "oneOf": [
@@ -659,6 +674,11 @@
           "type": "integer",
           "x-default": "the release's"
         },
+        "loop": {
+          "$ref": "#/$defs/EventLoop",
+          "description": "The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI.",
+          "x-default": "the release's"
+        },
         "match": {
           "$ref": "#/$defs/GroupMatch",
           "description": "What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path."
@@ -666,6 +686,13 @@
         "max_lifetime": {
           "description": "How long a worker of the group lives before it is replaced, for example 1h, with jitter.",
           "type": "string",
+          "x-default": "the release's"
+        },
+        "max_queued_requests": {
+          "description": "How many requests may wait for one of the group's workers at once, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer",
           "x-default": "the release's"
         },
         "max_requests": {
@@ -2058,6 +2085,11 @@
           "description": "The lines on standard output: `text` (the default), or `json` for a log collector.",
           "type": "string"
         },
+        "loop": {
+          "$ref": "#/$defs/EventLoop",
+          "default": "asyncio",
+          "description": "The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI."
+        },
         "max_connections": {
           "default": 65536,
           "description": "Connections open at once.",
@@ -2075,6 +2107,13 @@
         "max_lifetime": {
           "description": "How long a worker lives before it is replaced.",
           "type": "string"
+        },
+        "max_queued_requests": {
+          "default": 500,
+          "description": "Requests that may wait for a worker at once; one more is answered 503. 0 for no limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "max_requests": {
           "description": "Requests a worker serves before it is replaced.",
@@ -2807,6 +2846,11 @@
       "$ref": "#/$defs/Logging",
       "description": "How Python logging is set up in the workers."
     },
+    "loop": {
+      "$ref": "#/$defs/EventLoop",
+      "default": "asyncio",
+      "description": "The event loop a worker runs its ASGI and gRPC applications on. It does nothing in a worker that serves only WSGI."
+    },
     "maintenance": {
       "$ref": "#/$defs/Maintenance",
       "description": "What maintenance mode lets through."
@@ -2819,6 +2863,13 @@
     "max_lifetime": {
       "description": "How long a worker lives before it is replaced.",
       "type": "string"
+    },
+    "max_queued_requests": {
+      "default": 0,
+      "description": "How many requests may wait for a worker at once, in each worker group, which the edge enforces: one more is answered 503. 0 for no limit but the application's and the edge's.",
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
     },
     "max_requests": {
       "description": "Requests a worker serves before it is replaced.",

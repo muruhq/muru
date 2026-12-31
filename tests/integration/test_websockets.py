@@ -24,9 +24,14 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import ClientConnection, connect
 
 
-@pytest.fixture(scope="module")
-def server() -> Iterator[support.Server]:
-    instance = support.start("plain_asgi:application", workers=1, threads=None)
+@pytest.fixture(scope="module", params=support.EVENT_LOOPS)
+def server(request: pytest.FixtureRequest) -> Iterator[support.Server]:
+    instance = support.start(
+        "plain_asgi:application",
+        workers=1,
+        threads=None,
+        args=support.loop_args(request.param),
+    )
 
     try:
         yield instance
@@ -48,6 +53,16 @@ def test_echo_text_and_binary(server: support.Server) -> None:
         assert socket_.recv() == b"\x00\x01\x02"
 
     assert "101 GET /ws/echo" in server.log()
+
+
+def test_messages_after_a_receive_that_timed_out_are_kept(server: support.Server) -> None:
+    # Issue 1489: the first went to the future the application had given up on.
+
+    with open_socket(server, "/ws/patient") as socket_:
+        assert socket_.recv(timeout=10) == "timed out"
+        socket_.send("one")
+        socket_.send("two")
+        assert [socket_.recv(timeout=10), socket_.recv(timeout=10)] == ["one", "two"]
 
 
 def test_scope_and_accept_headers(server: support.Server) -> None:
@@ -424,8 +439,12 @@ path = '/ws'
         daemon.stop()
 
 
+@pytest.mark.parametrize("loop", support.EVENT_LOOPS)
 @pytest.mark.parametrize("grace", [0.0, 2.0])
-def test_a_drained_release_closes_its_websockets_with_1001(tmp_path: Path, grace: float) -> None:
+def test_a_drained_release_closes_its_websockets_with_1001(
+    tmp_path: Path, grace: float, loop: str
+) -> None:
+    support.loop_args(loop)
     daemon = start_daemon(tmp_path)
     config = tmp_path / "chat.toml"
     config.write_text(
@@ -433,6 +452,7 @@ def test_a_drained_release_closes_its_websockets_with_1001(tmp_path: Path, grace
 source = '{support.FIXTURES}'
 entrypoint = 'plain_asgi:application'
 interface = 'asgi'
+loop = '{loop}'
 python = '{sys.executable}'
 
 [app.chat.release.r1.timeouts]

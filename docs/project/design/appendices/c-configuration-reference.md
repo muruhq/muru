@@ -82,6 +82,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | min_workers = 0 (scale to zero), host_idle_timeout | group; host_idle_timeout in the release's own scaling table | none, off | 7.4 |
 | priority (the order in which the node's budget admits scale-ups, highest first) | application | 0 | 7.4 |
 | serving (the release that serves the application's traffic; the others an apply adds are held) | application | the last release in id order an apply adds, else the one that serves | 10.4 |
+| loop (`asyncio` or `uvloop`) | application, release, group, `[serve]` | asyncio | 6.6 |
 | switch_interval | application, release, group, `[serve]` | Python's own, 5ms | 6.4 |
 | max_requests, max_lifetime | release, group | off, off | 7.7 |
 | max_surge, max_unavailable (how many workers a group may run over and under its count while workers are swapped) | release, group | 1, 0 | 7.8 |
@@ -124,6 +125,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | readiness, liveness (path, timeout, expect, required, interval, failures), checks | mount, release | none (built-in signals only) | 9.11 |
 | compression (enabled, encodings, min_size, types, level) | global, host, requests rule, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
 | max_connections, max_connections_per_client, keep_alive_timeout, keep_alive_timeout_proxy, max_requests_per_connection, `http2.*` | `[limits]`, a listener's `limits` | see 4.18 | 4.18 |
+| max_queued_requests (how many requests may wait for a worker at once; 0 for no limit) | `[limits]`, `[serve]`, `--max-queued-requests` (the whole edge); `[app.NAME.limits]` (the application); release, group (each worker group) | 2500, 500 for `[serve]`; none; none, the release's | 4.18 |
 | high_water, min_idle_timeout, overload_reserve, `websocket.*` | listener, mount | see 4.18 | 4.18 |
 | auth (app or upstream, path, timeout, copy_headers, cache) | route | none | 4.16 |
 | upstream (route target), fallback.upstream, traffic.split upstream:NAME | route | none | 4.13 |
@@ -156,9 +158,10 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | 404 | no_route, internal_only, sendfile_missing, no_application |
 | 408, 411, 413, 421, 426 | client_timeout, length_required, body_too_large, upload_too_large, too_many_files, misdirected, no_host, upgrade_not_allowed |
 | 429 | rate_limited |
+| 499 | client_gone (the client left before the response; logged and counted, never sent) |
 | 500 | app_error, redirect_loop, sendfile_refused |
 | 502 | worker_crashed, worker_stalled, worker_unavailable, upstream_failed |
-| 503 | queue_full, no_workers, cold_start_timeout, release_failed, draining, maintenance, read_only, auth_unavailable, edge_overloaded, mount_not_loaded, upstream_starting, upstream_down |
+| 503 | queue_full, queue_too_slow, queue_timeout, no_workers, cold_start_timeout, release_failed, draining, maintenance, read_only, auth_unavailable, edge_overloaded, mount_not_loaded, upstream_starting, upstream_down |
 | 504 | deadline, soft_timeout, hard_timeout |
 | 507 | upload_spool_full |
 | 403, 405 | blocked (client class or rule), method_not_allowed |

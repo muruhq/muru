@@ -498,7 +498,7 @@ fn tunnel_host(headers: &HeaderMap, name: Option<&str>) -> Result<(), &'static s
         .unwrap_or_default();
 
     match name {
-        Some(name) if name.eq_ignore_ascii_case(&host) => Ok(()),
+        Some(name) if name.eq_ignore_ascii_case(host) => Ok(()),
         _ => Err("through the tunnel the toolbar answers only to the tunnel's own name\n"),
     }
 }
@@ -516,9 +516,9 @@ pub fn allowed(headers: &HeaderMap, hosts: Option<&[String]>) -> Result<(), &'st
             .map(crate::routing::host_only)
             .unwrap_or_default();
 
-        let named = hosts.iter().any(|name| name.eq_ignore_ascii_case(&host));
+        let named = hosts.iter().any(|name| name.eq_ignore_ascii_case(host));
 
-        if !named && !loopback(&host) {
+        if !named && !loopback(host) {
             return Err("the toolbar answers only to loopback and the run's own host names\n");
         }
     }

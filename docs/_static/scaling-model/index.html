@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<!-- The scaling model of the documentation, shown in docs/performance/scaling-model.md. BENCH and TIMES are written
+     by bench/pages/scaling_model.py from bench/pages/results; the rest is edited here. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How Muru scales</title>
+<style>
+:root{color-scheme:light;--page:#f6f6f4;--card:#fff;--ink:#191919;--soft:#5f5f5f;--line:#e4e4e1;--field:#c9c9c5;
+  --yours:#257de0;--edge:#00b894;--worker:#6a4ce2;--other:#f2a600;--focus:#257de0}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--page:#111;--card:#191919;--ink:#efefef;--soft:#a3a3a3;--line:#303030;--field:#4a4a4a;
+  --yours:#338ced;--edge:#00a888;--worker:#9887ef;--other:#d28e05;--focus:#338ced}:root:not([data-theme=light]) .bar .w{color:#191919}}
+:root[data-theme=dark]{color-scheme:dark;--page:#111;--card:#191919;--ink:#efefef;--soft:#a3a3a3;--line:#303030;--field:#4a4a4a;
+  --yours:#338ced;--edge:#00a888;--worker:#9887ef;--other:#d28e05;--focus:#338ced}:root[data-theme=dark] .bar .w{color:#191919}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:1180px;margin:0 auto;padding:28px 20px 60px}
+h1{font-size:28px;line-height:1.2;margin:0 0 6px}h2{font-size:17px;margin:0 0 2px}h3{font-size:14px;margin:18px 0 6px}
+p{margin:0 0 10px}.soft{color:var(--soft)}.lead{max-width:70ch;margin-bottom:20px}
+.grid{display:grid;grid-template-columns:310px minmax(0,1fr);gap:20px;align-items:start}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin-bottom:16px}
+fieldset{border:0;padding:0;margin:0 0 16px}legend{font-weight:600;padding:0;margin-bottom:6px}
+.f{display:grid;grid-template-columns:1fr 84px;gap:2px 10px;align-items:center;margin-bottom:8px}
+.f label{line-height:1.3}.f small,.note{color:var(--soft);font-size:13px;line-height:1.4}.f small{grid-column:1/-1}
+.f input[type=range]{grid-column:1/-1;width:100%;margin:0;accent-color:var(--yours)}
+input[type=number]{width:100%;font:inherit;color:inherit;background:var(--card);border:1px solid var(--field);border-radius:6px;padding:4px 6px;text-align:right}
+.seg{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+button{font:inherit;font-size:14px;color:inherit;background:var(--card);border:1px solid var(--field);border-radius:6px;padding:4px 10px;cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:var(--card);border-color:var(--ink)}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.check{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.tile b{display:block;font-size:24px;line-height:1.25;font-weight:650}.tile span{font-size:13px;color:var(--soft);display:block}
+.say{font-size:17px;line-height:1.45;margin-bottom:16px}
+.key{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13px;color:var(--soft);margin:6px 0 4px}
+.key i,.tip i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}.key i.box{height:10px;width:10px;border-radius:3px}
+.plot{position:relative}.plot svg{display:block;width:100%;overflow:visible}.plot text{fill:var(--soft);font-size:12px;font-family:inherit}
+.tip{position:absolute;pointer-events:none;background:var(--card);border:1px solid var(--field);border-radius:8px;padding:7px 10px;font-size:13px;box-shadow:0 3px 12px #0002;white-space:nowrap;z-index:2}
+.tip b{font-weight:650}.tip div{line-height:1.5}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+th:first-child,td:first-child{text-align:left}th{font-weight:600}.scroll{overflow:auto;max-height:420px}tr.on td,tr.on th{font-weight:650}
+td.text,th.text{text-align:left;font-variant-numeric:normal}
+details{margin-top:8px}summary{cursor:pointer;font-size:14px;color:var(--soft)}.card>summary{font-size:17px;font-weight:600;color:var(--ink)}details.card{margin-top:0}
+.bar{display:flex;gap:2px;height:28px;margin:8px 0}.bar span{border-radius:4px;min-width:3px;font-size:12px;line-height:28px;padding-left:8px;overflow:hidden;white-space:nowrap;color:#191919}.bar .w{color:#fff}.bar .g{color:var(--ink)}.bar .rest{padding:0;min-width:0;margin-left:-2px}
+.warn{border-left:3px solid var(--other);padding-left:10px}
+[hidden]{display:none!important}
+/* In a page of the documentation: its background, no heading of its own, and the two columns kept in a narrower space. */
+.framed{--page:#fff}.framed[data-theme=dark]{--page:#131416}
+.framed main{padding:2px;max-width:none}.framed .alone{display:none}
+@media (max-width:900px) and (min-width:641px){.grid{grid-template-columns:236px minmax(0,1fr);gap:14px}.card{padding:14px}.f{grid-template-columns:1fr 74px}.say{font-size:16px}
+  .tiles{gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}#limits{font-size:13px}#limits th,#limits td{padding:5px 4px}}
+@media (max-width:640px){.grid{grid-template-columns:minmax(0,1fr)}.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<main>
+<h1 class="alone">How Muru scales</h1>
+<p class="lead soft alone">Describe your application and machine, and see how many requests a second Muru could answer, what stops it going further, how the cores divide between the edge and the workers, where a request's time goes, and how much memory the edge needs. This is an experimental model fitted to benchmarks of Muru on one machine, so treat the figures as estimates. <a href="../../performance/scaling-model.html">How it works, and what it leaves out</a> is in the documentation.</p>
+<div class="grid">
+<form id="form" class="card" onsubmit="return false">
+  <fieldset><legend>Application</legend>
+    <div class="seg" id="presets"></div>
+    <div class="seg" id="type"><button type="button" data-v="wsgi">WSGI</button><button type="button" data-v="asgi">ASGI</button></div>
+    <div class="f"><label for="time">Handler time, ms</label><input type="number" id="time" min="0" max="60000" step="any"><small>With no other load, waits included</small></div>
+    <div class="f"><label for="cpu">Part of it using the CPU, %</label><input type="number" id="cpu" min="0" max="100" step="any"><small id="cpums"></small></div>
+  </fieldset>
+  <fieldset><legend>Muru</legend>
+    <div class="f"><label for="workers">Workers</label><input type="number" id="workers" min="1" max="256"><input type="range" data-for="workers" min="1" max="32" aria-label="Workers"></div>
+    <div class="f" id="fthreads"><label for="threads">Threads in each</label><input type="number" id="threads" min="1" max="1000"><input type="range" data-for="threads" min="1" max="64" aria-label="Threads in each worker"></div>
+    <div class="f" id="fconc"><label for="conc">Concurrency of each</label><input type="number" id="conc" min="1" max="100000"></div>
+  </fieldset>
+  <fieldset><legend>Machine</legend>
+    <div class="f"><label for="cores">Cores Muru can use</label><input type="number" id="cores" min="0.25" max="256" step="any"><input type="range" data-for="cores" min="1" max="64" aria-label="Cores Muru can use"><small>The edge and the workers share these</small></div>
+    <div class="f"><label for="single">Geekbench 6, single-core</label><input type="number" id="single" min="50" max="20000"></div>
+    <div class="f"><label for="multi">Geekbench 6, multi-core</label><input type="number" id="multi" min="50" max="200000"></div>
+    <div class="f"><label for="has">Cores it was scored with</label><input type="number" id="has" min="1" max="512"><small>Or vCPUs, on a virtual machine. Only used to read the multi-core score</small></div>
+    <p class="note" id="mach" style="margin:0 0 8px"></p>
+    <label class="check"><input type="checkbox" id="here"> <span>My handler time was measured on this machine</span></label>
+  </fieldset>
+  <fieldset><legend>Traffic</legend>
+    <div class="f"><label for="traffic">Requests a second</label><input type="number" id="traffic" min="0" step="any"></div>
+    <div class="f"><label for="open">Idle connections open</label><input type="number" id="open" min="0"><small>Kept open by clients between requests</small></div>
+    <div class="f"><label for="per">Requests on each connection</label><input type="number" id="per" min="1"><small>1 for a new connection each time, 1,000 or more for connections kept open</small></div>
+    <label class="check"><input type="checkbox" id="tls"> The edge does TLS</label>
+  </fieldset>
+  <fieldset style="margin-bottom:8px"><legend>Your application's memory</legend>
+    <div class="f"><label for="shared">Shared by the workers, MB</label><input type="number" id="shared" min="0" step="any"></div>
+    <div class="f"><label for="each">Each worker adds, MB</label><input type="number" id="each" min="0" step="any"></div>
+    <small class="note">These start as those of a small Django application.</small>
+  </fieldset>
+  <details><summary>Figures from the benchmarks</summary>
+    <p class="note" style="margin-top:8px">Measured, except the first, which is for trying things out.</p>
+    <div class="f"><label for="escale">Edge's CPU for a request, % of measured</label><input type="number" id="escale" min="1" max="1000" step="any"></div>
+    <div class="f"><label for="base">Edge with nothing connected, MB</label><input type="number" id="base" min="0" step="any"></div>
+    <div class="f"><label for="kidle">Idle connection, KB</label><input type="number" id="kidle" min="0" step="any"></div>
+    <div class="f"><label for="kwait">Request in progress, KB</label><input type="number" id="kwait" min="0" step="any"></div>
+    <div class="f"><label for="ktls">TLS adds to either, KB</label><input type="number" id="ktls" min="0" step="any"></div>
+    <div class="f"><label for="daemon">Daemon, host and log relay, MB</label><input type="number" id="daemon" min="0" step="any"></div>
+  </details>
+  <p style="margin:14px 0 0"><button type="button" id="reset">Reset</button></p>
+</form>
+<div>
+  <p class="say" id="say" aria-live="polite"></p>
+  <div class="tiles" id="tiles"></div>
+  <p class="note warn" id="beyond" hidden></p>
+
+  <section class="card">
+    <h2>Requests a second at the peak</h2>
+    <p class="note" id="n1"></p>
+    <div class="seg" id="axis" role="group" aria-label="What to vary" style="margin:8px 0 2px"><button type="button" data-v="workers">By workers</button><button type="button" data-v="threads">By threads</button><button type="button" data-v="cores">By cores</button></div>
+    <div class="plot" id="p1"></div>
+    <h3>What each limit allows</h3>
+    <table id="limits"></table>
+    <p class="note" style="margin:8px 0 0">The peak falls a little short of the lowest when another is close to it.</p>
+  </section>
+
+  <section class="card">
+    <h2>Where the cores go at the peak</h2>
+    <p class="note" id="n2"></p>
+    <div class="key" id="k2"></div><div class="plot" id="p2"></div>
+    <details><summary>Both charts as a table</summary><div class="scroll"><table id="t2"></table></div></details>
+  </section>
+
+  <section class="card">
+    <h2>Where a request's time goes at your traffic</h2>
+    <p class="note" id="n5"></p>
+    <h3 id="h5"></h3>
+    <div class="bar" id="tbar" role="img"></div><div class="key" id="k5"></div>
+    <h3 id="h6"></h3>
+    <div class="bar" id="cbar" role="img"></div><div class="key" id="k6"></div>
+    <p class="note" style="margin:8px 0 0">Both bars have the same scale. The edge's part of the time is only choosing a worker and passing the body on. Its reading and writing fall in the crossing and in the part Muru does not time, which also has the network and the client. Its CPU time counts all of it.</p>
+    <p class="note warn" id="n6" style="margin:8px 0 0" hidden></p>
+    <details><summary>Both bars as a table</summary><div class="scroll"><table id="t5"></table></div></details>
+  </section>
+
+  <section class="card">
+    <h2>Memory at your traffic</h2>
+    <p class="note" id="n3"></p>
+    <div class="bar" id="mbar" role="img"></div><div class="key" id="k3"></div>
+    <p class="note warn" id="n4" style="margin:8px 0 0" hidden>Your traffic is over the peak, so requests wait in the edge and add to its memory, more of them the longer it goes on. The bar leaves them out.</p>
+  </section>
+
+  <details class="card"><summary>How it compares with the benchmarks</summary>
+    <p class="note" id="fit" style="margin-top:8px"></p><div class="scroll"><table id="bench"></table></div></details>
+
+</div>
+</div>
+</main>
+<script>
+{
+// ---- The model. Times in ms, rates in requests a second, memory in MB.
+// CPU a request costs outside the handler, by how many requests a second the whole server answers:
+// medians of the Muru runs in bench/pages/results, read between points on a log scale.
+const RATES=[100,300,1000,3000,10000,30000,60000];
+const COST={wsgi:{edge:[.2,.175,.095,.072,.059,.052,.052],worker:[.24,.205,.093,.066,.057,.051,.051]},
+  asgi:{edge:[.2,.172,.085,.072,.058,.0425,.0425],worker:[.33,.29,.12,.105,.065,.042,.039]}};
+// What a thread is held for beyond the handler, and what of a request beyond the handler needs the GIL or the event loop.
+const HOLD=.067,GIL={wsgi:.0224,asgi:.0052};
+// Extra CPU in the edge: a new connection, its TLS handshake, and TLS on a connection kept open.
+const CONNECT=.055,HANDSHAKE=.213,TLS=.006;
+const along=(xs,ys,r)=>{if(r<=xs[0])return ys[0];for(let i=1;i<xs.length;i++)if(r<=xs[i]){
+  const f=Math.log(r/xs[i-1])/Math.log(xs[i]/xs[i-1]);return ys[i-1]+(ys[i]-ys[i-1])*f}return ys[ys.length-1]};
+const read=(ys,r)=>along(RATES,ys,r);
+// As the cores fill, a request waits for one, so its thread or the loop is held for longer.
+const stretch=u=>u>=1?Infinity:1+1.045*u*u/Math.pow(1-u,.57);
+// CPU for one request at a rate: in the edge, and in the worker with the handler's own.
+const costs=(p,r)=>{const k=p.speed||1,per=p.perConn||Infinity;
+  return{edge:(read(COST[p.type].edge,r)*(p.edgeScale||1)+(CONNECT+(p.tls?HANDSHAKE:0))/per+(p.tls?TLS:0))/k,
+    worker:read(COST[p.type].worker,r)/k+p.time*p.cpu/100}};
+// Each limit at rate r: slots (threads or concurrency), the GIL or event loop, and the cores.
+const limits=(p,r)=>{const c=costs(p,r),all=c.edge+c.worker,k=p.speed||1,own=p.time*p.cpu/100,u=r*all/1000/p.cores,s=stretch(u);
+  return{slots:p.workers*p.slots*1000/(p.time+HOLD*s/k),lock:p.workers*1000/(own+GIL[p.type]*(p.type==='asgi'?s:1)/k),cores:p.cores*1000/all,edge:c.edge,worker:c.worker}};
+const least=l=>Math.min(l.slots,l.lock,l.cores);
+// The peak is the highest rate that no limit falls below.
+const peak=p=>{let lo=0,hi=1;while(hi<1e8&&least(limits(p,hi))>hi)hi*=2;
+  for(let i=0;i<60;i++){const m=(lo+hi)/2;if(least(limits(p,m))>=m)lo=m;else hi=m}
+  const l=limits(p,lo),u=lo*(l.edge+l.worker)/1000/p.cores;
+  const plain={slots:p.workers*p.slots*1000/(p.time+HOLD/(p.speed||1)),lock:p.workers*1000/(p.time*p.cpu/100+GIL[p.type]/(p.speed||1)),cores:l.cores};
+  const lowest=o=>['slots','lock','cores'].reduce((a,b)=>o[b]<o[a]?b:a),by=lowest(plain),first=lowest(l);
+  // A few threads, or one event loop, can be used up while cores are still free, since each is held for longer
+  // as the cores fill. What it is held for then is what sets the peak.
+  const lent=by==='cores'?u<.85?l.slots<l.lock?'slots':'lock':null:first!==by?first:null;if(lent)plain[lent]=l[lent];
+  return{rate:lo,by:lent||by,lent,held:p.time+HOLD*stretch(u)/(p.speed||1),plain,edge:lo*l.edge/1000,worker:lo*l.worker/1000,edgeMs:l.edge,workerMs:l.worker,used:u}};
+// Opening a connection as a client sees it, and what TLS adds to that with a session resumed.
+const OPENS=.14,OPENS_TLS=.32;
+// What a request takes beyond its handler with cores to spare, at a rate: its parts in time, and its CPU.
+const adds=(p,r)=>{const k=p.speed||1,per=p.perConn||Infinity,at=n=>along(TIMES[p.type].map(t=>t[0]),TIMES[p.type].map(t=>t[n]),r)/k;
+  const fresh=(CONNECT+(p.tls?HANDSHAKE:0))/per/k,c=costs(p,r);
+  return{time:{open:(OPENS+(p.tls?OPENS_TLS:0))/per/k,edge:at(1),out:at(2),worker:at(3),back:at(4),rest:at(5)},
+    cpu:{open:fresh,edge:c.edge-fresh,worker:c.worker-p.time*p.cpu/100}}};
+// ---- End of the model.
+
+// Measured time of a hello world, by requests a second: in the edge, crossing to the worker, in the worker, crossing
+// back, and the rest of what the client saw, in ms.
+const TIMES={"wsgi":[[300,0.0461,0.089,0.1024,0.0894,0.2115],[1000,0.016,0.0294,0.0421,0.0434,0.0884],[3000,0.0129,0.0201,0.0263,0.043,0.0726],[10000,0.0124,0.0412,0.0546,0.083,0.0894]],"asgi":[[300,0.0404,0.095,0.2006,0.0754,0.2002],[1000,0.0144,0.0224,0.0651,0.0313,0.0816],[3000,0.0134,0.0207,0.0542,0.0424,0.0758],[10000,0.0121,0.0375,0.0966,0.0854,0.0895]]};
+
+// Measured peaks: type, workers, threads, cores, handler ms, CPU ms, TLS, new connection for each, requests a second.
+const BENCH=[["wsgi",4,4,3,0,0,0,0,28998],
+  ["wsgi",4,4,4,0,0,0,0,38817],
+  ["wsgi",1,4,5,0,0,0,0,32208],
+  ["wsgi",2,4,5,0,0,0,0,39048],
+  ["wsgi",3,4,5,0,0,0,0,43108],
+  ["wsgi",4,4,5,0,0,0,0,45451],
+  ["wsgi",4,4,5,0,0,0,0,45634],
+  ["wsgi",4,4,5,0,0,0,0,45328],
+  ["wsgi",1,16,6,0,0,0,0,44688],
+  ["wsgi",1,1,6,0,0,0,0,14252],
+  ["wsgi",4,4,6,0,0,0,0,50746],
+  ["wsgi",4,4,6,0,0,0,0,51023],
+  ["wsgi",4,4,5,0,0,0,1,31309],
+  ["wsgi",1,4,5,0,0,1,0,30288],
+  ["wsgi",4,4,5,0,0,1,0,42512],
+  ["wsgi",4,4,5,0,0,1,0,43506],
+  ["wsgi",1,4,5,0,0,1,1,10971],
+  ["wsgi",4,4,5,0,0,1,1,13482],
+  ["wsgi",4,4,5,0,0,1,1,13580],
+  ["wsgi",1,16,6,2,2,0,0,492],
+  ["wsgi",1,1,6,2,2,0,0,439],
+  ["wsgi",2,8,6,2,2,0,0,975],
+  ["wsgi",4,4,6,2,2,0,0,1930],
+  ["wsgi",8,2,6,2,2,0,0,2683],
+  ["wsgi",4,4,3,5,5,0,0,570],
+  ["wsgi",4,4,4,5,5,0,0,747],
+  ["wsgi",1,4,5,5,5,0,0,196],
+  ["wsgi",2,4,5,5,5,0,0,395],
+  ["wsgi",3,4,5,5,5,0,0,590],
+  ["wsgi",4,4,5,5,5,0,0,794],
+  ["wsgi",4,4,5,5,5,0,0,788],
+  ["wsgi",4,4,6,5,5,0,0,795],
+  ["wsgi",1,4,5,5,5,1,1,205],
+  ["wsgi",4,4,5,5,5,1,1,784],
+  ["wsgi",1,16,6,10,3,0,0,326],
+  ["wsgi",2,8,6,10,3,0,0,647],
+  ["wsgi",4,4,6,10,3,0,0,1259],
+  ["wsgi",8,2,6,10,3,0,0,1463],
+  ["wsgi",1,16,6,22,2,0,0,479],
+  ["wsgi",2,8,6,22,2,0,0,725],
+  ["wsgi",4,4,6,22,2,0,0,712],
+  ["wsgi",8,2,6,22,2,0,0,712],
+  ["wsgi",1,4,5,30,3,0,0,129],
+  ["wsgi",2,4,5,30,3,0,0,262],
+  ["wsgi",3,4,5,30,3,0,0,387],
+  ["wsgi",4,4,5,30,3,0,0,518],
+  ["wsgi",1,16,6,30,10,0,0,102],
+  ["wsgi",2,8,6,30,10,0,0,201],
+  ["wsgi",4,4,6,30,10,0,0,394],
+  ["wsgi",8,2,6,30,10,0,0,516],
+  ["wsgi",1,4,5,30,3,1,1,136],
+  ["wsgi",4,4,5,30,3,1,1,516],
+  ["asgi",4,4,3,0,0,0,0,35766],
+  ["asgi",4,4,4,0,0,0,0,48869],
+  ["asgi",1,4,5,0,0,0,0,56840],
+  ["asgi",2,4,5,0,0,0,0,60248],
+  ["asgi",3,4,5,0,0,0,0,60223],
+  ["asgi",4,4,5,0,0,0,0,58587],
+  ["asgi",4,4,5,0,0,0,0,58628],
+  ["asgi",4,4,5,0,0,0,0,58478],
+  ["asgi",4,4,5,0,0,0,0,58521],
+  ["asgi",4,4,6,0,0,0,0,65009],
+  ["asgi",4,4,6,0,0,0,0,66131],
+  ["asgi",4,4,5,0,0,0,1,35353],
+  ["asgi",1,4,5,0,0,1,0,53275],
+  ["asgi",4,4,5,0,0,1,0,55187],
+  ["asgi",4,4,5,0,0,1,0,55688],
+  ["asgi",1,4,5,0,0,1,1,13421],
+  ["asgi",4,4,5,0,0,1,1,12673],
+  ["asgi",4,4,5,0,0,1,1,12712],
+  ["asgi",4,4,5,1,1,0,0,3792],
+  ["asgi",4,4,3,5,5,0,0,572],
+  ["asgi",4,4,4,5,5,0,0,753],
+  ["asgi",1,4,5,5,5,0,0,199],
+  ["asgi",2,4,5,5,5,0,0,392],
+  ["asgi",3,4,5,5,5,0,0,586],
+  ["asgi",4,4,5,5,5,0,0,786],
+  ["asgi",4,4,5,5,5,0,0,775],
+  ["asgi",4,4,6,5,5,0,0,785],
+  ["asgi",1,4,5,5,5,1,1,204],
+  ["asgi",4,4,5,5,5,1,1,777],
+  ["asgi",1,4,5,30,3,0,0,321],
+  ["asgi",2,4,5,30,3,0,0,644],
+  ["asgi",3,4,5,30,3,0,0,966],
+  ["asgi",4,4,5,30,3,0,0,1283],
+  ["asgi",4,4,5,30,3,0,0,1273],
+  ["asgi",1,4,5,30,3,1,1,322],
+  ["asgi",4,4,5,30,3,1,1,1264]];
+// What it starts with is the first benchmark of the Performance page: one worker, hello world, connections kept open.
+const D={type:'wsgi',time:0,cpu:0,workers:1,threads:4,conc:1000,cores:5,traffic:400,open:500,per:1000,tls:false,shared:43,each:12,
+  single:1400,multi:6800,has:8,here:false,escale:100,base:21,kidle:17,kwait:44,ktls:13,daemon:47,axis:'workers'};
+const PRESETS=[['Hello world',0,0],['Quick API',5,40],['Database page',30,10],['Computes',20,100]];
+const NUM=['time','cpu','workers','threads','conc','cores','traffic','open','per','shared','each','single','multi','has','escale','base','kidle','kwait','ktls','daemon'];
+const WHOLE=['single','multi','has','workers','threads','conc','per','open'];
+const $=i=>document.getElementById(i);
+let S={...D};
+try{const q=new URLSearchParams(location.hash.slice(1));for(const k in D)if(q.has(k)){const v=q.get(k);
+  if(typeof D[k]==='number'){if(isFinite(+v)&&v!=='')S[k]=+v}else if(typeof D[k]==='boolean')S[k]=v==='true';else S[k]=v}
+  if(!COST[S.type])S.type='wsgi';if(!['workers','threads','cores'].includes(S.axis))S.axis='workers'}catch{}
+const bound=(k,v)=>{const e=$(k);return Math.min(e.max?+e.max:Infinity,Math.max(+e.min||0,WHOLE.includes(k)?Math.round(v):v))};
+for(const k of NUM)S[k]=bound(k,S[k]);
+// How many times its single-core score a machine of so many equal cores reaches in Geekbench 6's multi-core score,
+// measured by D. Kechagias on Google Cloud C3D: dev.to/dkechag/how-geekbench-6-multicore-is-broken-by-design-44ig
+const GROWS=[[1,1],[2,1.8],[4,3.2],[8,4.9],[16,7.9],[32,10.5],[48,11.4],[64,12.1]];
+const grows=n=>{for(let i=1;i<GROWS.length;i++){const[a,x]=GROWS[i-1],[b,y]=GROWS[i];if(n<=b)return x+(y-x)*Math.log(n/a)/Math.log(b/a)}return 12.1};
+// A core's speed beside the benchmark machine's: alone, from the single-core score, and with every core busy, from
+// how far the multi-core score is from what that many cores usually reach. With only some of them busy it is in between.
+const together=s=>s.multi/s.single/grows(s.has);
+const machine=s=>{const alone=s.single/D.single,held=Math.min(1,Math.max(.2,together(s)/together(D)));return{alone,all:alone*held,speed:alone*(1-(1-held)*Math.min(1,s.cores/s.has))}};
+const params=(o={})=>{const s={...S,...o},speed=machine(s).speed,cpu=s.time*s.cpu/100/(s.here?1:speed),time=s.time*(1-s.cpu/100)+cpu;
+  return{type:s.type,workers:s.workers,slots:s.type==='wsgi'?s.threads:s.conc,cores:s.cores,time,cpu:time?cpu/time*100:0,own:cpu,tls:s.tls,perConn:s.per,speed,edgeScale:s.escale/100}};
+const num=v=>!isFinite(v)?'no limit':v>=1e6?(v/1e6).toFixed(1)+' million':v>=1000?Math.round(+v.toPrecision(3)).toLocaleString('en-US'):v>=100?Math.round(v)+'':v>=10?(+v.toFixed(0))+'':(+v.toFixed(1))+'';
+const one=v=>!isFinite(v)?'no limit':v<.05&&v>0?'under 0.1':(+v.toFixed(1)).toLocaleString('en-US');
+const few=v=>v>=1?one(v):v.toFixed(2);
+const fine=v=>v>0&&v<.005?'under 0.01':v>=10?one(v):v.toFixed(2);
+const mb=v=>v>=1024?(v/1024).toFixed(1)+' GB':Math.round(v)+' MB';
+const tick=v=>v>=1e6?+(v/1e6).toFixed(2)+'M':v>=10000?+(v/1000).toFixed(1)+'K':v.toLocaleString('en-US');
+const el=(n,t,c)=>{const e=document.createElement(n);if(t!=null)e.textContent=t;if(c)e.className=c;return e};
+const key=(id,items)=>{const d=$(id);d.replaceChildren();for(const[n,c,box]of items){const s=el('span'),i=el('i','',box?'box':'');i.style.background=`var(--${c})`;s.append(i,n);d.append(s)}};
+const table=(id,head,rows,opt={})=>{const t=$(id);t.replaceChildren();const h=el('thead'),r=el('tr');head.forEach((x,i)=>{const c=el('th',x,opt.text?.includes(i)?'text':'');c.scope='col';r.append(c)});h.append(r);
+  const b=el('tbody');for(const row of rows){const tr=el('tr',null,row.on?'on':'');row.cells.forEach((x,i)=>{const c=el(i?'td':'th',x,opt.text?.includes(i)?'text':'');if(!i){c.scope='row';if(!row.on)c.style.fontWeight=400}tr.append(c)});b.append(tr)}t.append(h,b)};
+const nice=m=>{if(!(m>0))return[0,1];const p=10**Math.floor(Math.log10(m/4)),s=[1,2,2.5,5,10].map(k=>k*p).find(s=>m/s<=5)||10*p,o=[];for(let v=0;v<m+s*.999;v+=s)o.push(+v.toPrecision(12));return o};
+const svg=(n,a)=>{const e=document.createElementNS('http://www.w3.org/2000/svg',n);for(const k in a)e.setAttribute(k,a[k]);return e};
+// A line or stacked chart with a crosshair. series: name, color, ys. ref: a level across, vref: a level along.
+const chart=(id,{xs,series,stack,ref,vref,at,xname,fy,fx=tick,label})=>{const box=$(id);const W=Math.max(300,box.clientWidth),H=250,L=52,Rt=16,T=16,B=40;
+  let acc=xs.map(()=>0);const lines=series.map(s=>{if(!stack)return{...s,top:s.ys,low:null};const low=acc;acc=acc.map((v,i)=>v+s.ys[i]);return{...s,top:acc,low}});
+  const m=Math.max(...lines.flatMap(s=>s.top),ref?ref.v:0),ty=nice(m),hi=ty[ty.length-1],x0=xs[0],x1=xs[xs.length-1];
+  const X=v=>L+(v-x0)/(x1-x0||1)*(W-L-Rt),Y=v=>T+(1-v/hi)*(H-T-B),g=svg('svg',{viewBox:`0 0 ${W} ${H}`,height:H,tabindex:0,role:'img','aria-label':label});
+  for(const v of ty){g.append(svg('line',{x1:L,x2:W-Rt,y1:Y(v),y2:Y(v),stroke:'var(--line)'}));const t=svg('text',{x:L-8,y:Y(v)+4,'text-anchor':'end'});t.textContent=tick(v);g.append(t)}
+  let xt=nice(x1).filter(v=>v>=x0&&v<=x1);if(Number.isInteger(x0)&&x1<=200)xt=[...new Set([x0,...xt.map(Math.round)])];
+  xt=xt.filter((v,i)=>!i||X(v)-X(xt[0])>26);for(const v of xt){const t=svg('text',{x:X(v),y:H-B+18,'text-anchor':'middle'});t.textContent=fx(v);g.append(t)}
+  const xn=svg('text',{x:(L+W-Rt)/2,y:H-3,'text-anchor':'middle'});xn.textContent=xname;g.append(xn);
+  const path=(ys,back)=>ys.map((v,i)=>`${i||back?'L':'M'}${X(xs[back?ys.length-1-i:i]).toFixed(1)},${Y(back?ys[ys.length-1-i]:v).toFixed(1)}`).join('');
+  if(stack)for(const s of lines){g.append(svg('path',{d:path(s.top)+path(s.low,1)+'Z',fill:`var(--${s.color})`,'fill-opacity':.22}),svg('path',{d:path(s.top),fill:'none',stroke:`var(--${s.color})`,'stroke-width':2,'stroke-linejoin':'round'}))}
+  else for(const s of lines)g.append(svg('path',{d:path(s.top),fill:'none',stroke:`var(--${s.color})`,'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'}));
+  if(ref&&ref.v<=hi){g.append(svg('line',{x1:L,x2:W-Rt,y1:Y(ref.v),y2:Y(ref.v),stroke:'var(--soft)','stroke-width':1.5,'stroke-dasharray':'6 4'}));const t=svg('text',{x:L+6,y:Y(ref.v)-6});t.textContent=ref.name;g.append(t)}
+  if(vref&&vref.v>=x0&&vref.v<=x1){const right=X(vref.v)>W*.6;g.append(svg('line',{x1:X(vref.v),x2:X(vref.v),y1:T,y2:H-B,stroke:'var(--soft)','stroke-width':1.5,'stroke-dasharray':'6 4'}));const t=svg('text',{x:X(vref.v)+(right?-6:6),y:vref.low?H-B-8:T+10,'text-anchor':right?'end':'start'});t.textContent=vref.name;g.append(t)}
+  if(at&&at.x>=x0&&at.x<=x1)for(const p of at.ys)g.append(svg('circle',{cx:X(at.x),cy:Y(p.y),r:5,fill:`var(--${p.color})`,stroke:'var(--card)','stroke-width':2}));
+  const hair=svg('line',{y1:T,y2:H-B,stroke:'var(--soft)',visibility:'hidden'});g.append(hair);const tip=el('div',null,'tip');tip.hidden=true;box.replaceChildren(g,tip);let cur=-1;
+  const show=i=>{cur=i;const x=X(xs[i]);hair.setAttribute('x1',x);hair.setAttribute('x2',x);hair.setAttribute('visibility','visible');tip.replaceChildren(el('div',`${fx(xs[i])} ${xname.toLowerCase()}`,'soft'));
+    for(const s of stack?[...series].reverse():series){const d=el('div'),k=el('i');k.style.background=`var(--${s.color})`;d.append(k,el('b',fy(s.ys[i])),' '+s.name);tip.append(d)}
+    if(ref){const d=el('div');d.append(ref.name);tip.append(d)}
+    tip.hidden=false;const r=box.clientWidth/W,w=tip.offsetWidth;tip.style.left=Math.max(0,x*r+12+w>box.clientWidth?x*r-w-12:x*r+12)+'px';tip.style.top='14px'};
+  const hide=()=>{cur=-1;tip.hidden=true;hair.setAttribute('visibility','hidden')};
+  g.addEventListener('pointermove',e=>{const r=g.getBoundingClientRect(),v=x0+((e.clientX-r.left)/r.width*W-L)/(W-L-Rt)*(x1-x0);let b=0;xs.forEach((x,i)=>{if(Math.abs(x-v)<Math.abs(xs[b]-v))b=i});show(b)});
+  g.addEventListener('pointerleave',hide);g.addEventListener('blur',hide);
+  g.addEventListener('keydown',e=>{const d={ArrowRight:1,ArrowLeft:-1}[e.key];if(d){e.preventDefault();show(Math.max(0,Math.min(xs.length-1,cur<0?(d>0?0:xs.length-1):cur+d)))}else if(e.key==='Escape')hide()})};
+const plural=(n,w)=>`${n.toLocaleString('en-US')} ${w}${n===1?'':'s'}`;
+// The edge's memory: its idle connections and the requests that are running, each on a connection of its own. Over the
+// peak others wait as well, which this leaves out.
+const holding=(rate,top)=>{const t=S.tls?S.ktls:0,n=Math.min(Math.max(0,65536-S.open),Math.min(rate,top)*params().time/1000);
+  return{n,mb:S.base+(S.open*(S.kidle+t)+n*(S.kwait+t))/1024,over:rate>top}};
+const draw=()=>{
+  const wsgi=S.type==='wsgi',mine0=params(),ms=mine0.own,took=mine0.time,k=mine0.speed,hold=HOLD/k,lock=GIL[S.type]/k,mc=machine(S);if(!wsgi&&S.axis==='threads')S.axis='workers';
+  for(const k of NUM)if(document.activeElement!==$(k))$(k).value=+S[k].toPrecision(6);
+  for(const r of document.querySelectorAll('[data-for]'))r.value=S[r.dataset.for];$('tls').checked=S.tls;$('here').checked=S.here;
+  for(const b of $('type').children)b.setAttribute('aria-pressed',b.dataset.v===S.type);
+  for(const b of $('axis').children){b.setAttribute('aria-pressed',b.dataset.v===S.axis);b.hidden=b.dataset.v==='threads'&&!wsgi}
+  [...$('presets').children].forEach((b,i)=>b.setAttribute('aria-pressed',PRESETS[i][1]===S.time&&PRESETS[i][2]===S.cpu));
+  $('fthreads').hidden=!wsgi;$('fconc').hidden=wsgi;$('cpums').textContent=`${+ms.toPrecision(3)} ms of CPU, ${+(took-ms).toPrecision(3)} ms of waiting`+(Math.abs(took-S.time)>.001?', on this machine':'');
+  const times=v=>Math.abs(v-1)<.005?'as fast as':`${+v.toFixed(2)} times as fast as`,same=S.single===D.single&&S.multi===D.multi&&S.has===D.has;
+  $('mach').textContent=same?'These are estimates for the benchmark machine, a Ryzen 7 5800H with boost off. Change them to your own.':`A core here is ${times(mc.alone)} the benchmark machine\u2019s`+(mc.all<mc.alone*.99?`, or ${+mc.all.toFixed(2)} times with every core busy.`:'.');
+  const now=peak(params()),names={slots:wsgi?'Threads':'Concurrency',lock:wsgi?'The GIL':'The event loops',cores:'Cores'};
+  // The sentence.
+  const of=wsgi?` of ${plural(S.threads,'thread')}`:'',per=S.workers,room=now.used,lk=now.plain.lock/per,better=(o)=>peak(params(o)).rate>now.rate*1.05;
+  let why;
+  if(now.lent)why=(now.lent==='slots'?'The threads are the limit: all are busy, though part of that is waiting for a core. ':'The event loops are the limit: each is busy, though part of that is waiting for a core. ')+`More workers${now.lent==='slots'?' or threads':''} would help a little, until the cores run out.`;
+  else if(now.by==='cores')why=`The cores are the limit, so more workers${wsgi?' or threads':''} would add little. It needs more cores, or less CPU for each request.`;
+  else if(now.by==='lock')why=(wsgi?'The GIL is the limit: each worker runs Python in one thread at a time, so more threads would not help. ':'The event loops are the limit: each runs one request\u2019s Python at a time. ')+(better({workers:per+1})?`More workers would help, up to about ${Math.max(per+1,Math.ceil(now.plain.cores/lk))}, when the cores run out.`:'The cores are nearly full too.');
+  else{const t=Math.ceil((took+hold)/(ms+lock)),c=Math.ceil(now.plain.cores/(1000/(took+hold))/per);
+    why=wsgi?(better({threads:S.threads*2})?Math.min(t,c)>100?'The threads are the limit: nearly all of a request is waiting. More threads would help for as long as memory allows, and ASGI suits requests like these better.':`The threads are the limit: all are busy${S.cpu<50?', though mostly waiting':''}. More threads would help, up to about ${Math.max(S.threads+1,Math.min(t,c))} a worker, when ${t<=c?'the GIL becomes the limit':'the cores run out'}.`:'The threads are the limit, with the cores close behind.')
+      :'The concurrency is the limit: each worker takes no more requests at once. A higher one would help.'}
+  $('say').textContent=`${plural(S.workers,'worker')}${of} on ${plural(S.cores,'core')} could answer up to about ${num(now.rate)} requests a second. ${why}`;
+  const held=holding(S.traffic,now.rate),total=held.mb+S.shared+S.workers*S.each+S.daemon,u=now.rate>0?S.traffic/now.rate:0,tiles=[['Peak, requests a second',num(now.rate),`your traffic is ${u>9.99?'over 10 times':Math.round(u*100)+'% of'} it`],['Limited by',names[now.by],now.by==='cores'?'edge and workers together':wsgi&&now.by==='slots'?'all busy, some waiting':'in each worker'],
+    ['Cores used at the peak',`${one(now.edge+now.worker)} of ${+S.cores.toFixed(2)}`,`edge ${one(now.edge)}, workers ${one(now.worker)}`],['Memory at your traffic',mb(total),`edge ${mb(held.mb)}`]];
+  $('tiles').replaceChildren(...tiles.map(([a,b,c])=>{const d=el('div',null,'tile');d.append(el('span',a),el('b',b),el('span',c));return d}));
+  const far=[];if(S.cores>6)far.push('6 cores');if(S.workers>8)far.push('8 workers');if(wsgi&&S.threads>16)far.push('16 threads in a worker');
+  const notes=[];if(far.length)notes.push(`Muru was not measured beyond ${far.join(' or ')}, so these figures are extrapolated.`);if(!same)notes.push('The model was fitted to one machine, so figures for another are a rough guide.');
+  $('beyond').hidden=!notes.length;$('beyond').textContent=notes.join(' ');
+  // Charts 1 and 2 share what is varied.
+  const a=S.axis,top={workers:Math.min(256,Math.max(16,S.workers*2)),threads:Math.min(1000,Math.max(16,S.threads*2)),cores:Math.min(256,Math.max(16,Math.ceil(S.cores*2)))}[a],n=Math.min(top,64),xs=[...new Set(Array.from({length:n},(_,i)=>Math.round(1+i*(top-1)/(n-1))))];
+  const P=xs.map(x=>peak(params({[a]:x}))),xname={workers:'Workers',threads:'Threads in each worker',cores:'Cores'}[a];
+  // Where the cores start to be the limit, or, along the cores, where they stop being it.
+  const turn=P.findIndex((p,i)=>i>0&&(p.by==='cores')!==(P[0].by==='cores')&&(p.by==='cores')===(a!=='cores')),mark=turn>0?{v:xs[turn],low:true,name:a==='cores'?'More cores stop helping':'The cores run out'}:null;
+  $('n1').textContent=`Higher is better. `+(a==='cores'?`With ${plural(S.workers,'worker')}${of}.`:`On ${plural(S.cores,'core')}. Move the slider for cores to see where the line goes flat.`);
+  chart('p1',{xs,series:[{name:'requests a second',color:'yours',ys:P.map(p=>p.rate)}],vref:mark,at:{x:S[a],ys:[{y:now.rate,color:'yours'}]},xname,fy:num,label:`Peak requests a second by ${xname.toLowerCase()}`});
+  const say={slots:wsgi?`${plural(S.workers*S.threads,'thread')}, each held for ${few(now.lent?now.held:took+hold)} ms by a request`:`${plural(S.workers*S.conc,'request')} at once, each taking ${few(took+hold)} ms`,lock:`${plural(S.workers,wsgi?'worker':'loop')}, one request at a time in each, ${few(ms+lock)} ms of CPU`,
+    cores:`${plural(S.cores,'core')}, ${(now.edgeMs+now.workerMs).toFixed(2)} ms of CPU for a request, ${now.edgeMs.toFixed(2)} of it in the edge`};
+  table('limits',['Limit','Requests a second','Why'],['slots','lock','cores'].map(k=>({on:k===now.by,cells:[names[k]+(k===now.by?' (reached first)':''),num(now.plain[k]),say[k]]})),{text:[2]});
+  $('n2').textContent=`At this peak the edge takes ${Math.round(now.edge/(now.edge+now.worker)*100)}% of the CPU used. The less a handler does, the larger its share.`;
+  key('k2',[['Edge','edge',1],['Workers','worker',1]]);
+  chart('p2',{xs,stack:1,series:[{name:'workers',color:'worker',ys:P.map(p=>p.worker)},{name:'edge',color:'edge',ys:P.map(p=>p.edge)}],ref:a==='cores'?null:{v:S.cores,name:`${plural(S.cores,'core')} available`},xname,fy:v=>one(v)+' cores',label:`Cores used by the edge and the workers at the peak, by ${xname.toLowerCase()}`});
+  table('t2',[xname,'Peak, requests a second','Edge, cores','Workers, cores','Limited by'],xs.map((x,i)=>({on:x===S[a],cells:[x,num(P[i].rate),P[i].edge.toFixed(2),P[i].worker.toFixed(2),names[P[i].by]]})));
+  // Where one request's time goes.
+  const rate=Math.min(S.traffic,now.rate),add=adds(mine0,rate),{time:t5,cpu:c5}=add,cross=t5.out+t5.back,busy=Math.max(...Object.values(TIMES)[0].map(t=>t[0]));
+  const tp=[['Opening the connection','yours',t5.open],['Edge','edge',t5.edge],['Crossing to the worker and back','other',cross],['Worker','worker',t5.worker],['Not timed by Muru','field',t5.rest]].filter(p=>p[1]!=='yours'||p[2]>=.001);
+  const cp=[['Opening the connection','yours',c5.open],['Edge','edge',c5.edge],['Worker','worker',c5.worker]].filter(p=>p[1]!=='yours'||p[2]>=.001);
+  const all=ps=>ps.reduce((t,p)=>t+p[2],0),tsum=all(tp),csum=all(cp),wide=Math.max(tsum,csum);
+  const strip=(id,k,ps,sum)=>{$(id).replaceChildren(...ps.map(([n,c,v])=>{const s=el('span',v/wide>.1?fine(v):'',{worker:'w',field:'g'}[c]||'');s.style.cssText=`flex:${v/wide} 1 0;background:var(--${c})`;s.title=`${n}: ${fine(v)} ms`;return s}));
+    if(sum<wide*.999){const r=el('span',null,'rest');r.style.flex=`${1-sum/wide} 1 0`;$(id).append(r)}
+    $(id).setAttribute('aria-label',ps.map(([n,,v])=>`${n} ${fine(v)} ms`).join(', '));key(k,ps.map(([n,c,v])=>[`${n}, ${fine(v)} ms`,c,1]))};
+  $('n5').textContent=`For one request at ${num(rate)} a second, and lower is better. `+(took>0?`Your handler is left out: it takes ${+took.toPrecision(3)} ms, ${+ms.toPrecision(3)} of it CPU, so what is shown here is ${tsum/(took+tsum)<.01?'under 1':Math.round(tsum/(took+tsum)*100)}% of the response time. `:'')
+    +`The first request on a connection waits ${fine((OPENS+(S.tls?OPENS_TLS:0))/k)} ms more for it to open${S.tls?', TLS included':''}.`;
+  $('h5').textContent=`Time, ${fine(tsum)} ms`;$('h6').textContent=`CPU time, ${fine(csum)} ms`;strip('tbar','k5',tp,tsum);strip('cbar','k6',cp,csum);
+  const late=[];if(S.traffic>now.rate)late.push('Your traffic is over the peak, so requests wait far longer than this for a worker. The bars leave that out.');
+  else if(u>.5)late.push(`At ${Math.round(u*100)}% of the peak, requests also wait for a thread, the ${wsgi?'GIL':'event loop'} or a core. The bars leave that out.`);
+  if(rate>busy*1.01)late.push(`The times were measured at up to ${num(busy)} requests a second, and are those at that rate.`);
+  $('n6').hidden=!late.length;$('n6').textContent=late.join(' ');
+  const m3=v=>v==null?'':v>0&&v<.0005?'under 0.001':v.toFixed(3);
+  table('t5',['Part','Time, ms','CPU, ms','What it is'],[['Opening the connection',t5.open,c5.open,`TCP${S.tls?' and TLS':''}, as a client sees it, divided among ${plural(S.per,'request')}`],['Edge',t5.edge,c5.edge,'Time: choosing the route and worker, and passing the body on. CPU: all the edge does'],
+    ['Crossing to the worker',t5.out,null,'From the edge writing the request to the worker having read it'],['Worker',t5.worker,c5.worker,'Time: a thread or the loop starting it, and preparing the call. CPU: all the worker does'],['Crossing back',t5.back,null,'From the handler\u2019s response to the edge having read its head'],
+    ['Not timed by Muru',t5.rest,null,'The test client, the network, and the edge reading the request and writing the response'],['All',tsum,csum,'']].map(([n,a,b,w],i)=>({on:i===6,cells:[n,m3(a),m3(b),w]})),{text:[3]});
+  // Memory.
+  const e=holding(S.traffic,now.rate),parts=[['Edge','edge',e.mb],['Workers','worker',S.shared+S.workers*S.each],['Daemon, host and log relay','other',S.daemon]],sum=parts.reduce((t,p)=>t+p[2],0);
+  $('n3').textContent=`About ${mb(sum)} in all, ${mb(e.mb)} of it for the edge. The edge holds ${plural(S.open,'idle connection')} and ${e.n<1?'less than one request':`about ${plural(Math.round(e.n),'request')}`} in progress at a time.`;$('n4').hidden=!e.over;
+  $('mbar').replaceChildren(...parts.map(([n,c,v])=>{const s=el('span',v/sum>.12?mb(v):'',c==='worker'?'w':'');s.style.cssText=`flex:${Math.max(v,.001)} 1 0;background:var(--${c})`;s.title=`${n}: ${mb(v)}`;return s}));
+  $('mbar').setAttribute('aria-label',parts.map(([n,,v])=>`${n} ${mb(v)}`).join(', '));key('k3',parts.map(([n,c,v])=>[`${n}, ${mb(v)}`,c,1]));
+  try{const q=new URLSearchParams();for(const k in D)if(S[k]!==D[k])q.set(k,S[k]);history.replaceState(null,'',q.size?'#'+q:location.pathname+location.search)}catch{}};
+const checks=()=>{const rows=BENCH.map(([type,w,t,c,time,cpu,tls,fresh,got])=>{const p=peak({type,workers:w,slots:type==='wsgi'?t:1000,cores:c,time,cpu:time?cpu/time*100:0,tls:!!tls,perConn:fresh?1:Infinity}),off=p.rate/got-1;
+    return{off,cells:[`${type.toUpperCase()}, ${plural(w,'worker')}${type==='wsgi'?` of ${t}`:''}`,c,time?`${time} ms, ${cpu} of CPU`:'hello world',tls?fresh?'TLS, new':'TLS, kept open':fresh?'new':'kept open',num(got),num(p.rate),(off>0?'+':'')+Math.round(off*100)+'%']}});
+  const o=rows.map(r=>Math.abs(r.off)).sort((a,b)=>a-b);$('fit').textContent=`Of ${o.length} measured peaks, ${o.filter(v=>v<=.1).length} are within 10% of the model, and the typical error is ${(o[o.length>>1]*100).toFixed(0)}%. The model was fitted to many of the same results, so this shows that it describes them, not yet that it predicts others.`;
+  table('bench',['Setup','Cores','Handler','Connections','Measured','Model','Difference'],rows,{text:[2,3]})};
+PRESETS.forEach(([n,t,c])=>{const b=el('button',n);b.type='button';b.onclick=()=>{S.time=t;S.cpu=c;draw()};$('presets').append(b)});
+for(const k of NUM){$(k).addEventListener('input',e=>{if(e.target.value===''||!isFinite(+e.target.value))return;S[k]=bound(k,+e.target.value);draw()});$(k).addEventListener('change',()=>{$(k).value=+S[k].toPrecision(6)})}
+for(const r of document.querySelectorAll('[data-for]'))r.addEventListener('input',()=>{S[r.dataset.for]=+r.value;draw()});
+for(const k of['tls','here'])$(k).onchange=e=>{S[k]=e.target.checked;draw()};
+for(const g of['type','axis'])for(const b of $(g).children)b.onclick=()=>{S[g]=b.dataset.v;draw()};
+$('reset').onclick=()=>{S={...D};draw()};
+let w=0;addEventListener('resize',()=>{if(innerWidth!==w){w=innerWidth;draw()}});
+// In a page of the documentation, follow its light or dark setting and make the frame as tall as what is in it.
+// Opened from files on disk a browser keeps the two apart, and then the frame keeps its height and scrolls.
+if(parent!==window)try{const root=document.documentElement,frame=frameElement,body=parent.document.body,main=document.querySelector('main');
+  if(frame){root.classList.add('framed');
+    const theme=()=>{const t=body.dataset.theme;root.dataset.theme=t==='light'||t==='dark'?t:matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'};theme();
+    new parent.MutationObserver(theme).observe(body,{attributes:true,attributeFilter:['data-theme']});matchMedia('(prefers-color-scheme:dark)').addEventListener('change',theme);
+    new ResizeObserver(()=>{frame.style.height=Math.ceil(main.getBoundingClientRect().height)+'px'}).observe(main)}}catch{}
+draw();checks();
+}
+</script>
+</body>
+</html>

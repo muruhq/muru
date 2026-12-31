@@ -1,5 +1,6 @@
-//! When a request's first byte arrived on its connection (section 11.1,
-//! ADR 0140).
+//! What the edge takes from reading a request's head: when its first
+//! byte arrived on its connection (section 11.1, ADR 0140), and whether
+//! it is larger than the listener accepts (section 4.6).
 //!
 //! hyper hands a request over once it has parsed its head, and does not
 //! say when the head began to arrive. The connection's stream is wrapped
@@ -23,7 +24,54 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use http::header::{CONNECTION, HeaderValue};
+use http::{Request, Response, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// The bytes of a request's head as HTTP/1.x writes it: the request
+/// line, a line for each header and the empty line. What the parser drops,
+/// such as spaces around a value, is not counted.
+fn head_size<B>(request: &Request<B>) -> usize {
+    let uri = request.uri();
+    let origin = uri.scheme_str().map_or(0, |scheme| scheme.len() + 3)
+        + uri
+            .authority()
+            .map_or(0, |authority| authority.as_str().len());
+    let target = origin
+        + uri
+            .path_and_query()
+            .map_or(0, |target| target.as_str().len());
+    let headers: usize = request
+        .headers()
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + ": \r\n".len())
+        .sum();
+
+    request.method().as_str().len() + target + "  HTTP/1.1\r\n".len() + headers + "\r\n".len()
+}
+
+/// Whether a request of HTTP/1.x has a head larger than `max_header_bytes`
+/// (issue 1470).
+///
+/// hyper is given the limit too, and refuses a head that is still
+/// incomplete when that much of it has been read. It does not measure a
+/// head that one read completes, which can be larger by as much as its
+/// buffer has room for, so the edge measures every head it is handed.
+/// HTTP/2 holds its header lists to the limit itself.
+pub fn head_too_large<B>(request: &Request<B>, max_header_bytes: usize) -> bool {
+    request.version() < Version::HTTP_2 && head_size(request) > max_header_bytes
+}
+
+/// The answer to a head that is too large, the same as the parser's own:
+/// a 431 with no body, after which the connection closes.
+pub fn refuse_head<B: Default>() -> Response<B> {
+    let mut response = Response::new(B::default());
+    *response.status_mut() = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
+    response
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    response
+}
 
 /// When the bytes of a connection's next request began to arrive.
 #[derive(Debug)]
@@ -176,6 +224,41 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    /// A head is measured as it is written, whatever the form of its
+    /// target, and is refused from one byte over the limit.
+    #[test]
+    fn a_head_is_measured_as_it_is_written() {
+        for (target, host) in [
+            ("/a/path?with=query", "example.com"),
+            ("http://example.com:8080/a/path", "example.com:8080"),
+            ("*", "example.com"),
+        ] {
+            let written = format!(
+                "OPTIONS {target} HTTP/1.1\r\nhost: {host}\r\nx-one: 1\r\nx-one: 22\r\n\r\n"
+            );
+            let request = Request::builder()
+                .method("OPTIONS")
+                .uri(target)
+                .header("host", host)
+                .header("x-one", "1")
+                .header("x-one", "22")
+                .body(())
+                .unwrap();
+            assert_eq!(head_size(&request), written.len(), "{target}");
+            assert!(!head_too_large(&request, written.len()));
+            assert!(head_too_large(&request, written.len() - 1));
+        }
+
+        // HTTP/2 has no such head, and a limit of its own.
+
+        let request = Request::builder()
+            .version(Version::HTTP_2)
+            .uri("https://example.com/")
+            .body(())
+            .unwrap();
+        assert!(!head_too_large(&request, 1));
+    }
 
     /// The first read of a connection, and the first after each write,
     /// starts a request; a read that follows another does not, and a

@@ -68,6 +68,18 @@ pub enum Preload {
     False,
 }
 
+/// The event loop a worker runs ASGI and gRPC applications on (section 6.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EventLoop {
+    /// Python's own.
+    #[default]
+    Asyncio,
+    /// uvloop's, which the project's environment must have installed, or
+    /// the release fails.
+    Uvloop,
+}
+
 /// How a worker's memory is measured (section 7.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +142,7 @@ macro_rules! words {
 
 words!(Interface { Auto => "auto", Wsgi => "wsgi", Asgi => "asgi", Grpc => "grpc" });
 words!(Preload { Auto => "auto", True => "true", False => "false" });
+words!(EventLoop { Asyncio => "asyncio", Uvloop => "uvloop" });
 words!(Measure { Uss => "uss", Pss => "pss", Rss => "rss" });
 words!(FactoryPhase { Worker => "worker", Host => "host" });
 words!(Handoff { Asgi => "asgi", Wsgi => "wsgi" });
@@ -982,10 +995,21 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub concurrency: Option<usize>,
+    /// How many requests may wait for one of the group's workers at once
+    /// (section 4.18), which the edge enforces: one more is answered 503.
+    /// 0 for no limit but the application's and the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub max_queued_requests: Option<usize>,
     /// How long a thread computing in Python keeps the GIL once another
     /// waits for it, for example 2ms, as `sys.setswitchinterval` takes
     /// it (section 6.4). A value the application's own code sets holds
@@ -1660,6 +1684,11 @@ pub struct Release {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 8))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
@@ -1753,6 +1782,12 @@ pub struct Release {
     /// (section 4.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<Timeouts>,
+    /// How many requests may wait for a worker at once, in each worker
+    /// group (section 4.18), which the edge enforces: one more is answered
+    /// 503. 0 for no limit but the application's and the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 0))]
+    pub max_queued_requests: Option<usize>,
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2617,7 +2652,8 @@ pub struct Logs {
     pub timestamps: Option<bool>,
     /// Which requests the access log writes: those that match one of
     /// these request filters at least, as one name or a list. `errors`
-    /// is 4xx and 5xx responses but 404 and WebSockets that closed badly,
+    /// is 4xx and 5xx responses but 404 and 499 (the client left before
+    /// the response) and WebSockets that closed badly,
     /// `http-errors` every 4xx and 5xx response, `http-errors:5xx` those
     /// of one kind, `http-errors:404` those with one status, `slow` a
     /// request of a second or more, `slow:500ms` one of at least that
@@ -3792,6 +3828,11 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 256))]
     pub max_connections_per_client: Option<usize>,
+    /// Requests that may wait for a worker at once, every application's
+    /// together (section 4.18): one more is answered 503. 0 for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 2500))]
+    pub max_queued_requests: Option<usize>,
     /// Idle time before a keep-alive connection is closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "20s"))]
@@ -4514,6 +4555,59 @@ impl RequestCaps {
         .into_iter()
         .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
         .collect()
+    }
+}
+
+/// An application's `limits` table: the operator's caps on what it may
+/// ask for a request (section 4.6), and how many of its requests may wait
+/// for a worker (section 4.18).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppLimits {
+    /// The largest request body, for example 100MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 100MB"))]
+    pub max_body_size: Option<String>,
+    /// The longest a request may wait for a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 30s"))]
+    pub queue_timeout: Option<String>,
+    /// The longest a request may take to produce its response head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 10m"))]
+    pub request_deadline: Option<String>,
+    /// The longest a client may pause while sending a body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub body_idle_timeout: Option<String>,
+    /// The longest a worker may pause mid-response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub response_idle_timeout: Option<String>,
+    /// The largest WebSocket message a client may send, for example
+    /// 64MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 64MB"))]
+    pub websocket_max_message_size: Option<String>,
+    /// How many of the application's requests may wait for a worker at
+    /// once, those of all its worker groups together (section 4.18): one
+    /// more is answered 503. 0 for no limit but the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 0))]
+    pub max_queued_requests: Option<u64>,
+}
+
+impl AppLimits {
+    /// The caps on what the application may ask for a request.
+    pub fn caps(&self) -> RequestCaps {
+        RequestCaps {
+            max_body_size: self.max_body_size.clone(),
+            queue_timeout: self.queue_timeout.clone(),
+            request_deadline: self.request_deadline.clone(),
+            body_idle_timeout: self.body_idle_timeout.clone(),
+            response_idle_timeout: self.response_idle_timeout.clone(),
+            websocket_max_message_size: self.websocket_max_message_size.clone(),
+        }
     }
 }
 
@@ -8095,7 +8189,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
     }
 
     let timeouts = table.timeouts.as_ref();
-    let worker_keys: [(&str, bool); 29] = [
+    let worker_keys: [(&str, bool); 31] = [
         ("entrypoint", !table.entrypoint.is_empty()),
         ("interface", table.interface.is_some()),
         ("handoff", table.handoff.is_some()),
@@ -8105,7 +8199,9 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         ("processes", table.processes.is_some()),
         ("threads", table.threads.is_some()),
         ("sync_threads", table.sync_threads.is_some()),
+        ("loop", table.event_loop.is_some()),
         ("concurrency", table.concurrency.is_some()),
+        ("max_queued_requests", table.max_queued_requests.is_some()),
         ("switch_interval", table.switch_interval.is_some()),
         ("scaling", table.scaling.is_some()),
         ("preload", table.preload.is_some()),
@@ -8624,9 +8720,10 @@ pub struct App {
     /// caps on what its releases ask, in place of its virtual host's
     /// `limits` and within the daemon's `[limits]`. A route's own are
     /// used in their place. They apply to the releases that serve, with
-    /// no new release.
+    /// no new release. `max_queued_requests` is the application's own
+    /// limit and not a cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<RequestCaps>,
+    pub limits: Option<AppLimits>,
     /// Which of the application's requests the access log writes: those
     /// that match one of these request filters, in place of its virtual
     /// host's and the `[logs]` table's. A `path:` entry is compared with
@@ -8688,6 +8785,12 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the source's, else 8"))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on, for
+    /// every release, over the source's (section 6.6). It does nothing in
+    /// a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the source's, else asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once, for every
     /// release, over the source's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8919,6 +9022,7 @@ impl App {
             processes,
             threads,
             sync_threads,
+            event_loop,
             concurrency,
             switch_interval,
             max_requests,
@@ -8951,6 +9055,7 @@ impl App {
             || processes.is_some()
             || threads.is_some()
             || sync_threads.is_some()
+            || event_loop.is_some()
             || concurrency.is_some()
             || switch_interval.is_some()
             || max_requests.is_some()
@@ -8989,6 +9094,7 @@ impl App {
             processes,
             threads,
             sync_threads,
+            event_loop,
             concurrency,
             switch_interval,
             max_requests,
@@ -9021,6 +9127,7 @@ impl App {
         self.processes = processes;
         self.threads = threads;
         self.sync_threads = sync_threads;
+        self.event_loop = event_loop;
         self.concurrency = concurrency;
         self.switch_interval = switch_interval;
         self.max_requests = max_requests;
@@ -10552,6 +10659,11 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 8))]
     pub sync_threads: Option<u32>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
@@ -10628,6 +10740,11 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 256))]
     pub max_connections_per_client: Option<u64>,
+    /// Requests that may wait for a worker at once; one more is answered
+    /// 503. 0 for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 500))]
+    pub max_queued_requests: Option<u64>,
     /// Requests one connection may carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0))]
@@ -10849,6 +10966,11 @@ pub struct ToolMuru {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 8))]
     pub sync_threads: Option<usize>,
+    /// The event loop a worker runs its ASGI and gRPC applications on
+    /// (section 6.6). It does nothing in a worker that serves only WSGI.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "asyncio"))]
+    pub event_loop: Option<EventLoop>,
     /// Requests an ASGI worker's event loop takes at once (section 6.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 1000))]
@@ -10979,6 +11101,12 @@ pub struct ToolMuru {
     /// (section 4.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<Timeouts>,
+    /// How many requests may wait for a worker at once, in each worker
+    /// group (section 4.18), which the edge enforces: one more is answered
+    /// 503. 0 for no limit but the application's and the edge's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 0))]
+    pub max_queued_requests: Option<usize>,
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -13318,6 +13446,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             "[app.shop]\naccess_log = ['errors', 'slow:2s']\naccess_log_exclude = ['path:/a']\n\
              data_dir = '/srv/shop'\nmedia_dir = 'files'\nserving = 'r2'\npriority = 3\n\
              user = 'shop'\nprocesses = 4\nthreads = 2\nsync_threads = 6\nconcurrency = 50\n\
+             loop = 'uvloop'\n\
              max_requests = 1000\nmax_lifetime = '1h'\n\
              [app.shop.env]\nA = '1'\n\
              [app.shop.timeouts]\nhard_timeout = '30s'\n\

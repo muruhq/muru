@@ -39,7 +39,9 @@ precisely than the status, appears in the access log line as
 | 503 | `maintenance` | The application is in maintenance mode (`muructl maintenance on`) and nothing exempted the request; `Retry-After` is the release's `retry_after`, 60 s by default (see the [error pages guide](../howto/error-pages.md)) |
 | 503 | `read_only` | The route refuses the method while its site is read-only (see the [client classes guide](../howto/client-classes.md#method-restrictions-and-site-modes)) |
 | 503 | `no_workers` | No worker is available at all, or the worker the request was given did not answer when a connection was opened to it, with `Retry-After: 1` |
-| 503 | `queue_full` | Every worker thread was busy for longer than the queue timeout, with `Retry-After: 1` |
+| 503 | `queue_full` | Every worker was busy and [as many requests as may wait](../howto/timeouts.md#how-many-requests-may-wait) for one did already, so the request was refused at once, with `Retry-After: 1` |
+| 503 | `queue_timeout` | Every worker was busy for longer than the queue timeout, with `Retry-After: 1` |
+| 503 | `queue_too_slow` | [The workers were behind](../howto/timeouts.md#when-the-workers-are-behind): the request would not have been reached in the time it may wait and was refused at once, or was not reached in the shorter time they leave it, with `Retry-After: 1` |
 | 503 | `cold_start_timeout` | The request's group had no worker, because it was [scaled to zero](../howto/scaling.md#scale-to-zero), its host was starting or its workers were on their way, and none started within the queue timeout, with `Retry-After: 1` |
 | 503 | `upstream_starting` | Every instance of a [managed server](../howto/managed-servers.md) was starting again and too many requests were already waiting for one to answer, with `Retry-After: 1` |
 | 503 | `upstream_down` | Every instance of a [managed server](../howto/managed-servers.md) had exited and none was going to be started again, until one is restarted by hand |
@@ -49,6 +51,7 @@ precisely than the status, appears in the access log line as
 | 504 | `hard_timeout` | The request ran past the hard timeout, so its worker is being replaced; the request is answered when the worker is condemned, since it cannot finish (see the [timeouts guide](../howto/timeouts.md)) |
 | 502 | `worker_stalled` | The worker's event loop or interpreter stalled past the loop stall or GIL stall timeout, or the worker stopped reporting for that long, so it is being replaced and every request it held is answered now (see the [timeouts guide](../howto/timeouts.md)) |
 | 507 | `upload_spool_full` | Storing an [upload](../howto/uploads.md) would take its application past the route's `spool_quota`, or every application past the daemon's, or the spool's disk is full |
+| 499 | `client_gone` | The client closed its connection before the response began. No response is sent: the status is for the [access log](../howto/logging.md#clients-that-leave-before-the-response) and the metrics |
 | any | `error_override` | The application's own response had a status that `error_override` lists, and the edge replaced it with the error page; the status is the application's |
 
 The HTTP parser answers a few things itself, before a request exists: a

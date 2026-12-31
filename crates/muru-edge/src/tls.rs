@@ -171,7 +171,7 @@ impl Certificates {
                 match name.strip_prefix("*.") {
                     Some(suffix) => table.wildcards.push((format!(".{suffix}"), index)),
                     None => {
-                        table.exact.insert(name, index);
+                        table.exact.insert(name.into_owned(), index);
                     }
                 }
             }
@@ -258,7 +258,7 @@ fn choose(
 
     match server_name.map(crate::routing::normalize) {
         Some(name) => {
-            if let Some(index) = table.exact.get(&name).copied().filter(answers) {
+            if let Some(index) = table.exact.get(name.as_ref()).copied().filter(answers) {
                 return Some(index);
             }
 

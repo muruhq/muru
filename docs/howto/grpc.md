@@ -107,7 +107,7 @@ context has the grpc.aio forms, with `read`, `write`, `cancelled` and
 | The call's grpc-timeout passes | DEADLINE_EXCEEDED |
 | A unary call runs past the request deadline or the soft timeout | DEADLINE_EXCEEDED |
 | A streaming call's worker sends nothing for the idle timeout | DEADLINE_EXCEEDED |
-| No worker takes the call within the queue timeout | UNAVAILABLE |
+| No worker takes the call within the queue timeout, or [as many calls and requests as may wait](timeouts.md#how-many-requests-may-wait) for one do already | UNAVAILABLE |
 | A worker that is stopping did not start the call, and the call could not go to another: its messages came to more than 1 MiB before the worker answered, or the next worker did not start it either | UNAVAILABLE |
 | A request message is over `max_body_size` | RESOURCE_EXHAUSTED |
 

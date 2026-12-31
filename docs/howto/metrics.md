@@ -40,10 +40,10 @@ Names start with `muru_`. Where they apply, labels name the application
 
 | Metric | Kind | Labels | Holds |
 | --- | --- | --- | --- |
-| `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
+| `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, or the client left before the response began, which is `4xx` with the reason [`client_gone`](logging.md#clients-that-leave-before-the-response), and `client_class` is the request's [class](client-classes.md) |
 | `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served, in buckets from 1 ms to 300 s |
 | `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 300 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
-| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker hands it to Python: a sign of contention, not the time lost to it; in buckets from 1 µs to 10 s; absent for workers without a GIL |
+| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) as its worker first handed it to Python: a sign of contention, not the time lost to it; in buckets from 1 µs to 10 s; absent for workers without a GIL |
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in buckets from 1 µs to 10 s |
 | `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in buckets from 1 µs to 10 s; absent for WSGI |
 | `muru_request_cpu_seconds` | histogram | app, release, group | the [CPU time](#the-cpu-time-of-requests), user and system, each finished request used on its application thread until the end of its response, in buckets from 1 µs to 300 s; absent for a group none of whose requests ran on a thread |
@@ -65,7 +65,10 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_upload_spool_bytes` | gauge | app | bytes the edge holds for each application's [uploads](uploads.md) in progress |
 | `muru_handoffs_total` | counter | app, release, group, to | requests the worker [handed](handoff.md) from WSGI to ASGI (`to` is `asgi`) or from ASGI to WSGI (`wsgi`); such a request is marked `handoff` in the [access log](logging.md) |
 | `muru_auth_requests_total` | counter | result | [authentication sub-requests](auth-subrequests.md) by result: `allowed`, `cached`, `denied` or `unavailable` |
+| `muru_queue_behind` | gauge | app, release, group | 1 while the group's workers are [so far behind](timeouts.md#when-the-workers-are-behind) that a request may wait for less than its queue timeout, else 0 |
 | `muru_queue_depth` | gauge | app, release, group | requests waiting for a slot |
+| `muru_queue_limit` | gauge | app, release, group, limit | [how many may wait](timeouts.md#how-many-requests-may-wait) at once, by `limit`: `edge` for the whole edge, `app` for an application and `group` for a worker group, each with the labels that apply to it; a limit that is not set has no series |
+| `muru_queue_refused_total` | counter | app, release, group, limit | requests that were not let wait, or not for their whole queue timeout, by the `limit` that was reached: `wait` for those answered 503 `queue_too_slow`, and `group`, `app` or `edge` for those answered `queue_full` |
 | `muru_queue_waiting_seconds_total` | counter | app, release, group, side | the [time requests have waited](#how-busy-the-workers-are) for a slot, added up over the requests as it passes, by the side their mount runs on: `threads` or the event `loop`; the wait for a group [scaled to zero](scaling.md) that has not run since the edge started has no `side` |
 | `muru_request_oldest_seconds` | gauge | app, release, group, state | the age of the [oldest request](#how-busy-the-workers-are) in flight, for those `queued` for a slot and those `running`; an open WebSocket is not among them; 0 when there is none |
 | `muru_slots_busy` | gauge | app, release, group, side | requests and open WebSockets held on the workers' `threads` or their event `loop`; above `muru_slots_total` while requests [handed across](handoff.md#how-handoffs-are-counted) are over the side's bound |
@@ -140,6 +143,15 @@ after routing it to an application, for a rate limit, a method
 restriction or maintenance, carries that application's labels. One
 answered from a static directory carries none, including one a [client
 class's route](overlays.md#what-an-overlay-changes) sends to a snapshot.
+
+A request whose client left before the response is not an error, and an
+error rate made from the `5xx` class does not count it. In an overload
+that is what most requests may come to, with few or no 5xx beside them,
+so watch it as well:
+
+```
+sum(rate(muru_requests_total{reason="client_gone"}[5m])) / sum(rate(muru_requests_total[5m]))
+```
 
 A family is reported under the daemon, `muructl serve` and `muructl run`
 alike unless its row ends by saying otherwise: "under the daemon" for
@@ -294,7 +306,7 @@ the edge with the end of the response:
 
 | Metric | Holds |
 | --- | --- |
-| `muru_request_gil_wait_seconds` | the request's waits for the GIL at the points the worker hands it to Python, summed: once for WSGI, as its thread picks the request up, which is also its `gil` phase; for ASGI at the start and at each wake of its task |
+| `muru_request_gil_wait_seconds` | the request's wait for the GIL as the worker hands it to Python, which is also its `gil` phase |
 | `muru_request_gc_pause_seconds` | the time of the garbage collections that ran in the worker while the request was in flight, each of which stops every thread of the worker |
 | `muru_request_loop_held_seconds` | the time an ASGI request waited for the event loop to run its task: as it started, which is also its `loop` phase, and each time the worker woke it, with more of the request body or with room to send more of the response |
 

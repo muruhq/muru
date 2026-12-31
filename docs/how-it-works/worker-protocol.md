@@ -71,7 +71,15 @@ Nothing is buffered without bound.
 When the client goes away, an ASGI application's `receive()` returns
 `http.disconnect`. A WSGI application finds out only through its
 output: the iteration of its response stops after the next piece it
-yields.
+yields. One that is computing or waiting before it has a response goes on
+until it does, since nothing can safely stop a thread.
+
+The request keeps its place in the worker until the worker is done with
+it, because the thread or the task is as busy as it was, and another
+request sent there would only wait behind it. A request whose client
+leaves before the application has started on it is never started, whether
+it was waiting at the edge for a worker or in the worker for a thread or
+the event loop.
 
 ## WebSockets
 
@@ -108,7 +116,7 @@ request. Files sent by the edge and stored uploads skip the copy. The
 edge, a process of its own, keeps serving clients while workers are
 started, recycled and replaced, and a slow request in Python never
 stalls another client's connection.
-[Performance](../performance.md#what-muru-costs-a-request)
+[Throughput](../performance/throughput.md#what-muru-costs-a-request)
 says what the hop adds to a request and when that matters.
 
 ## How the link works
@@ -137,7 +145,12 @@ chosen before one that has one.
 A request that finds every slot of its group taken waits at the edge
 for the first slot to free on any of the group's workers, up to the
 `queue` timeout, 5 seconds by default, and is then answered 503
-`queue_full`. Requests waiting on a worker are given its slots in the
+`queue_timeout`. While the workers are [far
+behind](../howto/timeouts.md#when-the-workers-are-behind) it may wait for a
+fifth of that, and one that would not be reached in time is answered 503
+`queue_too_slow` at once. When as many wait as [may wait at
+once](../howto/timeouts.md#how-many-requests-may-wait), it is answered 503
+`queue_full` and does not wait. Requests waiting on a worker are given its slots in the
 order they arrived.
 
 Everything on the link is a frame: a 6 byte header giving its length,

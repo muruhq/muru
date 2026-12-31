@@ -199,6 +199,7 @@ The `[limits]` table: sizes and durations as the configuration writes them. Its 
 | `max_connections_per_client` | integer | `256` | Open connections per client address; 0 disables it. |
 | `max_header_bytes` | string | `"64KB"` | Largest request head, for example 64KB. |
 | `max_headers` | integer | `100` | Most headers in a request. |
+| `max_queued_requests` | integer | `2500` | Requests that may wait for a worker at once, every application's together: one more is answered 503. 0 for no limit. |
 | `max_requests_per_connection` | integer | `0` | Requests served on one connection before it is closed; 0 for no limit. |
 | `queue_timeout` | string | `"30s"` | The longest an application may ask for a request to wait for a worker. |
 | `request_deadline` | string | `"10m"` | The longest an application may ask for a request to take to produce its response head. |
@@ -313,7 +314,7 @@ The `[logs]` table of the daemon's file: how the daemon rotates the log files it
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters at least, as one name or a list. `errors` is 4xx and 5xx responses but 404 and WebSockets that closed badly, `http-errors` every 4xx and 5xx response, `http-errors:5xx` those of one kind, `http-errors:404` those with one status, `slow` a request of a second or more, `slow:500ms` one of at least that time and `path:/api` a path and what is under it; `all` (the default) and `none` stand alone. Requests not written are still counted in the metrics and shown on the dashboard. |
+| `access_log` | string or array of strings | `"all"` | Which requests the access log writes: those that match one of these request filters at least, as one name or a list. `errors` is 4xx and 5xx responses but 404 and 499 (the client left before the response) and WebSockets that closed badly, `http-errors` every 4xx and 5xx response, `http-errors:5xx` those of one kind, `http-errors:404` those with one status, `slow` a request of a second or more, `slow:500ms` one of at least that time and `path:/api` a path and what is under it; `all` (the default) and `none` stand alone. Requests not written are still counted in the metrics and shown on the dashboard. |
 | `access_log_exclude` | array of strings |  | The requests the access log leaves out: those that match one of these request filters, for example `path:/healthz`. |
 | `access_log_format` | string | `"json"` | How the access log's records are written: `json` (the default), one object a line, or `combined`, the combined log format of Apache and nginx. |
 | `access_log_query` | string | `"keep"` | What the access log's records keep of each request's query string, in the target and the internal redirects, in either format: `keep` (the default) writes it as it came, `mask` writes the values of secret parameters, such as `token` or `password`, as `***`, and `drop` writes the path alone. |

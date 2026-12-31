@@ -2022,6 +2022,7 @@ impl Admin for Service {
             file_systems,
             tunnel: state.tunnel.as_ref().map(|tunnel| tunnel.status()),
             caps: state.caps.clone(),
+            max_queued_requests: Some(muru_edge::queue::edge().limit() as u64),
             services: Vec::new(),
             budget_memory: None,
             budget_memory_from: String::new(),

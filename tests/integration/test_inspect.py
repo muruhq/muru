@@ -220,10 +220,25 @@ def test_inspect_describes_the_interpreter_modules_and_environment(daemon: Daemo
     assert any(name == "MainThread" for name in (t["name"] for t in result["threads"]))
 
 
-def test_tasks_list_an_asgi_workers_event_loop(daemon: Daemon) -> None:
+@pytest.mark.parametrize("loop", support.EVENT_LOOPS)
+def test_tasks_list_an_asgi_workers_event_loop(daemon: Daemon, loop: str) -> None:
     assert daemon.deploy(
-        "asgi", support.FIXTURES, "--entrypoint", "plain_asgi:application", "--processes", "1"
+        "asgi",
+        support.FIXTURES,
+        "--entrypoint",
+        "plain_asgi:application",
+        "--processes",
+        "1",
+        *support.loop_args(loop),
     ) == ("muru: release asgi@r1 is ready and serving")
+
+    # What runs the loop is said where a worker and its release are.
+
+    settings = json.loads(daemon.muructl("debug", "inspect", "asgi", "--json").stdout)
+    assert settings["workers"][0]["result"]["settings"]["loop"] == loop
+    assert f"event loop: {loop}" in daemon.muructl("debug", "inspect", "asgi").stdout
+    said = "a uvloop event loop of" if loop == "uvloop" else "an event loop of"
+    assert said in daemon.muructl("release", "show", "asgi@r1").stdout
     outcome: list[int] = []
 
     def slow() -> None:
@@ -250,7 +265,8 @@ def test_tasks_list_an_asgi_workers_event_loop(daemon: Daemon) -> None:
     assert json.loads(plain)["workers"][0]["result"]["lag_ms"] is not None
 
 
-def test_status_and_stacks_show_an_asgi_workers_sync_pool(daemon: Daemon) -> None:
+@pytest.mark.parametrize("loop", support.EVENT_LOOPS)
+def test_status_and_stacks_show_an_asgi_workers_sync_pool(daemon: Daemon, loop: str) -> None:
     assert daemon.deploy(
         "asgi",
         support.FIXTURES,
@@ -262,6 +278,7 @@ def test_status_and_stacks_show_an_asgi_workers_sync_pool(daemon: Daemon) -> Non
         "2",
         "--memory",
         "check_interval=1s",
+        *support.loop_args(loop),
     ) == ("muru: release asgi@r1 is ready and serving")
     outcome: list[int] = []
 

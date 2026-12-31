@@ -251,11 +251,11 @@ impl Trace {
         }
     }
 
-    /// The request's thread, or the event loop on its behalf, has just
-    /// waited `waited` for the GIL. A build without one has no GIL wait.
-    pub fn gil(&self, waited: Duration) {
+    /// A thread was there to start the request at `ready`, and then waited
+    /// `waited` for the GIL. A build without one has no GIL wait.
+    pub fn gil(&self, ready: Instant, waited: Duration) {
         if crate::signals::gil_enabled() {
-            self.add_gil(self.at().saturating_sub(waited), waited);
+            self.add_gil(ready.saturating_duration_since(self.started), waited);
         }
     }
 

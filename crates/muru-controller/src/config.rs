@@ -2355,7 +2355,7 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         for declared in &host.names {
-            let normalized = muru_edge::routing::normalize(declared);
+            let normalized = muru_edge::routing::normalize(declared).into_owned();
             let label = normalized.strip_prefix("*.").unwrap_or(&normalized);
 
             if label.is_empty() || label.contains('*') || label.contains('/') {
@@ -2396,7 +2396,7 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         if let Some(canonical) = &host.canonical {
-            let normalized = muru_edge::routing::normalize(canonical);
+            let normalized = muru_edge::routing::normalize(canonical).into_owned();
 
             if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
                 plan.errors.push(format!(
@@ -4677,7 +4677,7 @@ pub fn group_match(name: &str, group: &muru_config::Group) -> Result<GroupMatchS
     let mut host = Vec::new();
 
     for given in &matches.host {
-        let normalized = muru_edge::routing::normalize(given);
+        let normalized = muru_edge::routing::normalize(given).into_owned();
 
         if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
             return Err(format!(
@@ -5272,6 +5272,11 @@ fn resolve_settings(
         .sync_threads
         .or(table.sync_threads.map(|value| value as u32))
         .unwrap_or(DEFAULT_SYNC_THREADS);
+    let event_loop = parse_optional(&request.r#loop)
+        .map_err(|error| format!("loop: {error}"))?
+        .or(table.event_loop)
+        .unwrap_or_default();
+    let max_queued_requests = table.max_queued_requests.unwrap_or(0) as u64;
     let concurrency = request
         .concurrency
         .or(table.concurrency.map(|value| value as u32))
@@ -5385,7 +5390,11 @@ fn resolve_settings(
             sync_threads: group
                 .sync_threads
                 .map_or(sync_threads, |value| value as u32),
+            event_loop: group.event_loop.unwrap_or(event_loop),
             concurrency: group.concurrency.map_or(concurrency, |value| value as u32),
+            max_queued_requests: group
+                .max_queued_requests
+                .map_or(max_queued_requests, |value| value as u64),
             switch_interval_us,
             scaling: group_scaling,
             timeouts: group_timeouts,
@@ -5893,7 +5902,9 @@ fn resolve_settings(
         initial_processes,
         threads,
         sync_threads,
+        event_loop,
         concurrency,
+        max_queued_requests,
         preload: match request.preload.as_str() {
             "" => table.preload.unwrap_or(muru_config::Preload::Auto),
             given => given
@@ -6581,12 +6592,24 @@ fn resolve_layers(
             ),
         ),
         (
+            "loop",
+            layer(
+                !request.r#loop.is_empty(),
+                table.event_loop.is_some(),
+                declared,
+            ),
+        ),
+        (
             "concurrency",
             layer(
                 request.concurrency.is_some(),
                 table.concurrency.is_some(),
                 declared,
             ),
+        ),
+        (
+            "max_queued_requests",
+            layer(false, table.max_queued_requests.is_some(), declared),
         ),
         (
             "max_requests",
@@ -6773,6 +6796,15 @@ fn resolve_layers(
     )
 }
 
+/// How many requests may wait for a worker, as a sentence has it.
+fn describe_queued(count: u64) -> String {
+    if count == 0 {
+        "no limit".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
 /// Section 3.3: a release's settings as `deployment show --effective`
 /// shows them beside their layers, by key.
 pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
@@ -6790,7 +6822,12 @@ pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
         ("processes", spec.processes.to_string()),
         ("threads", spec.threads.to_string()),
         ("sync_threads", spec.sync_threads.to_string()),
+        ("loop", spec.event_loop.to_string()),
         ("concurrency", spec.concurrency.to_string()),
+        (
+            "max_queued_requests",
+            describe_queued(spec.max_queued_requests),
+        ),
         (
             "switch_interval",
             describe_switch_interval(spec.switch_interval_us),
@@ -7543,6 +7580,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         processes: request.processes.map(|value| value as usize),
         threads: request.threads.map(|value| value as usize),
         sync_threads: request.sync_threads.map(|value| value as usize),
+        event_loop: parse_optional(&request.r#loop)?,
         concurrency: request.concurrency.map(|value| value as usize),
         scaling: None,
         preload: parse_optional(&request.preload)?,
@@ -7574,6 +7612,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             ..muru_config::Timeouts::default()
         }),
         max_body_size: None,
+        max_queued_requests: None,
         websocket_max_message_size: None,
         memory: match memory_given {
             true => Some(muru_config::Memory {
@@ -7724,7 +7763,9 @@ fn resolve_http_spec(
         initial_processes: None,
         threads: 0,
         sync_threads: 0,
+        event_loop: muru_config::EventLoop::default(),
         concurrency: 0,
+        max_queued_requests: 0,
         preload: muru_config::Preload::Auto,
         hooks: None,
         preload_modules: Vec::new(),
@@ -8323,6 +8364,10 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
         processes: table.processes.map(|value| value as u32),
         threads: table.threads.map(|value| value as u32),
         sync_threads: table.sync_threads.map(|value| value as u32),
+        r#loop: table
+            .event_loop
+            .map(|value| value.as_str().to_owned())
+            .unwrap_or_default(),
         concurrency: table.concurrency.map(|value| value as u32),
         preload: table
             .preload
@@ -8567,7 +8612,10 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         processes: Some(spec.processes as usize),
         threads: Some(spec.threads as usize),
         sync_threads: Some(spec.sync_threads as usize),
+        event_loop: Some(spec.event_loop),
         concurrency: Some(spec.concurrency as usize),
+        max_queued_requests: (spec.max_queued_requests > 0)
+            .then_some(spec.max_queued_requests as usize),
         scaling: scaling_table(&spec.scaling),
         preload: Some(spec.preload),
         hooks: spec.hooks.clone(),
@@ -8596,7 +8644,11 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                         processes: Some(group.processes as usize),
                         threads: Some(group.threads as usize),
                         sync_threads: Some(group.sync_threads as usize),
+                        event_loop: Some(group.event_loop),
                         concurrency: Some(group.concurrency as usize),
+                        max_queued_requests: (group.max_queued_requests
+                            != spec.max_queued_requests)
+                            .then_some(group.max_queued_requests as usize),
                         scaling: scaling_table(&group.scaling),
                         timeouts: with_served(group.timeouts.table(), &group.limits),
                         memory: group.memory.as_ref().map(crate::model::MemoryPolicy::table),
@@ -8858,7 +8910,389 @@ pub fn describe(spec: &ReleaseSpec) -> String {
     )
 }
 
-/// The settings on which a declared spec differs from a recorded one.
+/// The settings two specs differ on, each as `NAME VALUE, recorded VALUE`.
+#[derive(Default)]
+struct Differences(Vec<String>);
+
+impl Differences {
+    /// Note a setting whose values differ. One whose text is the same for
+    /// both, since the text leaves out what differs, is named alone, so
+    /// that no difference goes unsaid (issue 1480).
+    fn compare<T: PartialEq + ?Sized>(
+        &mut self,
+        name: &str,
+        declared: &T,
+        recorded: &T,
+        text: impl Fn(&T) -> String,
+    ) {
+        if declared == recorded {
+            return;
+        }
+
+        let (declared, recorded) = (text(declared), text(recorded));
+
+        self.0.push(if declared == recorded {
+            name.to_owned()
+        } else {
+            format!("{name} {declared}, recorded {recorded}")
+        });
+    }
+
+    /// Note scaling that differs, each given with the count of processes.
+    /// The bounds of a fixed count are made from the count, so where that
+    /// differs, which is said of it, they are not a difference of their
+    /// own.
+    fn compare_scaling(
+        &mut self,
+        (declared, processes): (&crate::model::ScalingSpec, u32),
+        (recorded, recorded_processes): (&crate::model::ScalingSpec, u32),
+    ) {
+        let mut declared = declared.clone();
+
+        if declared.is_static() && recorded.is_static() && processes != recorded_processes {
+            declared.min_workers = recorded.min_workers;
+            declared.max_workers = recorded.max_workers;
+            declared.min_spare = recorded.min_spare;
+            declared.max_spare = recorded.max_spare;
+        }
+
+        self.compare(
+            "scaling",
+            &declared,
+            recorded,
+            crate::model::ScalingSpec::describe,
+        );
+    }
+
+    /// Note what differs in tables that have names, a release's worker
+    /// groups or its mounts: each setting of one that both have, by
+    /// `settings`, and one that only one of them has as `describe` gives
+    /// it.
+    fn compare_named<T: PartialEq>(
+        &mut self,
+        kind: &str,
+        declared: &[T],
+        recorded: &[T],
+        name: impl Fn(&T) -> &str,
+        describe: impl Fn(&T) -> String,
+        settings: impl Fn(&T, &T) -> Vec<String>,
+    ) {
+        let find = |among: &[T], wanted: &str| among.iter().position(|one| name(one) == wanted);
+
+        for one in declared {
+            match find(recorded, name(one)) {
+                Some(at) => self.0.extend(
+                    settings(one, &recorded[at])
+                        .into_iter()
+                        .map(|setting| format!("{kind} {}: {setting}", name(one))),
+                ),
+                None => self
+                    .0
+                    .push(format!("{kind} {}, recorded none", describe(one))),
+            }
+        }
+
+        for one in recorded {
+            if find(declared, name(one)).is_none() {
+                self.0.push(format!(
+                    "{kind} {} none, recorded {}",
+                    name(one),
+                    describe(one)
+                ));
+            }
+        }
+    }
+}
+
+/// The settings on which a worker group differs from the recorded one.
+/// The fields are taken apart, so that one added to a group has to be
+/// compared here.
+fn group_differences(declared: &GroupSpec, recorded: &GroupSpec) -> Vec<String> {
+    let GroupSpec {
+        name: _,
+        paths,
+        mounts,
+        client_class,
+        host,
+        method,
+        optional,
+        processes,
+        threads,
+        sync_threads,
+        event_loop,
+        concurrency,
+        max_queued_requests,
+        scaling,
+        timeouts,
+        limits,
+        memory,
+        switch_interval_us,
+        max_requests,
+        max_lifetime_ms,
+        max_surge,
+        max_unavailable,
+        initial_processes,
+    } = declared;
+    let crate::model::GroupTimeouts {
+        soft_timeout_ms,
+        hard_timeout_ms,
+        hard_drain_grace_ms,
+        loop_stall_timeout_ms,
+        gil_stall_timeout_ms,
+        start_timeout_ms,
+    } = timeouts;
+    let list = |every: &'static str| {
+        move |values: &Vec<String>| {
+            if values.is_empty() {
+                every.to_owned()
+            } else {
+                values.join(" ")
+            }
+        }
+    };
+    let own_ms = |ms: &Option<u64>| ms.map_or_else(releases_own, |ms| describe_ms(Some(ms)));
+    let mut found = Differences::default();
+
+    found.compare("paths", paths, &recorded.paths, list("every path"));
+    found.compare("mounts", mounts, &recorded.mounts, list("every mount"));
+    found.compare(
+        "client_class",
+        client_class,
+        &recorded.client_class,
+        list("every class"),
+    );
+    found.compare("host", host, &recorded.host, list("every host"));
+    found.compare("method", method, &recorded.method, list("every method"));
+    found.compare("optional", optional, &recorded.optional, bool::to_string);
+    found.compare("processes", processes, &recorded.processes, u32::to_string);
+    found.compare("threads", threads, &recorded.threads, u32::to_string);
+    found.compare(
+        "sync_threads",
+        sync_threads,
+        &recorded.sync_threads,
+        u32::to_string,
+    );
+    found.compare(
+        "loop",
+        event_loop,
+        &recorded.event_loop,
+        muru_config::EventLoop::to_string,
+    );
+    found.compare(
+        "concurrency",
+        concurrency,
+        &recorded.concurrency,
+        u32::to_string,
+    );
+    found.compare(
+        "max_queued_requests",
+        max_queued_requests,
+        &recorded.max_queued_requests,
+        |count| describe_queued(*count),
+    );
+    found.compare_scaling(
+        (scaling, *processes),
+        (&recorded.scaling, recorded.processes),
+    );
+
+    for (name, declared, recorded) in [
+        (
+            "soft_timeout",
+            soft_timeout_ms,
+            &recorded.timeouts.soft_timeout_ms,
+        ),
+        (
+            "hard_timeout",
+            hard_timeout_ms,
+            &recorded.timeouts.hard_timeout_ms,
+        ),
+        (
+            "hard_drain_grace",
+            hard_drain_grace_ms,
+            &recorded.timeouts.hard_drain_grace_ms,
+        ),
+        (
+            "loop_stall_timeout",
+            loop_stall_timeout_ms,
+            &recorded.timeouts.loop_stall_timeout_ms,
+        ),
+        (
+            "gil_stall_timeout",
+            gil_stall_timeout_ms,
+            &recorded.timeouts.gil_stall_timeout_ms,
+        ),
+        (
+            "start_timeout",
+            start_timeout_ms,
+            &recorded.timeouts.start_timeout_ms,
+        ),
+        ("max_lifetime", max_lifetime_ms, &recorded.max_lifetime_ms),
+    ] {
+        found.compare(name, declared, recorded, own_ms);
+    }
+
+    found.compare("limits", limits, &recorded.limits, |limits| {
+        if limits.is_empty() {
+            releases_own()
+        } else {
+            limits.describe()
+        }
+    });
+    found.compare("memory", memory, &recorded.memory, |memory| {
+        memory.as_ref().map_or_else(releases_own, describe_memory)
+    });
+    found.compare(
+        "switch_interval",
+        switch_interval_us,
+        &recorded.switch_interval_us,
+        |us| us.map_or_else(releases_own, |us| describe_switch_interval(Some(us))),
+    );
+    found.compare(
+        "max_requests",
+        max_requests,
+        &recorded.max_requests,
+        own_count,
+    );
+    found.compare("max_surge", max_surge, &recorded.max_surge, own_count);
+    found.compare(
+        "max_unavailable",
+        max_unavailable,
+        &recorded.max_unavailable,
+        own_count,
+    );
+    found.compare(
+        "initial_processes",
+        initial_processes,
+        &recorded.initial_processes,
+        |count| count.map_or_else(|| "not set".to_owned(), |count| count.to_string()),
+    );
+    found.0
+}
+
+/// What a group has where it sets nothing of its own.
+fn releases_own() -> String {
+    "the release's".to_owned()
+}
+
+/// A count of a group's own, or whose it is.
+fn own_count<T: ToString>(count: &Option<T>) -> String {
+    count.as_ref().map_or_else(releases_own, T::to_string)
+}
+
+/// The settings on which a mount differs from the recorded one, its
+/// fields taken apart as a group's are.
+fn mount_settings_differences(declared: &MountSpec, recorded: &MountSpec) -> Vec<String> {
+    let MountSpec {
+        name: _,
+        path,
+        entrypoint,
+        interface,
+        internal,
+        accept_redirects_from,
+        accel_redirect,
+        cgi_local_redirect,
+        concurrency,
+        max_connections,
+        sendfile_roots,
+        sendfile_header,
+        threads,
+        handoff,
+    } = declared;
+    let list = |values: &Vec<String>| {
+        if values.is_empty() {
+            "none".to_owned()
+        } else {
+            values.join(" ")
+        }
+    };
+    let count = |count: &Option<u32>| {
+        count.map_or_else(|| "the default".to_owned(), |count| count.to_string())
+    };
+    let mut found = Differences::default();
+
+    found.compare("path", path, &recorded.path, String::clone);
+    found.compare(
+        "entrypoint",
+        entrypoint,
+        &recorded.entrypoint,
+        String::clone,
+    );
+    found.compare("interface", interface, &recorded.interface, |interface| {
+        interface.to_string()
+    });
+    found.compare("internal", internal, &recorded.internal, bool::to_string);
+    found.compare(
+        "accept_redirects_from",
+        accept_redirects_from,
+        &recorded.accept_redirects_from,
+        list,
+    );
+    found.compare(
+        "accel_redirect",
+        accel_redirect,
+        &recorded.accel_redirect,
+        bool::to_string,
+    );
+    found.compare(
+        "cgi_local_redirect",
+        cgi_local_redirect,
+        &recorded.cgi_local_redirect,
+        bool::to_string,
+    );
+    found.compare("concurrency", concurrency, &recorded.concurrency, count);
+    found.compare(
+        "max_connections",
+        max_connections,
+        &recorded.max_connections,
+        count,
+    );
+    found.compare(
+        "sendfile_roots",
+        sendfile_roots,
+        &recorded.sendfile_roots,
+        list,
+    );
+    found.compare(
+        "sendfile_header",
+        sendfile_header,
+        &recorded.sendfile_header,
+        |header| header.clone().unwrap_or_else(|| "none".to_owned()),
+    );
+    found.compare("threads", threads, &recorded.threads, |threads| {
+        threads.map_or_else(
+            || "the shared pool".to_owned(),
+            |threads| threads.describe(),
+        )
+    });
+    found.compare("handoff", handoff, &recorded.handoff, |handoff| {
+        handoff.map_or_else(|| "none".to_owned(), |handoff| handoff.to_string())
+    });
+    found.0
+}
+
+/// The fields two specs that are not equal differ in, by the names they
+/// are stored under: what is said when nothing else names the difference
+/// (issue 1480). What a release records of its making is no setting, and
+/// the build and bytecode settings are compared one by one.
+fn differing_fields(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
+    let fields = |spec: &ReleaseSpec| match serde_json::to_value(spec) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => serde_json::Map::new(),
+    };
+    let (declared, recorded) = (fields(declared), fields(recorded));
+    let names: std::collections::BTreeSet<&String> =
+        declared.keys().chain(recorded.keys()).collect();
+
+    names
+        .into_iter()
+        .filter(|name| !["layers", "interpreter", "build", "bytecode"].contains(&name.as_str()))
+        .filter(|name| declared.get(*name) != recorded.get(*name))
+        .cloned()
+        .collect()
+}
+
+/// The settings on which a declared spec differs from a recorded one,
+/// never none for two that are not equal.
 fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
     let mut found = Vec::new();
     let mut compare = |name: &str, declared: String, recorded: String| {
@@ -8913,9 +9347,19 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         recorded.sync_threads.to_string(),
     );
     compare(
+        "loop",
+        declared.event_loop.to_string(),
+        recorded.event_loop.to_string(),
+    );
+    compare(
         "concurrency",
         declared.concurrency.to_string(),
         recorded.concurrency.to_string(),
+    );
+    compare(
+        "max_queued_requests",
+        describe_queued(declared.max_queued_requests),
+        describe_queued(recorded.max_queued_requests),
     );
     compare(
         "preload",
@@ -8988,16 +9432,6 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
             .factory
             .map(|phase| phase.to_string())
             .unwrap_or_default(),
-    );
-    compare(
-        "groups",
-        describe_groups(&declared.groups),
-        describe_groups(&recorded.groups),
-    );
-    compare(
-        "mounts",
-        describe_mounts(&declared.mounts),
-        describe_mounts(&recorded.mounts),
     );
     compare(
         "static",
@@ -9157,11 +9591,6 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         describe_env(&recorded.env),
     );
     compare(
-        "scaling",
-        declared.scaling.describe(),
-        recorded.scaling.describe(),
-    );
-    compare(
         "error_pages",
         describe_error_pages(&declared.error_pages),
         describe_error_pages(&recorded.error_pages),
@@ -9211,7 +9640,55 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         recorded.bytecode.mode.as_str().to_owned(),
     );
 
-    found
+    let mut found = Differences(found);
+
+    found.compare_named(
+        "group",
+        &declared.groups,
+        &recorded.groups,
+        |group| &group.name,
+        describe_group,
+        group_differences,
+    );
+    found.compare_named(
+        "mount",
+        &declared.mounts,
+        &recorded.mounts,
+        |mount| &mount.name,
+        describe_mount,
+        mount_settings_differences,
+    );
+    found.compare_scaling(
+        (&declared.scaling, declared.processes),
+        (&recorded.scaling, recorded.processes),
+    );
+
+    // Tables too long to give, which are named (issue 1480).
+
+    found.compare(
+        "client_classes",
+        &declared.client_classes,
+        &recorded.client_classes,
+        |_| String::new(),
+    );
+    found.compare(
+        "request_filters",
+        &declared.request_filters,
+        &recorded.request_filters,
+        |_| String::new(),
+    );
+    found.compare("logging", &declared.logging, &recorded.logging, |_| {
+        String::new()
+    });
+    found.compare("secrets", &declared.secrets, &recorded.secrets, |_| {
+        String::new()
+    });
+
+    if found.0.is_empty() && declared != recorded {
+        found.0 = differing_fields(declared, recorded);
+    }
+
+    found.0
 }
 
 /// Error pages as one phrase: each key and what it is.
@@ -9340,78 +9817,72 @@ fn describe_switch_interval(us: Option<u64>) -> String {
     )
 }
 
-/// Groups as one phrase, for the report.
-fn describe_groups(groups: &[GroupSpec]) -> String {
-    if groups.is_empty() {
-        return "none".to_owned();
+/// A group as one phrase, for the report.
+fn describe_group(group: &GroupSpec) -> String {
+    let mut on = match (group.paths.is_empty(), group.client_class.is_empty()) {
+        (true, true) => "every path".to_owned(),
+        (_, true) => group.paths.join(" "),
+        (true, false) => format!("every path for {}", group.client_class.join(" ")),
+        (false, false) => {
+            format!(
+                "{} for {}",
+                group.paths.join(" "),
+                group.client_class.join(" ")
+            )
+        }
+    };
+
+    if !group.host.is_empty() {
+        on.push_str(&format!(" host {}", group.host.join(" ")));
     }
 
-    groups
-        .iter()
-        .map(|group| {
-            let mut on = match (group.paths.is_empty(), group.client_class.is_empty()) {
-                (true, true) => "every path".to_owned(),
-                (_, true) => group.paths.join(" "),
-                (true, false) => format!("every path for {}", group.client_class.join(" ")),
-                (false, false) => {
-                    format!(
-                        "{} for {}",
-                        group.paths.join(" "),
-                        group.client_class.join(" ")
-                    )
-                }
-            };
+    if !group.method.is_empty() {
+        on.push_str(&format!(" method {}", group.method.join(" ")));
+    }
 
-            if !group.host.is_empty() {
-                on.push_str(&format!(" host {}", group.host.join(" ")));
-            }
+    if !group.mounts.is_empty() {
+        on.push_str(&format!(" mounts {}", group.mounts.join(" ")));
+    }
 
-            if !group.method.is_empty() {
-                on.push_str(&format!(" method {}", group.method.join(" ")));
-            }
+    let own = [
+        ("soft_timeout", group.timeouts.soft_timeout_ms),
+        ("hard_timeout", group.timeouts.hard_timeout_ms),
+        ("hard_drain_grace", group.timeouts.hard_drain_grace_ms),
+        ("loop_stall_timeout", group.timeouts.loop_stall_timeout_ms),
+        ("gil_stall_timeout", group.timeouts.gil_stall_timeout_ms),
+        ("start_timeout", group.timeouts.start_timeout_ms),
+    ]
+    .into_iter()
+    .filter_map(|(name, ms)| ms.map(|ms| format!("{name} {}", describe_ms(Some(ms)))))
+    .chain((!group.limits.is_empty()).then(|| group.limits.describe()))
+    .collect::<Vec<_>>();
 
-            if !group.mounts.is_empty() {
-                on.push_str(&format!(" mounts {}", group.mounts.join(" ")));
-            }
-
-            let own = [
-                ("soft_timeout", group.timeouts.soft_timeout_ms),
-                ("hard_timeout", group.timeouts.hard_timeout_ms),
-                ("hard_drain_grace", group.timeouts.hard_drain_grace_ms),
-                ("loop_stall_timeout", group.timeouts.loop_stall_timeout_ms),
-                ("gil_stall_timeout", group.timeouts.gil_stall_timeout_ms),
-                ("start_timeout", group.timeouts.start_timeout_ms),
-            ]
-            .into_iter()
-            .filter_map(|(name, ms)| ms.map(|ms| format!("{name} {}", describe_ms(Some(ms)))))
-            .chain((!group.limits.is_empty()).then(|| group.limits.describe()))
-            .collect::<Vec<_>>();
-
-            format!(
-                "{} {}x{} on {on}{}{}{}{}",
-                group.name,
-                group.processes,
-                group.threads,
-                if group.optional { " optional" } else { "" },
-                if group.scaling.is_static() {
-                    String::new()
-                } else {
-                    format!(" scaling {}", group.scaling.describe())
-                },
-                if own.is_empty() {
-                    String::new()
-                } else {
-                    format!(" timeouts {}", own.join(", "))
-                },
-                group
-                    .memory
-                    .as_ref()
-                    .map(|memory| format!(" memory {}", describe_memory(memory)))
-                    .unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+    format!(
+        "{} {}x{} on {on}{}{}{}{}{}",
+        group.name,
+        group.processes,
+        group.threads,
+        match group.event_loop {
+            muru_config::EventLoop::Asyncio => String::new(),
+            other => format!(" loop {other}"),
+        },
+        if group.optional { " optional" } else { "" },
+        if group.scaling.is_static() {
+            String::new()
+        } else {
+            format!(" scaling {}", group.scaling.describe())
+        },
+        if own.is_empty() {
+            String::new()
+        } else {
+            format!(" timeouts {}", own.join(", "))
+        },
+        group
+            .memory
+            .as_ref()
+            .map(|memory| format!(" memory {}", describe_memory(memory)))
+            .unwrap_or_default()
+    )
 }
 
 /// The release's own directories as one phrase, for the report.
@@ -9427,60 +9898,50 @@ fn describe_static(entries: &[StaticSpec]) -> String {
         .join("; ")
 }
 
-/// Mounts as one phrase, for the report.
-fn describe_mounts(mounts: &[MountSpec]) -> String {
-    if mounts.is_empty() {
-        return "none".to_owned();
+/// A mount as one phrase, for the report.
+fn describe_mount(mount: &MountSpec) -> String {
+    let mut flags = Vec::new();
+
+    if mount.internal {
+        flags.push("internal".to_owned());
     }
 
-    mounts
-        .iter()
-        .map(|mount| {
-            let mut flags = Vec::new();
+    if !mount.accept_redirects_from.is_empty() {
+        flags.push(format!(
+            "redirects from {}",
+            mount.accept_redirects_from.join(", ")
+        ));
+    }
 
-            if mount.internal {
-                flags.push("internal".to_owned());
-            }
+    if mount.accel_redirect {
+        flags.push("accel_redirect".to_owned());
+    }
 
-            if !mount.accept_redirects_from.is_empty() {
-                flags.push(format!(
-                    "redirects from {}",
-                    mount.accept_redirects_from.join(", ")
-                ));
-            }
+    if mount.cgi_local_redirect {
+        flags.push("cgi_local_redirect".to_owned());
+    }
 
-            if mount.accel_redirect {
-                flags.push("accel_redirect".to_owned());
-            }
+    if !mount.sendfile_roots.is_empty() {
+        flags.push(format!("sendfile from {}", mount.sendfile_roots.join(", ")));
+    }
 
-            if mount.cgi_local_redirect {
-                flags.push("cgi_local_redirect".to_owned());
-            }
+    if let Some(threads) = mount.threads {
+        flags.push(format!("threads {}", threads.describe()));
+    }
 
-            if !mount.sendfile_roots.is_empty() {
-                flags.push(format!("sendfile from {}", mount.sendfile_roots.join(", ")));
-            }
+    if let Some(handoff) = mount.handoff {
+        flags.push(format!("handoff {handoff}"));
+    }
 
-            if let Some(threads) = mount.threads {
-                flags.push(format!("threads {}", threads.describe()));
-            }
-
-            if let Some(handoff) = mount.handoff {
-                flags.push(format!("handoff {handoff}"));
-            }
-
-            let flags = if flags.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", flags.join(", "))
-            };
-            format!(
-                "{} {} at {}{flags}",
-                mount.name, mount.entrypoint, mount.path
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+    let flags = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", flags.join(", "))
+    };
+    format!(
+        "{} {} at {}{flags}",
+        mount.name, mount.entrypoint, mount.path
+    )
 }
 
 /// Generated ids in numeric order (r2 before r10), then any other id.
@@ -9497,6 +9958,301 @@ pub(crate) fn release_order(id: &str) -> (u8, u64, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two specs that differ in one place, as their stored form has it:
+    /// `at` in the first of `table`, or in the spec itself.
+    fn changed(
+        spec: &ReleaseSpec,
+        table: Option<&str>,
+        at: &str,
+        value: serde_json::Value,
+    ) -> ReleaseSpec {
+        let mut stored = serde_json::to_value(spec).unwrap();
+
+        match table {
+            Some(table) => stored[table][0][at] = value,
+            None => stored[at] = value,
+        }
+
+        let changed = serde_json::from_value(stored).unwrap();
+        assert_ne!(&changed, spec, "{at} is not changed");
+        changed
+    }
+
+    /// Issue 1480: whichever setting of a worker group, a mount or the
+    /// release itself differs, the refusal names it and only it.
+    #[test]
+    fn a_refused_release_names_each_setting_that_differs() {
+        let mut spec = crate::store::tests::spec();
+        spec.groups = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "hot", "paths": ["/hot"], "processes": 1, "threads": 5,
+                "sync_threads": 4, "concurrency": 100,
+            }))
+            .unwrap(),
+        ];
+        spec.mounts = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "api", "path": "/api", "entrypoint": "api:app", "interface": "wsgi",
+            }))
+            .unwrap(),
+        ];
+        assert_eq!(differences(&spec, &spec), Vec::<String>::new());
+
+        let scaling = |key: &str, value: serde_json::Value| {
+            let mut scaling = serde_json::to_value(&spec.groups[0].scaling).unwrap();
+            scaling[key] = value;
+            scaling
+        };
+        let memory = serde_json::json!({"hard_limit": 1 << 30});
+
+        for (at, value, said) in [
+            (
+                "paths",
+                serde_json::json!(["/a", "/b"]),
+                "paths /a /b, recorded /hot",
+            ),
+            (
+                "mounts",
+                serde_json::json!(["api"]),
+                "mounts api, recorded every mount",
+            ),
+            (
+                "client_class",
+                serde_json::json!(["bots"]),
+                "client_class bots, recorded every class",
+            ),
+            (
+                "host",
+                serde_json::json!(["a.example"]),
+                "host a.example, recorded every host",
+            ),
+            (
+                "method",
+                serde_json::json!(["POST"]),
+                "method POST, recorded every method",
+            ),
+            (
+                "optional",
+                serde_json::json!(true),
+                "optional true, recorded false",
+            ),
+            ("processes", serde_json::json!(2), "processes 2, recorded 1"),
+            ("threads", serde_json::json!(6), "threads 6, recorded 5"),
+            (
+                "sync_threads",
+                serde_json::json!(5),
+                "sync_threads 5, recorded 4",
+            ),
+            (
+                "event_loop",
+                serde_json::json!("uvloop"),
+                "loop uvloop, recorded asyncio",
+            ),
+            (
+                "concurrency",
+                serde_json::json!(200),
+                "concurrency 200, recorded 100",
+            ),
+            (
+                "scaling",
+                scaling("scale_in_window_ms", serde_json::json!(1234)),
+                "scaling",
+            ),
+            (
+                "timeouts",
+                serde_json::json!({"soft_timeout_ms": 5000}),
+                "soft_timeout 5s, recorded the release's",
+            ),
+            (
+                "timeouts",
+                serde_json::json!({"hard_timeout_ms": 5000}),
+                "hard_timeout 5s, recorded the release's",
+            ),
+            (
+                "timeouts",
+                serde_json::json!({"hard_drain_grace_ms": 5000}),
+                "hard_drain_grace 5s, recorded the release's",
+            ),
+            (
+                "timeouts",
+                serde_json::json!({"loop_stall_timeout_ms": 5000}),
+                "loop_stall_timeout 5s, recorded the release's",
+            ),
+            (
+                "timeouts",
+                serde_json::json!({"gil_stall_timeout_ms": 5000}),
+                "gil_stall_timeout 5s, recorded the release's",
+            ),
+            (
+                "timeouts",
+                serde_json::json!({"start_timeout_ms": 5000}),
+                "start_timeout 5s, recorded the release's",
+            ),
+            (
+                "limits",
+                serde_json::json!({"queue_timeout_ms": 5000}),
+                "limits queue_timeout 5s, recorded the release's",
+            ),
+            (
+                "memory",
+                memory,
+                "memory uss soft off for 120s (reclaim first true), hard 1GB, every 5s, \
+                 recorded the release's",
+            ),
+            (
+                "switch_interval_us",
+                serde_json::json!(500),
+                "switch_interval 0.5ms, recorded the release's",
+            ),
+            (
+                "max_requests",
+                serde_json::json!(9),
+                "max_requests 9, recorded the release's",
+            ),
+            (
+                "max_lifetime_ms",
+                serde_json::json!(5000),
+                "max_lifetime 5s, recorded the release's",
+            ),
+            (
+                "max_surge",
+                serde_json::json!(2),
+                "max_surge 2, recorded the release's",
+            ),
+            (
+                "max_unavailable",
+                serde_json::json!(1),
+                "max_unavailable 1, recorded the release's",
+            ),
+            (
+                "initial_processes",
+                serde_json::json!(1),
+                "initial_processes 1, recorded not set",
+            ),
+        ] {
+            let declared = changed(&spec, Some("groups"), at, value);
+            assert_eq!(
+                differences(&declared, &spec),
+                [format!("group hot: {said}")]
+            );
+        }
+
+        for (at, value, said) in [
+            ("path", serde_json::json!("/v2"), "path /v2, recorded /api"),
+            (
+                "entrypoint",
+                serde_json::json!("api:new"),
+                "entrypoint api:new, recorded api:app",
+            ),
+            (
+                "interface",
+                serde_json::json!("asgi"),
+                "interface asgi, recorded wsgi",
+            ),
+            (
+                "internal",
+                serde_json::json!(true),
+                "internal true, recorded false",
+            ),
+            (
+                "accept_redirects_from",
+                serde_json::json!(["web"]),
+                "accept_redirects_from web, recorded none",
+            ),
+            (
+                "accel_redirect",
+                serde_json::json!(true),
+                "accel_redirect true, recorded false",
+            ),
+            (
+                "cgi_local_redirect",
+                serde_json::json!(true),
+                "cgi_local_redirect true, recorded false",
+            ),
+            (
+                "concurrency",
+                serde_json::json!(7),
+                "concurrency 7, recorded the default",
+            ),
+            (
+                "max_connections",
+                serde_json::json!(7),
+                "max_connections 7, recorded the default",
+            ),
+            (
+                "sendfile_roots",
+                serde_json::json!(["/srv"]),
+                "sendfile_roots /srv, recorded none",
+            ),
+            (
+                "sendfile_header",
+                serde_json::json!("X-Sendfile"),
+                "sendfile_header X-Sendfile, recorded none",
+            ),
+            (
+                "threads",
+                serde_json::json!(4),
+                "threads 4, recorded the shared pool",
+            ),
+            (
+                "handoff",
+                serde_json::json!("asgi"),
+                "handoff asgi, recorded none",
+            ),
+        ] {
+            let declared = changed(&spec, Some("mounts"), at, value);
+            assert_eq!(
+                differences(&declared, &spec),
+                [format!("mount api: {said}")]
+            );
+        }
+
+        // Those of the release that no phrase gives are named.
+
+        for (at, value) in [
+            (
+                "scaling",
+                scaling("reap_interval_ms", serde_json::json!(1234)),
+            ),
+            ("logging", serde_json::json!({"level": "DEBUG"})),
+            ("stored", serde_json::json!("sha256:1234")),
+            ("initial_processes", serde_json::json!(1)),
+        ] {
+            let declared = changed(&spec, None, at, value);
+            assert_eq!(differences(&declared, &spec), [at]);
+        }
+
+        // The bounds of a fixed count follow it, and are not said twice.
+
+        let mut declared = spec.clone();
+        declared.groups[0].processes = 3;
+        declared.groups[0].scaling.max_workers = 3;
+        assert_eq!(
+            differences(&declared, &spec),
+            ["group hot: processes 3, recorded 1"]
+        );
+
+        // A group or a mount that only one of them has is given whole.
+
+        let mut without = spec.clone();
+        without.groups.clear();
+        without.mounts.clear();
+        assert_eq!(
+            differences(&spec, &without),
+            [
+                "group hot 1x5 on /hot, recorded none",
+                "mount api api:app at /api, recorded none"
+            ]
+        );
+        assert_eq!(
+            differences(&without, &spec),
+            [
+                "group hot none, recorded hot 1x5 on /hot",
+                "mount api none, recorded api api:app at /api"
+            ]
+        );
+    }
 
     #[test]
     fn a_static_routes_plan_line_names_its_directory_and_fallback() {

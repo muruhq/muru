@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::{
     CONNECTION, CONTENT_LENGTH, EXPECT, HOST, HeaderMap, HeaderName, HeaderValue, SERVER,
 };
@@ -54,6 +54,7 @@ pub mod panels;
 pub mod paths;
 pub mod preview;
 pub mod proxy;
+pub mod queue;
 pub mod ratelimit;
 pub mod reading;
 pub mod recorder;
@@ -108,6 +109,9 @@ pub struct Config {
     /// What the release asks for a request of its own (section 4.6):
     /// its table's `max_body_size` and request timeouts.
     pub asked: RequestLimits,
+    /// How many requests may wait for a worker of the default group at
+    /// once (issue 1509); 0 for no limit but the edge's.
+    pub max_queued_requests: usize,
     /// The default mount honors X-Accel-Redirect (section 4.10).
     pub accel_redirect: bool,
     /// The default mount treats a 200 with a local Location and no body
@@ -306,8 +310,11 @@ pub struct Limits {
     pub max_headers: usize,
     /// How long a client may take to send a complete request head.
     pub header_read_timeout: Duration,
-    /// How long a request may wait for a worker, else 503 queue_full.
+    /// How long a request may wait for a worker, else 503 queue_timeout.
     pub queue_timeout: Duration,
+    /// How many requests may wait for a worker at once, else 503
+    /// queue_full (issue 1509); 0 for no limit.
+    pub max_queued_requests: usize,
     /// How long a request may take to produce its response head, else 504.
     pub request_deadline: Duration,
     /// How long a client may pause while sending a streamed body before the
@@ -358,6 +365,7 @@ impl Default for Limits {
             max_headers: 100,
             header_read_timeout: Duration::from_secs(30),
             queue_timeout: defaults.queue_timeout,
+            max_queued_requests: queue::MAX_QUEUED_REQUESTS,
             request_deadline: defaults.request_deadline,
             body_idle_timeout: defaults.body_idle_timeout,
             response_idle_timeout: defaults.response_idle_timeout,
@@ -452,6 +460,7 @@ impl Limits {
             keep_alive_timeout: millis(message.keep_alive_timeout_ms),
             keep_alive_timeout_proxy: millis(message.keep_alive_timeout_proxy_ms),
             max_requests_per_connection: message.max_requests_per_connection,
+            max_queued_requests: usize::try_from(message.max_queued_requests).unwrap_or(usize::MAX),
             http2_max_concurrent_streams: message.http2_max_concurrent_streams,
             spool_quota: message.spool_quota,
             ..defaults
@@ -483,6 +492,7 @@ impl Limits {
             keep_alive_timeout_ms: millis(self.keep_alive_timeout),
             keep_alive_timeout_proxy_ms: millis(self.keep_alive_timeout_proxy),
             max_requests_per_connection: self.max_requests_per_connection,
+            max_queued_requests: self.max_queued_requests as u64,
             http2_max_concurrent_streams: self.http2_max_concurrent_streams,
             spool_quota: self.spool_quota,
             websocket_max_message_size: self.caps.websocket_max_message_size,
@@ -1053,8 +1063,9 @@ impl LimitsControl {
     }
 
     /// Put new limits in force: connections accepted from now on take
-    /// them, the listeners' connection limits and the spool's quota
-    /// change at once, and connections already open keep what they had.
+    /// them, the listeners' connection limits, the limit on the requests
+    /// that wait for a worker and the spool's quota change at once, and
+    /// connections already open keep what they had.
     ///
     /// A listener named in `listeners` has its own laid over the node's
     /// (section 4.18); the others have the node's.
@@ -1087,6 +1098,7 @@ impl LimitsControl {
             spool.set_quota((limits.spool_quota > 0).then_some(limits.spool_quota));
         }
 
+        queue::edge().set_limit(limits.max_queued_requests);
         *shared.limits.write().expect("limits poisoned") = Arc::new(limits);
     }
 }
@@ -1124,6 +1136,7 @@ impl Drainer {
 
         while Arc::strong_count(&self.shared.connections) > 1 {
             if tokio::time::Instant::now() >= deadline {
+                self.shared.access_log.cutting();
                 return false;
             }
 
@@ -1322,6 +1335,8 @@ impl Edge {
             });
         }
 
+        queue::edge().set_limit(config.limits.max_queued_requests);
+
         let pools = Arc::new(Pools {
             current: RwLock::new(Arc::new(
                 routing::Routing::single(
@@ -1342,6 +1357,7 @@ impl Edge {
                     .with_grpc_web(&config.grpc_web_origins)
                     .with_static_dirs(config.static_dirs.clone())
                     .with_limits(config.asked)
+                    .with_queue_limits(config.max_queued_requests, 0)
                     .with_requests(&config.requests)
                     .map_err(anyhow::Error::msg)?
                     .with_rewrite(&config.rewrite)
@@ -2223,6 +2239,13 @@ async fn serve<I>(
         // streaming response and every idle keep-alive connection.
 
         Box::pin(async move {
+            // Section 4.6: answered as the parser answers one it refuses,
+            // before the request is anything to route or to record.
+
+            if reading::head_too_large(&request, limits.max_header_bytes) {
+                return Ok::<_, Infallible>(reading::refuse_head());
+            }
+
             // Section 11.7: the request's place on its connection, and in
             // a development run that keeps records, its headers as they
             // arrived, masked.
@@ -2705,7 +2728,11 @@ async fn serve<I>(
 
                     match outcome.verdict {
                         ratelimit::Verdict::Allow => {}
-                        ratelimit::Verdict::Delay(wait) => tokio::time::sleep(wait).await,
+                        ratelimit::Verdict::Delay(wait) => {
+                            let pending = link::Pending::new(&context, &parts);
+                            tokio::time::sleep(wait).await;
+                            pending.over();
+                        }
                         ratelimit::Verdict::Reject { limit, retry_after } => {
                             break link::reject(
                                 &parts,
@@ -2760,6 +2787,7 @@ async fn serve<I>(
                     hops.push(auth.path.clone());
                     checks += 1;
                     context.hops = hops.clone();
+                    let pending = link::Pending::new(&context, &parts);
                     let outcome = auth::check(
                         &auth,
                         auth::Check {
@@ -2783,6 +2811,7 @@ async fn serve<I>(
                         },
                     )
                     .await;
+                    pending.over();
 
                     match outcome {
                         auth::Outcome::Allowed { copied, result } => {
@@ -3674,6 +3703,8 @@ fn capacity_failure(reason: &str) -> bool {
         reason,
         "no_workers"
             | "queue_full"
+            | "queue_too_slow"
+            | "queue_timeout"
             | "cold_start_timeout"
             | "upstream_starting"
             | "upstream_down"
@@ -3914,6 +3945,18 @@ pub(crate) fn server_port(local: SocketAddr, scheme: &str, forwarded: Option<u16
     }
 }
 
+/// Copies of the bytes a request head is made of, in one piece of memory
+/// for all of them. One of its own for each name and value was two, the
+/// second to share it with the frame the head is written to.
+struct Copies(BytesMut);
+
+impl Copies {
+    fn of(&mut self, bytes: &[u8]) -> Bytes {
+        self.0.extend_from_slice(bytes);
+        self.0.split().freeze()
+    }
+}
+
 pub(crate) fn request_head(
     parts: &http::request::Parts,
     context: &link::Context<'_>,
@@ -3927,6 +3970,18 @@ pub(crate) fn request_head(
         .and_then(|value| value.trim().parse::<u64>().ok());
     let named_in_connection = connection_options(&parts.headers);
 
+    let received = paths::received(parts);
+    let query = parts.uri.query().unwrap_or_default();
+    let mut copies = Copies(BytesMut::with_capacity(
+        received.len()
+            + query.len()
+            + parts
+                .headers
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.len())
+                .sum::<usize>(),
+    ));
+
     // HTTP/2 carries the host in :authority rather than a Host header, and
     // applications expect HTTP_HOST either way; a host forwarded by a
     // trusted proxy replaces what the proxy itself asked for.
@@ -3934,10 +3989,10 @@ pub(crate) fn request_head(
     let forwarded_host = context
         .forwarded_host
         .as_deref()
-        .map(|host| Bytes::copy_from_slice(host.as_bytes()));
+        .map(|host| copies.of(host.as_bytes()));
 
     let authority = match (parts.headers.get(HOST), parts.uri.authority()) {
-        (None, Some(authority)) => Some(Bytes::copy_from_slice(authority.as_str().as_bytes())),
+        (None, Some(authority)) => Some(copies.of(authority.as_str().as_bytes())),
         _ => None,
     };
 
@@ -3961,11 +4016,9 @@ pub(crate) fn request_head(
     // PATH_INFO (ASGI root_path and path) come out as the client sent
     // them; the mount's path joins it as SCRIPT_NAME (section 6.7).
 
-    let received = paths::received(parts);
-
     let raw_path = match &context.prefix {
         Some(prefix) => Bytes::from(format!("{prefix}{received}")),
-        None => Bytes::copy_from_slice(received.as_bytes()),
+        None => copies.of(received.as_bytes()),
     };
 
     // Section 4.5: what the route strips is the application's mount
@@ -3985,6 +4038,50 @@ pub(crate) fn request_head(
         context.mount_path
     );
 
+    let query = copies.of(query.as_bytes());
+    let mut headers = Vec::with_capacity(parts.headers.len() + 1);
+    headers.extend(host);
+    headers.extend(parts.headers.iter().filter_map(|(name, value)| {
+        // Section 4.7: a name with an underscore could masquerade as
+        // another header's HTTP_ key, so it never reaches the
+        // application, and neither does anything hop-by-hop.
+
+        let name = name.as_str();
+
+        if name.contains('_') || is_hop_by_hop(name, &named_in_connection) {
+            return None;
+        }
+
+        // Section 4.10: X-Muru headers are the edge's own; a
+        // client's never reach the application.
+
+        if name.starts_with("x-muru-") {
+            return None;
+        }
+
+        if replaces_host && name == "host" {
+            return None;
+        }
+
+        // Section 4.22: the preview header and cookie carry a
+        // release's secret, which the application never sees.
+
+        if preview::is_header(name) {
+            return None;
+        }
+
+        let value = if name == "cookie" {
+            preview::cookies_without(value.as_bytes())?
+        } else {
+            std::borrow::Cow::Borrowed(value.as_bytes())
+        };
+
+        Some(pb::Header {
+            name: copies.of(name.as_bytes()),
+            value: copies.of(&value),
+        })
+    }));
+
     pb::RequestHead {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         request_id: context.request_id.to_owned(),
@@ -3993,54 +4090,8 @@ pub(crate) fn request_head(
         raw_path,
         script_name,
         mount: context.mount.clone(),
-        query: parts
-            .uri
-            .query()
-            .map(|query| Bytes::copy_from_slice(query.as_bytes()))
-            .unwrap_or_default(),
-        headers: host
-            .into_iter()
-            .chain(parts.headers.iter().filter_map(|(name, value)| {
-                // Section 4.7: a name with an underscore could masquerade as
-                // another header's HTTP_ key, so it never reaches the
-                // application, and neither does anything hop-by-hop.
-
-                let name = name.as_str();
-
-                if name.contains('_') || is_hop_by_hop(name, &named_in_connection) {
-                    return None;
-                }
-
-                // Section 4.10: X-Muru headers are the edge's own; a
-                // client's never reach the application.
-
-                if name.starts_with("x-muru-") {
-                    return None;
-                }
-
-                if replaces_host && name == "host" {
-                    return None;
-                }
-
-                // Section 4.22: the preview header and cookie carry a
-                // release's secret, which the application never sees.
-
-                if preview::is_header(name) {
-                    return None;
-                }
-
-                let value = if name == "cookie" {
-                    preview::cookies_without(value.as_bytes())?
-                } else {
-                    std::borrow::Cow::Borrowed(value.as_bytes())
-                };
-
-                Some(pb::Header {
-                    name: Bytes::copy_from_slice(name.as_bytes()),
-                    value: Bytes::copy_from_slice(&value),
-                })
-            }))
-            .collect(),
+        query,
+        headers,
         client: Some(pb::Peer {
             address: peer.ip().to_string(),
             port: u32::from(peer.port()),
@@ -4150,7 +4201,7 @@ pub(crate) fn copy_headers(headers: &mut http::HeaderMap, from: Vec<pb::Header>)
 
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(&header.name),
-            HeaderValue::from_bytes(&header.value),
+            HeaderValue::from_maybe_shared(header.value),
         ) {
             headers.append(name, value);
         }
@@ -4436,6 +4487,7 @@ mod tests {
             rewrite: Vec::new(),
             client_classes: Default::default(),
             asked: RequestLimits::default(),
+            max_queued_requests: 0,
             accel_redirect: false,
             cgi_local_redirect: false,
             grpc_web_origins: Vec::new(),

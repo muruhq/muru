@@ -38,6 +38,9 @@ pub struct AppSettings {
     /// Threads for synchronous code called from ASGI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_threads: Option<u32>,
+    /// The event loop of its ASGI and gRPC applications (section 6.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_loop: Option<muru_config::EventLoop>,
     /// Requests an ASGI worker's loop takes at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
@@ -83,7 +86,8 @@ pub struct AppSettings {
     pub services: BTreeMap<String, muru_config::ServiceOverride>,
     /// The operator's caps on what the application may ask for a
     /// request (section 4.6, ADR 0110), by the key of a `limits` table:
-    /// `max_body_size` in bytes and the four timeouts in milliseconds.
+    /// `max_body_size` in bytes and the four timeouts in milliseconds;
+    /// and how many of its requests may wait for a worker.
     /// Unlike the rest these are no release's settings: they bound the
     /// releases that serve, from the next snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -114,14 +118,19 @@ pub struct AppSettings {
 }
 
 /// The keys of an application's `limits`, in the order they are shown.
-pub const LIMITS: [&str; 6] = [
+pub const LIMITS: [&str; 7] = [
     "max_body_size",
     "queue_timeout",
     "request_deadline",
     "body_idle_timeout",
     "response_idle_timeout",
     "websocket_max_message_size",
+    MAX_QUEUED,
 ];
+
+/// The key of `limits` that is no cap on a request: how many of the
+/// application's may wait for a worker (section 4.18).
+const MAX_QUEUED: &str = "max_queued_requests";
 
 /// The host timeouts an application sets, by their key in a `timeouts`
 /// table, in the order they are shown.
@@ -138,10 +147,11 @@ pub const TIMEOUTS: [&str; 9] = [
 ];
 
 /// The keys `unset` takes besides `timeouts.KEY` and `env.NAME`.
-const SCALARS: [&str; 16] = [
+const SCALARS: [&str; 17] = [
     "processes",
     "threads",
     "sync_threads",
+    "loop",
     "concurrency",
     "switch_interval",
     "max_requests",
@@ -212,11 +222,20 @@ impl AppSettings {
             ),
         };
 
+        let event_loop = match message.r#loop.as_str() {
+            "" => None,
+            text => Some(
+                text.parse()
+                    .map_err(|error: muru_config::ParseError| format!("loop: {error}"))?,
+            ),
+        };
+
         let settings = AppSettings {
             env: env.into_values().collect(),
             processes: message.processes,
             threads: message.threads,
             sync_threads: message.sync_threads,
+            event_loop,
             concurrency: message.concurrency,
             switch_interval_us: message.switch_interval_us,
             max_requests: message.max_requests,
@@ -290,8 +309,18 @@ impl AppSettings {
         }
     }
 
-    /// A cap as a table writes it: a size, or a duration.
+    /// How many of the application's requests may wait for a worker; 0
+    /// for no limit.
+    pub fn max_queued_requests(&self) -> u64 {
+        self.limits.get(MAX_QUEUED).copied().unwrap_or(0)
+    }
+
+    /// A limit as a table writes it: a size, a count, or a duration.
     fn limit_text(key: &str, value: u64) -> String {
+        if key == MAX_QUEUED {
+            return value.to_string();
+        }
+
         if key == "max_body_size" || key == "websocket_max_message_size" {
             muru_config::format_size(value)
         } else {
@@ -308,6 +337,10 @@ impl AppSettings {
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
+            r#loop: self
+                .event_loop
+                .map(|value| value.as_str().to_owned())
+                .unwrap_or_default(),
             concurrency: self.concurrency,
             switch_interval_us: self.switch_interval_us,
             max_requests: self.max_requests,
@@ -442,6 +475,7 @@ impl AppSettings {
             processes: count(table.processes, "processes")?,
             threads: count(table.threads, "threads")?,
             sync_threads: count(table.sync_threads, "sync_threads")?,
+            event_loop: table.event_loop,
             concurrency: count(table.concurrency, "concurrency")?,
             switch_interval_us: table
                 .switch_interval
@@ -466,7 +500,8 @@ impl AppSettings {
             request_filters: table.request_filter.clone(),
             secrets: table.secrets.clone(),
             limits: {
-                let caps = muru_config::check_request_caps(table.limits.as_ref())?;
+                let own = table.limits.as_ref().map(muru_config::AppLimits::caps);
+                let caps = muru_config::check_request_caps(own.as_ref())?;
                 let ms = |value: Option<Duration>| value.map(|value| value.as_millis() as u64);
 
                 LIMITS
@@ -478,6 +513,10 @@ impl AppSettings {
                         ms(caps.body_idle_timeout),
                         ms(caps.response_idle_timeout),
                         caps.websocket_max_message_size,
+                        table
+                            .limits
+                            .as_ref()
+                            .and_then(|limits| limits.max_queued_requests),
                     ])
                     .filter_map(|(key, value)| Some(((*key).to_owned(), value?)))
                     .collect()
@@ -496,6 +535,7 @@ impl AppSettings {
         table.processes = self.processes.map(|value| value as usize);
         table.threads = self.threads.map(|value| value as usize);
         table.sync_threads = self.sync_threads.map(|value| value as usize);
+        table.event_loop = self.event_loop;
         table.concurrency = self.concurrency.map(|value| value as usize);
         table.switch_interval = self
             .switch_interval_us
@@ -537,13 +577,14 @@ impl AppSettings {
                 .map(|value| Self::limit_text(key, *value))
         };
 
-        table.limits = (!self.limits.is_empty()).then(|| muru_config::RequestCaps {
+        table.limits = (!self.limits.is_empty()).then(|| muru_config::AppLimits {
             max_body_size: limit("max_body_size"),
             queue_timeout: limit("queue_timeout"),
             request_deadline: limit("request_deadline"),
             body_idle_timeout: limit("body_idle_timeout"),
             response_idle_timeout: limit("response_idle_timeout"),
             websocket_max_message_size: limit("websocket_max_message_size"),
+            max_queued_requests: self.limits.get(MAX_QUEUED).copied(),
         });
     }
 
@@ -584,12 +625,12 @@ impl AppSettings {
         for (key, value) in &self.limits {
             if !LIMITS.contains(&key.as_str()) {
                 return Err(format!(
-                    "limits.{key} is not a cap: the limits are {}",
+                    "limits.{key} is not a limit: the limits are {}",
                     LIMITS.join(", ")
                 ));
             }
 
-            if *value == 0 {
+            if *value == 0 && key != MAX_QUEUED {
                 return Err(format!("limits.{key} must be more than 0"));
             }
         }
@@ -665,6 +706,7 @@ impl AppSettings {
             processes: over.processes.or(self.processes),
             threads: over.threads.or(self.threads),
             sync_threads: over.sync_threads.or(self.sync_threads),
+            event_loop: over.event_loop.or(self.event_loop),
             concurrency: over.concurrency.or(self.concurrency),
             switch_interval_us: over.switch_interval_us.or(self.switch_interval_us),
             max_requests: over.max_requests.or(self.max_requests),
@@ -836,6 +878,7 @@ impl AppSettings {
             "processes" => self.processes = None,
             "threads" => self.threads = None,
             "sync_threads" => self.sync_threads = None,
+            "loop" => self.event_loop = None,
             "concurrency" => self.concurrency = None,
             "switch_interval" => self.switch_interval_us = None,
             "max_requests" => self.max_requests = None,
@@ -874,6 +917,7 @@ impl AppSettings {
                 "sync_threads",
                 self.sync_threads.map(|value| value.to_string()),
             ),
+            ("loop", self.event_loop.map(|value| value.to_string())),
             (
                 "concurrency",
                 self.concurrency.map(|value| value.to_string()),
@@ -1192,6 +1236,13 @@ impl AppSettings {
         {
             request.memory_reclaim_first = Some(value);
             given.push("memory.reclaim_first".to_owned());
+        }
+
+        if request.r#loop.is_empty()
+            && let Some(event_loop) = self.event_loop
+        {
+            request.r#loop = event_loop.as_str().to_owned();
+            given.push("loop".to_owned());
         }
 
         if request.memory_measure.is_empty()

@@ -1,0 +1,89 @@
+# The muructl wheels, built with profile-guided optimization (design
+# specification section 17.3, ADR 0157): maturin builds muructl to record
+# which of its code runs, runs packaging/pgo/train.py with it, and builds it
+# again with what was recorded. A training that fails fails the build.
+#
+# release.yml calls this for a release's wheels. A pull request that changes
+# the training or these builds runs it as well, and it can be started by
+# hand, since nothing else would show before a release is tagged that a
+# platform's build still works.
+
+name: muructl
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/muructl.yml
+      - packages/muructl/pyproject.toml
+      - packaging/pgo/**
+
+# A push to a pull request replaces the run of the push before it.
+concurrency:
+  group: muructl-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # The Python that runs the training and its workers.
+  PYTHON: "3.15"
+
+jobs:
+  linux:
+    # Each platform builds on a machine of its own architecture, since the
+    # training runs what was built.
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64, runner: ubuntu-latest, manylinux: "2_28" }
+          - { target: aarch64, runner: ubuntu-24.04-arm, manylinux: "2_28" }
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, manylinux: musllinux_1_2 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, manylinux: musllinux_1_2 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: packages/muructl
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          before-script-linux: |
+            set -eu
+            (curl -LsSf https://astral.sh/uv/install.sh || wget -qO- https://astral.sh/uv/install.sh) | sh
+            export PATH="$HOME/.local/bin:$PATH"
+            uv python install ${{ env.PYTHON }}
+            ln -sf "$(uv python find ${{ env.PYTHON }})" /usr/local/bin/python${{ env.PYTHON }}
+          args: --release --pgo --interpreter python${{ env.PYTHON }} --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-muructl-${{ matrix.target }}
+          path: packages/muructl/dist/*.whl
+
+  macos:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - run: uv python install $PYTHON
+      - name: Build the wheel
+        working-directory: packages/muructl
+        run: uvx --from 'maturin>=1.17,<2' maturin build --release --pgo --interpreter "$(uv python find --no-project $PYTHON)" --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-muructl-${{ matrix.runner }}
+          path: packages/muructl/dist/*.whl

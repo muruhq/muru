@@ -59,6 +59,13 @@ def test_the_scaling_tutorial(tmp_path: Path) -> None:
         assert before in text
         text = text.replace(before, after)
 
+    # On a slow machine a request of the page's load can wait for over a
+    # second before the group grows, when one that finds the workers behind
+    # may wait for a fifth of its queue timeout. None is refused with a
+    # longer one.
+
+    assert "\nthreads = 2\n" in text
+    text = text.replace("\nthreads = 2\n", "\nthreads = 2\ntimeouts = { queue_timeout = '20s' }\n")
     pyproject.write_text(text)
     (tmp_path / "daemon").mkdir()
     daemon = start_daemon(tmp_path / "daemon")

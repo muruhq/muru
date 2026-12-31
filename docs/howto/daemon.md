@@ -84,6 +84,7 @@ muru: plan (nothing changed): release shop@r4, shop.wsgi:application 4x8 from /s
   processes = 4                         (deploy flags)
   threads = 8                           ([tool.muru])
   sync_threads = 8                      (default)
+  loop = asyncio                        (default)
   max_requests = 5000                   (the application)
   ...
   env DEBUG (--env)
@@ -271,7 +272,7 @@ the next deploy. Setting them on an application that does not exist yet
 creates it, so they can be in place before its first release.
 
 `muructl app set` takes the deploy flags for the variables and secrets,
-`--processes`, `--threads`, `--sync-threads`, `--concurrency`,
+`--processes`, `--threads`, `--sync-threads`, `--loop`, `--concurrency`,
 `--max-requests`, `--max-lifetime`, `--max-surge`, `--max-unavailable`,
 `--keep-releases` (how many old releases the daemon keeps, see
 [disk space](disk-space.md#keeping-a-set-number-of-releases)),
@@ -279,7 +280,9 @@ creates it, so they can be in place before its first release.
 removes the settings not given. `--limit KEY=VALUE` sets one of the
 application's [caps](timeouts.md#the-operators-caps) on what its
 releases ask for a request, such as `--limit max_body_size=200MB`, which
-is `[app.NAME.limits]` in an applied file. A cap holds for every release
+is `[app.NAME.limits]` in an applied file, or [how many of its requests may
+wait](timeouts.md#how-many-requests-may-wait) for a worker at once, as
+`--limit max_queued_requests=500`. A limit holds for every release
 of the application from when it is set, the serving one included, and
 `muructl app unset shop limits.max_body_size` removes it.
 The entrypoint, interface, interpreter and the other settings that say
@@ -650,7 +653,7 @@ likewise. The
 other keys are those of the
 `[tool.muru]` table (`entrypoint`, `interface`, `factory`,
 `factory_phase`, `python`, `processes`, `threads`, `sync_threads`,
-`concurrency`, `preload`, `hooks` and `preload_modules`), and what a
+`loop`, `concurrency`, `preload`, `hooks` and `preload_modules`), and what a
 table leaves out comes from the application's settings, then the
 source's `[tool.muru]` table and then the defaults, exactly as a deploy
 resolves them. A directory applies every `.toml` file in it, in name
@@ -666,7 +669,7 @@ two files set: the keys of its `[app.NAME]` table go in one file.
 The application's own table holds the [settings on the
 application](#settings-on-the-application) that `muructl app set` sets,
 with the same keys: `env`, `processes`, `threads`, `sync_threads`,
-`concurrency`, `switch_interval`, `max_requests`, `max_lifetime`,
+`loop`, `concurrency`, `switch_interval`, `max_requests`, `max_lifetime`,
 `max_surge`, `max_unavailable`, a `timeouts` table of the host's
 timeouts and a `memory` table. The file states them in full, as it
 states the application's user, so applying a file whose application
@@ -823,6 +826,7 @@ bytecode = "redirect"                   # default
 processes = 4                           # command line
 threads = 8                             # [tool.muru]
 sync_threads = 8                        # default
+loop = "asyncio"                        # default
 concurrency = 1000                      # default
 preload = "auto"                        # default
 ...
@@ -981,6 +985,7 @@ $ muructl deployment show --app shop --effective
 #   shop@r3: processes = 4 (deploy flags)
 #   shop@r3: threads = 8 (the application)
 #   shop@r3: sync_threads = 8 (default)
+#   shop@r3: loop = asyncio (default)
 ...
 ```
 
@@ -1618,12 +1623,15 @@ logs     /var/log/muru
 cache    /var/cache/muru
 apps     2 (3 releases)
 websockets 0 open
+queue    at most 2500 requests may wait for a worker
 caps     max_body_size 100MB (built-in), queue_timeout 30s (built-in), request_deadline 10m (built-in), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)
 disk     /var/lib/muru (state, envs, uv-cache, sources, spool) 41.2GB free of 98.0GB
 disk     /run/muru (run) 1.9GB free of 2.0GB
 ```
 
-The `caps` line lists the node's [caps on what an application may ask
+The `queue` line says [how many requests may
+wait](timeouts.md#how-many-requests-may-wait) for a worker at once, in
+every application together. The `caps` line lists the node's [caps on what an application may ask
 for a request](timeouts.md#the-caps-in-force), each with what it comes
 from. Each `disk` line is a [file system the daemon's directories are
 on](disk-space.md#room-on-the-file-systems), with its room.

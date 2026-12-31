@@ -324,7 +324,7 @@ handoff = "wsgi"
     config.write_text(config.read_text().replace('handoff = "wsgi"\n', ""))
     refused = daemon.muructl("apply", "-f", str(config), check=False)
     assert refused.returncode == 1
-    assert "(handoff wsgi)" in refused.stdout, refused.stdout
+    assert "mount api: handoff none, recorded wsgi" in refused.stdout, refused.stdout
 
 
 def test_a_registered_application_has_its_lifespan(server: support.Server) -> None:

@@ -88,15 +88,22 @@ def test_one_the_application_sets_holds(tmp_path: Path, preload: str) -> None:
 
     with running(source, ["--preload", preload]) as server:
         assert intervals(server) == (1000, 1000)
-        log = server.log()
 
-    # Each group says it once, not each of the default group's workers.
+        # Each group says it once, not each of the default group's workers.
+        # The lines come through another process than the answers do.
 
-    for group, configured in (("default", "2ms"), ("reports", "0.5ms")):
-        said = (
+        lines = [
             "the application set the GIL switch interval to 1ms, which holds over "
             f"switch_interval = {configured} of worker group {group}"
-        )
+            for group, configured in (("default", "2ms"), ("reports", "0.5ms"))
+        ]
+
+        for said in lines:
+            assert server.wait_for_log(said)
+
+    log = server.log()
+
+    for said in lines:
         assert log.count(said) == 1, log
 
 

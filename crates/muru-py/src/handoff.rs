@@ -326,7 +326,6 @@ pub struct AsgiToWsgi {
     interrupt: Arc<Interrupt>,
     /// The mount's own threads for handoffs, else the shared pool's.
     pool: Option<Arc<Pool>>,
-    runtime: tokio::runtime::Handle,
 }
 
 impl AsgiToWsgi {
@@ -352,7 +351,6 @@ impl AsgiToWsgi {
             request,
             interrupt,
             pool,
-            runtime: tokio::runtime::Handle::current(),
         }
     }
 }
@@ -413,7 +411,7 @@ impl AsgiToWsgi {
         let request = self.request;
         let interrupt = Arc::clone(&self.interrupt);
         let tx = channel.sender();
-        let runtime = self.runtime.clone();
+        let runtime = channel.runtime();
         let pool = self.pool.clone();
 
         // Section 7.3: how long the request waits for a thread, from now
@@ -440,7 +438,7 @@ impl AsgiToWsgi {
             };
 
             // Section 6.14: a request that waited for a thread past its
-            // deadline is answered 503 queue_full.
+            // deadline is answered 503 queue_timeout.
 
             if past_deadline(head.deadline_unix_ms) {
                 sink.send(
@@ -448,7 +446,7 @@ impl AsgiToWsgi {
                     Outgoing::Abort {
                         error: "the request waited past its deadline for an application thread"
                             .to_owned(),
-                        reason: "queue_full".to_owned(),
+                        reason: "queue_timeout".to_owned(),
                         detail: String::new(),
                     },
                 );

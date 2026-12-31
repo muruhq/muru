@@ -30,8 +30,11 @@ def test_a_setting_on_the_application_reaches_every_later_release(tmp_path: Path
             "3",
             "--switch-interval",
             "0.5ms",
+            "--loop",
+            "uvloop",
         )
         assert set_.returncode == 0, set_.stderr
+        assert "loop = uvloop" in set_.stdout, set_.stdout
         assert "switch_interval = 0.5ms" in set_.stdout, set_.stdout
         assert "no running release changes" in set_.stdout, set_.stdout
         assert "env.DATABASE_URL = postgres://db/shop" in set_.stdout, set_.stdout
@@ -65,8 +68,11 @@ def test_a_setting_on_the_application_reaches_every_later_release(tmp_path: Path
         exported = tomllib.loads(daemon.muructl("deployment", "export").stdout)
         assert exported["app"]["shop"]["threads"] == 3, exported
         assert exported["app"]["shop"]["switch_interval"] == "0.5ms", exported
+        assert exported["app"]["shop"]["loop"] == "uvloop", exported
         assert exported["app"]["shop"]["env"] == {"DATABASE_URL": "postgres://db/shop"}
 
+        unset = daemon.muructl("app", "unset", "shop", "loop", "--json")
+        assert not json.loads(unset.stdout)["loop"], unset.stdout
         unset = daemon.muructl("app", "unset", "shop", "env.DATABASE_URL", "--json")
         assert json.loads(unset.stdout).get("env", []) == [], unset.stdout
 

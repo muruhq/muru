@@ -10706,6 +10706,7 @@ impl Daemon {
             processes: spec.starting_processes() as usize,
             threads: spec.threads as usize,
             sync_threads: spec.sync_threads as usize,
+            event_loop: spec.event_loop,
             concurrency: spec.concurrency as usize,
             preload: spec.preload,
             hooks: spec.hooks.clone(),
@@ -10759,6 +10760,7 @@ impl Daemon {
                     processes: group.starting_processes() as usize,
                     threads: group.threads as usize,
                     sync_threads: group.sync_threads as usize,
+                    event_loop: group.event_loop,
                     concurrency: group.concurrency as usize,
                     timeouts: group.timeouts.resolve(&spec.timeouts),
                     memory: group.memory.clone().unwrap_or_else(|| spec.memory.clone()),
@@ -11998,6 +12000,14 @@ impl Daemon {
                         .and_then(|own| own.limits.message())
                 };
 
+                // One a daemon of an earlier version recorded has none.
+
+                let group_queued = |group: &str| {
+                    spec.as_ref()
+                        .and_then(|spec| spec.groups.iter().find(|own| own.name == group))
+                        .map_or(0, |own| own.max_queued_requests)
+                };
+
                 // The rules were checked when the release was made, so
                 // one that fails here leaves the release none.
 
@@ -12032,6 +12042,11 @@ impl Daemon {
                     detour_paths: Vec::new(),
                     sticky: running.sticky_until.is_some(),
                     limits: spec.as_ref().and_then(|spec| spec.limits.message()),
+                    max_queued_requests: spec.as_ref().map_or(0, |spec| spec.max_queued_requests),
+                    max_queued_requests_app: self
+                        .store
+                        .app(name)
+                        .map_or(0, |app| app.settings.max_queued_requests()),
 
                     requests,
                     rewrite: spec
@@ -12083,6 +12098,7 @@ impl Daemon {
                         .iter()
                         .map(|group| pb::Group {
                             limits: group_limits(&group.name),
+                            max_queued_requests: group_queued(&group.name),
                             name: group.name.clone(),
                             paths: group.paths.clone(),
                             client_classes: group.client_classes.clone(),

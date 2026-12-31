@@ -51,7 +51,7 @@ Muru and developing with it, and 1.0.0 the first for production. The
 - **WSGI and ASGI together.** One application can mount both, side by
   side in the same workers, and hand a request from one to the other in
   code, which is how a WSGI application takes WebSockets.
-  [WSGI vs ASGI](wsgi-vs-asgi.md) says which suits which application.
+  [Process models](how-it-works/process-models.md) says how each is run.
 
 - **Made to work with AI coding agents.** `muructl mcp serve` gives an
   agent Muru's operations as tools over the Model Context Protocol, so in
@@ -61,10 +61,10 @@ Muru and developing with it, and 1.0.0 the first for production. The
   command that reports something prints JSON for agents that work
   through a shell.
 
-Comparing Muru with other servers?
-[Performance](performance.md) says what server
-benchmarks measure, what Muru costs a request and how to measure a
-server with your own application.
+Comparing Muru with other servers? [Performance](performance.md) puts it
+beside gunicorn, uvicorn and Granian, with one worker each and as each would
+be deployed. The pages under it show where the design of each server meets
+its limits, and how to measure one with your own application.
 
 ## How it works
 
@@ -94,9 +94,9 @@ builds of 3.14 and 3.15.
   and goes on to processes, preload, configuration, releases, scaling
   and the worker protocol.
 
-- [Performance](performance.md), [WSGI vs ASGI](wsgi-vs-asgi.md) and
-  [Free threading](free-threading.md) help with three early choices:
-  which server, which interface, and which build of Python.
+- [Performance](performance.md) helps with early choices: how many workers
+  and threads, what to put in front of them, and whether to run without the
+  GIL.
 
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
@@ -127,8 +127,6 @@ Muru is developed with extensive use of AI coding agents;
 learning-path
 how-it-works/index
 performance
-wsgi-vs-asgi
-free-threading
 tutorials/index
 howto/index
 reference/index

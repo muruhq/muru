@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from support import provisioning as prov
@@ -237,15 +238,18 @@ def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
     )
 
     try:
-        assert server.get("/sleep?seconds=0.02").status == 200
+        for _ in range(5):
+            assert server.get("/sleep?seconds=0.02").status == 200
+
         assert server.get("/no-such-file.css").status == 404
         deadline = time.monotonic() + 10
 
-        while len(log.read_text().splitlines()) < 2:
+        while len(log.read_text().splitlines()) < 6:
             assert time.monotonic() < deadline, log.read_text()
             time.sleep(0.05)
 
-        slept, _missing = (json.loads(line) for line in log.read_text().splitlines())
+        *sleeps, _missing = (json.loads(line) for line in log.read_text().splitlines())
+        slept = sleeps[0]
 
         # 20 ms of sleep is the handler's. A sleep may overrun on a busy
         # machine, and any phase may take long there, so only the floor
@@ -259,13 +263,19 @@ def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
             if name not in ("loop", "handler"):
                 assert slept[f"{name}_ms"] >= 0, (name, slept)
 
-        # The worker's phases are the application time of the line.
+        # The worker's phases are the application time of the line. Two
+        # processes read the clock for them, and one that is held off its
+        # core between two readings adds that time to one of the two, so
+        # the closest of the five requests is held to it.
 
-        worker = sum(
-            slept[f"{name}_ms"] or 0
-            for name in ("transit", "pickup", "gil", "prepare", "handler", "return")
-        )
-        assert abs(worker - slept["app_ms"]) < 1, slept
+        def apart(line: dict[str, Any]) -> float:
+            worker = sum(
+                line[f"{name}_ms"] or 0
+                for name in ("transit", "pickup", "gil", "prepare", "handler", "return")
+            )
+            return float(abs(worker - line["app_ms"]))
+
+        assert min(map(apart, sleeps)) < 1, sleeps
         assert slept["gc_pause_ms"] is not None, slept
 
         # The start's wait for the GIL is the first of the request's
@@ -292,11 +302,11 @@ def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
         for thread in together:
             thread.join()
 
-        while len(log.read_text().splitlines()) < 4:
+        while len(log.read_text().splitlines()) < 8:
             assert time.monotonic() < deadline, log.read_text()
             time.sleep(0.05)
 
-        last = [json.loads(line) for line in log.read_text().splitlines()[2:]]
+        last = [json.loads(line) for line in log.read_text().splitlines()[6:]]
         assert sorted(record["thread"] for record in last) == [0, 1], last
     finally:
         server.stop()

@@ -582,6 +582,12 @@ impl Admin for Service {
             tunnel: None,
             tunnels,
             caps,
+            max_queued_requests: Some(
+                info.limits
+                    .read()
+                    .expect("limits poisoned")
+                    .max_queued_requests as u64,
+            ),
             services,
             budget_memory,
             budget_memory_from,
@@ -8280,7 +8286,13 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         processes: release.spec.processes,
         threads: release.spec.threads,
         sync_threads: release.spec.sync_threads,
+        r#loop: if release.spec.http.is_some() {
+            String::new()
+        } else {
+            release.spec.event_loop.as_str().to_owned()
+        },
         concurrency: release.spec.concurrency,
+        max_queued_requests: release.spec.max_queued_requests,
         serving,
         created_unix_ms: release.created_unix_ms,
         resource_version: release.resource_version,
@@ -8345,7 +8357,9 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
                 processes: group.processes,
                 threads: group.threads,
                 sync_threads: group.sync_threads,
+                r#loop: group.event_loop.as_str().to_owned(),
                 concurrency: group.concurrency,
+                max_queued_requests: group.max_queued_requests,
                 optional: group.optional,
                 hosts: group.host.clone(),
                 methods: group.method.clone(),

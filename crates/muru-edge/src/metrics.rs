@@ -4,6 +4,7 @@
 //! the daemon, which adds its own and serves them on `/metrics`; a
 //! development run serves them from its dashboard.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -180,7 +181,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "muru_request_gil_wait_seconds",
         kind: Kind::Histogram,
-        help: "How long each request waited for the GIL at the points its worker hands it to Python: as a thread picks it up, and for ASGI at each wake of its task. A sign of contention, not the time lost to it. Buckets from 1 microsecond.",
+        help: "How long each request waited for the GIL as its worker first handed it to Python. A sign of contention, not the time lost to it. Buckets from 1 microsecond.",
         modes: Modes::All,
     },
     Family {
@@ -319,6 +320,24 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_queue_waiting_seconds_total",
         kind: Kind::Counter,
         help: "Time requests have spent waiting for a worker slot, added up over the requests as it passes, by the side they wait for: threads, or the event loop.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_queue_refused_total",
+        kind: Kind::Counter,
+        help: "Requests refused a wait for a worker slot, by the limit that was reached: wait when the workers were too far behind to reach the request in time, else how many may wait in the worker group, the application or the edge.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_queue_behind",
+        kind: Kind::Gauge,
+        help: "1 while a group's workers are so far behind that a request may wait for less than its queue timeout, else 0.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_queue_limit",
+        kind: Kind::Gauge,
+        help: "How many requests may wait for a worker slot, by limit: group, app or edge. A limit that is not set has no series.",
         modes: Modes::All,
     },
     Family {
@@ -860,8 +879,9 @@ const LIFETIME_BUCKETS: [(f64, &str); 9] = [
     (86400.0, "86400"),
 ];
 
-/// Cumulative counts per bucket, with the sum and count of what was
-/// observed.
+/// Counts per bucket, with the sum and count of what was observed. A
+/// bucket counts what is over the bound before its own, so that an
+/// observation is one count, and the samples add up those before it.
 #[derive(Debug, Clone)]
 struct Histogram {
     bounds: &'static [(f64, &'static str)],
@@ -890,10 +910,10 @@ impl Histogram {
     fn observe(&mut self, duration: Duration) {
         let seconds = duration.as_secs_f64();
 
-        for (index, (bound, _)) in self.bounds.iter().enumerate() {
-            if seconds <= *bound {
-                self.counts[index] += 1;
-            }
+        let bucket = self.bounds.partition_point(|(bound, _)| *bound < seconds);
+
+        if let Some(count) = self.counts.get_mut(bucket) {
+            *count += 1;
         }
 
         self.sum += seconds;
@@ -901,13 +921,16 @@ impl Histogram {
     }
 
     fn samples(&self, name: &str, labels: &[(String, String)], into: &mut Vec<Sample>) {
-        for (index, (_, le)) in self.bounds.iter().enumerate() {
+        let mut within = 0;
+
+        for ((_, le), count) in self.bounds.iter().zip(&self.counts) {
+            within += count;
             let mut with_le = labels.to_vec();
             with_le.push(("le".to_owned(), (*le).to_owned()));
             into.push(Sample {
                 name: format!("{name}_bucket"),
                 labels: with_le,
-                value: self.counts[index] as f64,
+                value: within as f64,
             });
         }
 
@@ -929,6 +952,98 @@ impl Histogram {
             value: self.count as f64,
         });
     }
+}
+
+/// The texts of a key, in the order it is sorted by, so that a request
+/// can look up what it is counted under by its own texts. A key is made
+/// of copies of them, and only the first request to be counted under one
+/// needs it made: the rest would copy them only to compare them.
+trait Texts<const N: usize> {
+    fn texts(&self) -> [&str; N];
+}
+
+impl<const N: usize> Texts<N> for [&str; N] {
+    fn texts(&self) -> [&str; N] {
+        *self
+    }
+}
+
+impl<const N: usize> PartialEq for dyn Texts<N> + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.texts() == other.texts()
+    }
+}
+
+impl<const N: usize> Eq for dyn Texts<N> + '_ {}
+
+impl<const N: usize> PartialOrd for dyn Texts<N> + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<const N: usize> Ord for dyn Texts<N> + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.texts().cmp(&other.texts())
+    }
+}
+
+/// Have a key be looked up by its texts, named in the order of its
+/// fields, which is the one it is sorted by.
+macro_rules! keyed_by_texts {
+    ($key:ident, $count:literal, $($field:ident),+) => {
+        impl Texts<$count> for $key {
+            fn texts(&self) -> [&str; $count] {
+                [$(&self.$field),+]
+            }
+        }
+
+        impl<'a> Borrow<dyn Texts<$count> + 'a> for $key {
+            fn borrow(&self) -> &(dyn Texts<$count> + 'a) {
+                self
+            }
+        }
+
+        impl From<[&str; $count]> for $key {
+            fn from([$($field),+]: [&str; $count]) -> Self {
+                Self {
+                    $($field: $field.to_owned()),+
+                }
+            }
+        }
+    };
+}
+
+keyed_by_texts!(
+    RequestKey,
+    7,
+    app,
+    release,
+    group,
+    mount,
+    status,
+    reason,
+    client_class
+);
+keyed_by_texts!(ReleaseKey, 2, app, release);
+keyed_by_texts!(DurationKey, 3, app, release, group);
+keyed_by_texts!(BytesKey, 3, app, release, listener);
+
+/// What `map` has under the key of those texts, made if there is nothing
+/// yet.
+fn under<'m, K, V, const N: usize>(map: &'m mut BTreeMap<K, V>, texts: [&str; N]) -> &'m mut V
+where
+    K: Ord + for<'a> From<[&'a str; N]> + for<'a> Borrow<dyn Texts<N> + 'a>,
+    V: Default,
+{
+    let known: &dyn Texts<N> = &texts;
+
+    if !map.contains_key(known) {
+        map.insert(K::from(texts), V::default());
+    }
+
+    map.get_mut(known)
+        .expect("it was there or was just put there")
 }
 
 /// The labels of a completed request's counter.
@@ -975,6 +1090,14 @@ impl DurationKey {
             ("group".to_owned(), self.group.clone()),
         ]
     }
+}
+
+/// The labels of the counts of bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BytesKey {
+    app: String,
+    release: String,
+    listener: String,
 }
 
 /// The labels of a WebSocket's gauge: where it was routed.
@@ -1114,21 +1237,7 @@ impl ClientSeconds {
 #[derive(Debug, Default)]
 struct Inner {
     requests: BTreeMap<RequestKey, u64>,
-    durations: BTreeMap<DurationKey, Durations>,
-    /// Where the requests' time went, by group.
-    phases: BTreeMap<DurationKey, PhaseTimes>,
-    /// What the requests waited for, by group.
-    waits: BTreeMap<DurationKey, WaitTimes>,
-    /// The CPU time the requests used on application threads, by group;
-    /// a group none of whose requests was on one has none.
-    cpu: BTreeMap<DurationKey, Histogram>,
-    /// What the requests a worker served waited before it and in all,
-    /// by group.
-    waited: BTreeMap<DurationKey, Waited>,
-    /// The stretches that were the clients', by group.
-    clients: BTreeMap<DurationKey, ClientSeconds>,
-    /// Requests sent to a second worker (section 4.8), by group.
-    retries: BTreeMap<DurationKey, u64>,
+    groups: BTreeMap<DurationKey, Group>,
     in_flight: BTreeMap<ReleaseKey, i64>,
     /// WebSockets open, by where they were routed.
     websockets: BTreeMap<SocketKey, i64>,
@@ -1147,13 +1256,33 @@ struct Inner {
     tunnel_requests: BTreeMap<(String, String, String), u64>,
     /// Body bytes received from clients and sent to them, by
     /// application, release and listener.
-    bytes: BTreeMap<(String, String, String), (u64, u64)>,
-    /// Requests each worker completed and their total times, by group
-    /// and the worker's index (section 13.10).
-    workers: BTreeMap<(DurationKey, usize), (u64, Histogram)>,
-    /// Requests handed across in the worker, by group and the interface
-    /// they were handed to (section 6.14).
-    handoffs: BTreeMap<(DurationKey, &'static str), u64>,
+    bytes: BTreeMap<BytesKey, (u64, u64)>,
+}
+
+/// What the requests of one group add up to. Kept together, so that a
+/// request finds its group once.
+#[derive(Debug, Default)]
+struct Group {
+    durations: Durations,
+    /// Where the requests' time went, once one of them said.
+    phases: Option<PhaseTimes>,
+    /// What the requests waited for, likewise.
+    waits: Option<WaitTimes>,
+    /// The CPU time the requests used on application threads; none while
+    /// no request was on one.
+    cpu: Option<Histogram>,
+    /// What the requests a worker served waited before it and in all.
+    waited: Option<Waited>,
+    /// The stretches that were the clients'.
+    clients: Option<ClientSeconds>,
+    /// Requests sent to a second worker (section 4.8).
+    retries: u64,
+    /// Requests each worker completed and their total times, by the
+    /// worker's index (section 13.10).
+    workers: BTreeMap<usize, (u64, Histogram)>,
+    /// Requests handed across in the worker, by the interface they were
+    /// handed to (section 6.14).
+    handoffs: BTreeMap<&'static str, u64>,
 }
 
 /// The request metrics of one edge, fed by the access log as each request
@@ -1181,19 +1310,13 @@ impl Metrics {
     /// labels.
     pub fn begin(&self, app: &str, release: &str) {
         let mut inner = self.inner.lock().expect("metrics poisoned");
-        *inner
-            .in_flight
-            .entry(release_key(app, release))
-            .or_default() += 1;
+        *under(&mut inner.in_flight, [app, release]) += 1;
     }
 
     /// The request begun with these labels has been answered.
     pub fn finish(&self, app: &str, release: &str) {
         let mut inner = self.inner.lock().expect("metrics poisoned");
-        *inner
-            .in_flight
-            .entry(release_key(app, release))
-            .or_default() -= 1;
+        *under(&mut inner.in_flight, [app, release]) -= 1;
     }
 
     /// Requests taken and not yet answered, across every release: what
@@ -1211,17 +1334,28 @@ impl Metrics {
     /// Count a completed request and observe its timings. The queue and
     /// application times are observed only when a worker served it.
     pub fn observe(&self, record: &Record) {
-        let mut inner = self.inner.lock().expect("metrics poisoned");
-        let key = RequestKey {
-            app: record.app.clone(),
-            release: record.release.clone(),
-            group: record.group.clone(),
-            mount: record.mount.clone(),
-            status: format!("{}xx", record.status / 100),
-            reason: record.reason.clone(),
-            client_class: record.client_class.clone(),
+        let status = match record.status / 100 {
+            1 => "1xx",
+            2 => "2xx",
+            3 => "3xx",
+            4 => "4xx",
+            5 => "5xx",
+            other => &format!("{other}xx"),
         };
-        *inner.requests.entry(key).or_default() += 1;
+
+        let mut inner = self.inner.lock().expect("metrics poisoned");
+        *under(
+            &mut inner.requests,
+            [
+                &record.app,
+                &record.release,
+                &record.group,
+                &record.mount,
+                status,
+                &record.reason,
+                &record.client_class,
+            ],
+        ) += 1;
 
         // Sections 13.17 and 13.18: a tunnel's traffic has a family of
         // its own, so the main one takes no listener label. A daemon's
@@ -1232,91 +1366,66 @@ impl Metrics {
             let key = (
                 record.app.clone(),
                 record.listener.clone(),
-                format!("{}xx", record.status / 100),
+                status.to_owned(),
             );
             *inner.tunnel_requests.entry(key).or_default() += 1;
         }
 
-        let by_group = DurationKey {
-            app: record.app.clone(),
-            release: record.release.clone(),
-            group: record.group.clone(),
-        };
-
-        if record.retried {
-            *inner.retries.entry(by_group.clone()).or_default() += 1;
-        }
-
-        if let Some(handoff) = record.handoff {
-            *inner
-                .handoffs
-                .entry((by_group.clone(), handoff))
-                .or_default() += 1;
-        }
-
-        let bytes = inner
-            .bytes
-            .entry((
-                record.app.clone(),
-                record.release.clone(),
-                record.listener.clone(),
-            ))
-            .or_default();
+        let bytes = under(
+            &mut inner.bytes,
+            [&record.app, &record.release, &record.listener],
+        );
         bytes.0 += record.received;
         bytes.1 += record.bytes;
+
+        let group = under(
+            &mut inner.groups,
+            [&record.app, &record.release, &record.group],
+        );
+        group.retries += u64::from(record.retried);
+
+        if let Some(handoff) = record.handoff {
+            *group.handoffs.entry(handoff).or_default() += 1;
+        }
 
         if let Some(index) = record.worker
             && record.websocket.is_none()
         {
-            let worker = inner.workers.entry((by_group.clone(), index)).or_default();
+            let worker = group.workers.entry(index).or_default();
             worker.0 += 1;
             worker.1.observe(record.total);
         }
 
         if record.phases != Phases::default() {
-            inner
-                .phases
-                .entry(by_group.clone())
-                .or_default()
-                .observe(&record.phases);
+            group.phases.get_or_insert_default().observe(&record.phases);
         }
 
         if record.waits != Waits::default() {
-            inner
-                .waits
-                .entry(by_group.clone())
-                .or_default()
-                .observe(&record.waits);
+            group.waits.get_or_insert_default().observe(&record.waits);
         }
 
         if let Some(cpu) = record.cpu {
-            inner
+            group
                 .cpu
-                .entry(by_group.clone())
-                .or_insert_with(|| Histogram::with(&PHASE_BUCKETS))
+                .get_or_insert_with(|| Histogram::with(&PHASE_BUCKETS))
                 .observe(cpu);
         }
 
         if record.client_times != ClientTimes::default() {
-            inner
+            group
                 .clients
-                .entry(by_group.clone())
-                .or_default()
+                .get_or_insert_default()
                 .observe(&record.client_times);
         }
 
+        group.durations.total.observe(record.total);
+
         if record.worker.is_some() {
-            let waited = inner.waited.entry(by_group.clone()).or_default();
+            let waited = group.waited.get_or_insert_default();
             waited.queue.observe(record.queue);
             waited.all.observe(record.waited());
-        }
-
-        let durations = inner.durations.entry(by_group).or_default();
-        durations.total.observe(record.total);
-
-        if record.worker.is_some() {
-            durations.queue.observe(record.queue);
-            durations.application.observe(record.application);
+            group.durations.queue.observe(record.queue);
+            group.durations.application.observe(record.application);
         }
     }
 
@@ -1357,14 +1466,10 @@ impl Metrics {
     /// it, when it closes, under the labels of its handshake's record.
     pub fn count_websocket_bytes(&self, record: &Record, received: u64, sent: u64) {
         let mut inner = self.inner.lock().expect("metrics poisoned");
-        let bytes = inner
-            .bytes
-            .entry((
-                record.app.clone(),
-                record.release.clone(),
-                record.listener.clone(),
-            ))
-            .or_default();
+        let bytes = under(
+            &mut inner.bytes,
+            [&record.app, &record.release, &record.listener],
+        );
         bytes.0 += received;
         bytes.1 += sent;
     }
@@ -1426,7 +1531,9 @@ impl Metrics {
             });
         }
 
-        for (key, durations) in &inner.durations {
+        for (key, group) in &inner.groups {
+            let durations = &group.durations;
+
             for (phase, histogram) in [
                 ("queue", &durations.queue),
                 ("application", &durations.application),
@@ -1438,7 +1545,7 @@ impl Metrics {
             }
         }
 
-        for (key, phases) in &inner.phases {
+        for (key, phases) in groups(&inner, |group| group.phases.as_ref()) {
             for (phase, histogram) in Phases::NAMES.iter().zip(&phases.0) {
                 // A phase no request of the group has had, as the event
                 // loop's for a WSGI group, has no series.
@@ -1456,7 +1563,7 @@ impl Metrics {
         // The wait for a worker is a phase of this family too, in its
         // buckets, as well as of the older one in its own.
 
-        for (key, waited) in &inner.waited {
+        for (key, waited) in groups(&inner, |group| group.waited.as_ref()) {
             let mut labels = key.labels();
             labels.push(("phase".to_owned(), "queue".to_owned()));
             waited
@@ -1464,7 +1571,7 @@ impl Metrics {
                 .samples("muru_request_phase_seconds", &labels, &mut samples);
         }
 
-        for (key, waits) in &inner.waits {
+        for (key, waits) in groups(&inner, |group| group.waits.as_ref()) {
             for (name, histogram) in [
                 ("muru_request_gil_wait_seconds", &waits.gil_wait),
                 ("muru_request_gc_pause_seconds", &waits.gc_pause),
@@ -1479,17 +1586,17 @@ impl Metrics {
             }
         }
 
-        for (key, histogram) in &inner.cpu {
+        for (key, histogram) in groups(&inner, |group| group.cpu.as_ref()) {
             histogram.samples("muru_request_cpu_seconds", &key.labels(), &mut samples);
         }
 
-        for (key, waited) in &inner.waited {
+        for (key, waited) in groups(&inner, |group| group.waited.as_ref()) {
             waited
                 .all
                 .samples("muru_request_wait_seconds", &key.labels(), &mut samples);
         }
 
-        for (key, clients) in &inner.clients {
+        for (key, clients) in groups(&inner, |group| group.clients.as_ref()) {
             for (name, histogram) in [
                 ("muru_request_read_seconds", &clients.read),
                 ("muru_response_send_blocked_seconds", &clients.send_blocked),
@@ -1504,11 +1611,17 @@ impl Metrics {
             }
         }
 
-        for (key, count) in &inner.retries {
+        for (key, group) in &inner.groups {
+            // A group with no request sent again has no series.
+
+            if group.retries == 0 {
+                continue;
+            }
+
             samples.push(Sample {
                 name: "muru_request_retries_total".to_owned(),
                 labels: key.labels(),
-                value: *count as f64,
+                value: group.retries as f64,
             });
         }
 
@@ -1553,7 +1666,14 @@ impl Metrics {
             );
         }
 
-        for ((key, to), count) in &inner.handoffs {
+        let handoffs = inner.groups.iter().flat_map(|(key, group)| {
+            group
+                .handoffs
+                .iter()
+                .map(move |(to, count)| (key, to, count))
+        });
+
+        for (key, to, count) in handoffs {
             let mut labels = key.labels();
             labels.push(("to".to_owned(), (*to).to_owned()));
             samples.push(Sample {
@@ -1583,11 +1703,11 @@ impl Metrics {
             });
         }
 
-        for ((app, release, listener), (received, sent)) in &inner.bytes {
+        for (key, (received, sent)) in &inner.bytes {
             let labels = [
-                ("app", app.as_str()),
-                ("release", release.as_str()),
-                ("listener", listener.as_str()),
+                ("app", key.app.as_str()),
+                ("release", key.release.as_str()),
+                ("listener", key.listener.as_str()),
             ];
             samples.push(Sample::new(
                 "muru_request_bytes_total",
@@ -1601,7 +1721,14 @@ impl Metrics {
             ));
         }
 
-        for ((key, index), (count, histogram)) in &inner.workers {
+        let workers = inner.groups.iter().flat_map(|(key, group)| {
+            group
+                .workers
+                .iter()
+                .map(move |(index, counted)| (key, index, counted))
+        });
+
+        for (key, index, (count, histogram)) in workers {
             let mut labels = key.labels();
             labels.push(("worker".to_owned(), index.to_string()));
             samples.push(Sample {
@@ -1738,11 +1865,15 @@ pub fn signal_histogram(
     samples
 }
 
-fn release_key(app: &str, release: &str) -> ReleaseKey {
-    ReleaseKey {
-        app: app.to_owned(),
-        release: release.to_owned(),
-    }
+/// Each group that has what `part` takes of it, with that.
+fn groups<'a, T: 'a>(
+    inner: &'a Inner,
+    part: impl Fn(&'a Group) -> Option<&'a T> + 'a,
+) -> impl Iterator<Item = (&'a DurationKey, &'a T)> {
+    inner
+        .groups
+        .iter()
+        .filter_map(move |(key, group)| Some((key, part(group)?)))
 }
 
 /// How opening a connection to a worker went (section 11.1).
@@ -1889,6 +2020,9 @@ impl Connects {
 #[derive(Debug, Default)]
 pub struct QueueTally {
     sides: Mutex<BTreeMap<&'static str, Queue>>,
+    /// The requests that were not let wait, by the limit that refused
+    /// them, in the order of `queue::Limit::ALL`.
+    refused: [AtomicU64; 4],
 }
 
 /// The requests that wait for one side now, and what all have waited
@@ -1953,6 +2087,11 @@ impl QueueTally {
         }
     }
 
+    /// A request was not let wait, by this limit (issue 1509).
+    pub fn refuse(&self, limit: crate::queue::Limit) {
+        self.refused[limit as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// How many requests wait for the side now, and how long all that
     /// have waited for it did.
     #[cfg(test)]
@@ -1963,7 +2102,8 @@ impl QueueTally {
             .unwrap_or_default()
     }
 
-    /// `muru_queue_waiting_seconds_total` for each side.
+    /// `muru_queue_waiting_seconds_total` for each side, and
+    /// `muru_queue_refused_total` for each limit.
     fn samples(&self, labels: &[(String, String)], into: &mut Vec<Sample>) {
         let now = Instant::now();
 
@@ -1974,6 +2114,16 @@ impl QueueTally {
                 name: "muru_queue_waiting_seconds_total".to_owned(),
                 labels: with_side,
                 value: queue.by(now).as_secs_f64(),
+            });
+        }
+
+        for (limit, refused) in crate::queue::Limit::ALL.iter().zip(&self.refused) {
+            let mut with_limit = labels.to_vec();
+            with_limit.push(("limit".to_owned(), limit.name().to_owned()));
+            into.push(Sample {
+                name: "muru_queue_refused_total".to_owned(),
+                labels: with_limit,
+                value: refused.load(Ordering::Relaxed) as f64,
             });
         }
     }
@@ -2022,13 +2172,18 @@ impl Queues {
         )
     }
 
-    /// `muru_queue_waiting_seconds_total` for every group there has
-    /// been.
+    /// The waits and the refusals of every group there has been. The
+    /// group of no application, which an edge with no routing yet has, is
+    /// left out.
     fn samples(&self) -> Vec<Sample> {
         let groups = self.groups.lock().expect("queues poisoned");
         let mut samples = Vec::new();
 
         for ((app, release, group), tally) in groups.iter() {
+            if app.is_empty() {
+                continue;
+            }
+
             let labels = [
                 ("app".to_owned(), app.clone()),
                 ("release".to_owned(), release.clone()),
@@ -2049,6 +2204,8 @@ pub struct GroupTallies {
     pub connects: Option<Arc<ConnectTally>>,
     /// The waits for a slot of them.
     pub queue: Option<Arc<QueueTally>>,
+    /// How many requests may wait for one (issue 1509).
+    pub rooms: crate::queue::Rooms,
 }
 
 impl GroupTallies {
@@ -2057,6 +2214,7 @@ impl GroupTallies {
         Self {
             connects: Some(CONNECTS.tally(app, release, group)),
             queue: Some(QUEUES.tally(app, release, group)),
+            rooms: crate::queue::Rooms::of(app, release, group),
         }
     }
 }
@@ -2211,6 +2369,24 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     samples.extend(CONNECTS.samples());
     samples.extend(QUEUES.samples());
 
+    // Issue 1509: how many requests may wait, where a limit is set.
+
+    let mut limits = Vec::new();
+    let mut limited: Vec<String> = Vec::new();
+    let mut limit =
+        |of: crate::queue::Limit, labels: &[(&str, &str)], room: &crate::queue::Room| {
+            if room.limit() > 0 {
+                let mut labels = labels.to_vec();
+                labels.push(("limit", of.name()));
+                limits.push(Sample::new(
+                    "muru_queue_limit",
+                    &labels,
+                    room.limit() as f64,
+                ));
+            }
+        };
+    limit(crate::queue::Limit::Edge, &[], &crate::queue::edge());
+
     for pools in routing.app_pools() {
         let (app, release) = pools.labels();
 
@@ -2219,6 +2395,15 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
 
         if pools.server().is_some() {
             continue;
+        }
+
+        if !limited.iter().any(|seen| seen == app) {
+            limited.push(app.to_owned());
+            limit(
+                crate::queue::Limit::App,
+                &[("app", app)],
+                &crate::queue::app_room(app),
+            );
         }
 
         for (group, pool) in pools.pools() {
@@ -2233,6 +2418,16 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
                 &labels,
                 pool.waiting() as f64,
             ));
+            samples.push(Sample::new(
+                "muru_queue_behind",
+                &labels,
+                f64::from(u8::from(pool.shortened().is_some())),
+            ));
+            limit(
+                crate::queue::Limit::Group,
+                &labels,
+                &crate::queue::group_room(app, release, &group),
+            );
 
             // Section 5.1: a request is held against the side that runs
             // it, so a group has a series for each side its workers have,
@@ -2300,6 +2495,8 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
         }
     }
 
+    samples.extend(limits);
+
     for upstream in routing.upstreams() {
         samples.extend(upstream.samples());
     }
@@ -2349,8 +2546,9 @@ pub fn exported(mode: Mode, samples: impl IntoIterator<Item = Sample>) -> Vec<Sa
 }
 
 /// Fold samples from several sources into one set: counters and gauges
-/// with the same name and labels are summed, and of the snapshot version
-/// and the age of the oldest request it is the highest reported.
+/// with the same name and labels are summed, and of the snapshot version,
+/// the age of the oldest request and how many may wait it is the highest
+/// reported.
 pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
     let mut folded: Vec<Sample> = Vec::new();
 
@@ -2362,7 +2560,10 @@ pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
             Some(seen)
                 if matches!(
                     sample.name.as_str(),
-                    "muru_snapshot_version" | "muru_request_oldest_seconds"
+                    "muru_snapshot_version"
+                        | "muru_request_oldest_seconds"
+                        | "muru_queue_limit"
+                        | "muru_queue_behind"
                 ) =>
             {
                 seen.value = seen.value.max(sample.value);
@@ -2990,8 +3191,28 @@ mod tests {
         assert_eq!(tally.only_side(), "");
         let mut samples = Vec::new();
         tally.samples(&[], &mut samples);
-        assert_eq!(samples.len(), 2);
+        assert_eq!(samples.len(), 6);
         assert_eq!(samples[1].value, 0.0);
+
+        // Those that were not let wait are counted by the limit that
+        // refused them.
+
+        tally.refuse(crate::queue::Limit::App);
+        samples.clear();
+        tally.samples(&[], &mut samples);
+        let refused: Vec<(String, f64)> = samples[2..]
+            .iter()
+            .map(|sample| (sample.labels[0].1.clone(), sample.value))
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                ("wait".to_owned(), 0.0),
+                ("group".to_owned(), 0.0),
+                ("app".to_owned(), 1.0),
+                ("edge".to_owned(), 0.0)
+            ]
+        );
     }
 
     #[test]
@@ -3195,6 +3416,81 @@ mod tests {
         let two_and_a_half = text.find(&line("total", "2.5")).expect("2.5");
         let inf = text.find(&line("total", "+Inf")).expect("+Inf");
         assert!(two_and_a_half < ten && ten < inf);
+    }
+
+    #[test]
+    fn an_observation_of_a_bound_is_within_it_and_one_past_the_last_is_in_none() {
+        const BOUNDS: [(f64, &str); 2] = [(0.5, "0.5"), (1.0, "1")];
+        let mut histogram = Histogram::with(&BOUNDS);
+
+        for milliseconds in [0, 500, 501, 1000, 1001] {
+            histogram.observe(Duration::from_millis(milliseconds));
+        }
+
+        let mut samples = Vec::new();
+        histogram.samples("seconds", &[], &mut samples);
+        let values: Vec<f64> = samples
+            .iter()
+            .filter(|sample| sample.name == "seconds_bucket")
+            .map(|sample| sample.value)
+            .collect();
+        assert_eq!(values, [2.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn a_request_is_counted_under_its_own_labels_whatever_was_counted_before() {
+        // The labels are looked up by the request's own texts, which have
+        // to find the key made of copies of them and no other: here they
+        // run together the same, and come in no order.
+
+        let metrics = Metrics::default();
+        let named = [
+            ("b", "a"),
+            ("ab", "c"),
+            ("a", "bc"),
+            ("", "abc"),
+            ("abc", ""),
+        ];
+
+        for (times, (app, release)) in named.iter().enumerate() {
+            for _ in 0..=times {
+                let mut served = record(200, "", Some(0), 5);
+                served.app = (*app).to_owned();
+                served.release = (*release).to_owned();
+                metrics.begin(app, release);
+                metrics.observe(&served);
+            }
+        }
+
+        let samples = metrics.samples();
+
+        for name in [
+            "muru_requests_total",
+            "muru_request_duration_seconds_count",
+            "muru_requests_in_flight",
+        ] {
+            for (times, (app, release)) in named.iter().enumerate() {
+                let label = |sample: &Sample, wanted: &str| {
+                    sample
+                        .labels
+                        .iter()
+                        .find(|(name, _)| name == wanted)
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or_default()
+                };
+                let found: Vec<f64> = samples
+                    .iter()
+                    .filter(|sample| {
+                        sample.name == name
+                            && label(sample, "app") == *app
+                            && label(sample, "release") == *release
+                            && matches!(label(sample, "phase").as_str(), "" | "total")
+                    })
+                    .map(|sample| sample.value)
+                    .collect();
+                assert_eq!(found, [(times + 1) as f64], "{name} of {app:?} {release:?}");
+            }
+        }
     }
 
     #[test]

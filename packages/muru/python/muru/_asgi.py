@@ -1,16 +1,19 @@
 """The worker's event loop and the ASGI lifespan (design specification section 6.6).
 
-One asyncio loop runs on its own thread, started after the fork. The native
-extension schedules a task on it for each request, with the scope it built
-and a channel whose ``receive`` and ``send`` the application calls; what
-happens on the loop is here. The lifespan protocol runs once per worker,
-before it accepts requests and again when it drains.
+One event loop, asyncio's own or uvloop's, runs on its own thread, started
+after the fork. The native extension schedules a task on it for each
+request, with the scope it built and a channel whose ``receive`` and
+``send`` the application calls; what happens on the loop is here. The
+lifespan protocol runs once per worker, before it accepts requests and
+again when it drains.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib
 import math
+import socket
 import sys
 import threading
 import time
@@ -23,11 +26,15 @@ from muru import logging as muru_logging
 from muru._context import _request_id
 
 __all__ = [
+    "EVENT_LOOPS",
     "Lifespan",
     "LifespanFailed",
     "Loop",
     "current_loop",
     "heartbeat",
+    "load_uvloop",
+    "loop_name",
+    "new_event_loop",
     "register",
     "runner",
     "start_handoff",
@@ -59,6 +66,80 @@ POOL_ASGIREF = 2
 # The thread limit anyio starts with, which the worker's replaces.
 
 ANYIO_DEFAULT_THREADS = 40
+
+
+# Section 6.6: the event loops the `loop` setting names.
+
+EVENT_LOOPS = ("asyncio", "uvloop")
+
+
+def load_uvloop() -> Any:
+    """Import uvloop from the project's environment.
+
+    Raises with what to do when it is not there: a release that asks for
+    uvloop never runs on another loop instead (section 6.6).
+    """
+
+    try:
+        return importlib.import_module("uvloop")
+    except ImportError as error:
+        raise RuntimeError(
+            'loop = "uvloop" needs the uvloop package in the project\'s environment; '
+            f"add it to the project's dependencies ({error})"
+        ) from error
+
+
+def new_event_loop(kind: str = "asyncio") -> asyncio.AbstractEventLoop:
+    """Make the event loop the `loop` setting names.
+
+    uvloop's is made directly, whatever event loop policy is in force.
+    asyncio's is what ``asyncio.new_event_loop`` gives, which follows a
+    policy the application has set, and is refused if a worker could not
+    wake it.
+    """
+
+    if kind == "uvloop":
+        loop: asyncio.AbstractEventLoop = load_uvloop().new_event_loop()
+        return loop
+
+    made = asyncio.new_event_loop()
+
+    try:
+        check_watches_descriptors(made)
+    except RuntimeError:
+        made.close()
+        raise
+
+    return made
+
+
+def check_watches_descriptors(loop: asyncio.AbstractEventLoop) -> None:
+    """Refuse a loop that cannot watch a descriptor.
+
+    That is how a worker tells the loop that something has come for a
+    request (section 6.6), so on such a loop a request would wait for ever.
+    """
+
+    watched, other = socket.socketpair()
+
+    with watched, other:
+        try:
+            loop.add_reader(watched, lambda: None)
+            loop.remove_reader(watched)
+        except (AttributeError, NotImplementedError) as error:
+            raise RuntimeError(
+                f"the event loop {loop_name(loop)}, which the application's event loop policy "
+                "makes, cannot be used: it does not support add_reader(), which Muru needs; "
+                'remove the policy, or set loop = "uvloop"'
+            ) from error
+
+
+def loop_name(loop: asyncio.AbstractEventLoop) -> str:
+    """Return the name of the event loop in use: asyncio, uvloop, or its class if another."""
+
+    kind = type(loop)
+    package = kind.__module__.partition(".")[0]
+    return package if package in EVENT_LOOPS else f"{kind.__module__}.{kind.__qualname__}"
 
 
 def heartbeat(loop: asyncio.AbstractEventLoop) -> None:
@@ -138,8 +219,8 @@ class SyncPool(ThreadPoolExecutor):
 class Loop:
     """The worker's event loop, running on a thread of its own."""
 
-    def __init__(self, sync_threads: int = 8) -> None:
-        self.loop = asyncio.new_event_loop()
+    def __init__(self, sync_threads: int = 8, kind: str = "asyncio") -> None:
+        self.loop = new_event_loop(kind)
         self.thread = threading.Thread(target=self._run, name="muru-loop", daemon=True)
         self.started = threading.Event()
 
@@ -531,9 +612,11 @@ def stop_registered(deadline: float | None = None) -> None:
 async def _serve(app: ASGIApp, scope: MutableMapping[str, Any], channel: Any) -> None:
     """Run one request's application against its channel, and end it."""
 
-    # The request's wait for the event loop ends here.
+    # The request's wait for the event loop ends here. One whose client has
+    # gone by now is not started.
 
-    channel.running()
+    if not channel.running():
+        return
 
     extensions = scope.get("extensions") or {}
     _request_id.set(extensions.get("muru", {}).get("request_id"))

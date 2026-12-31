@@ -6,6 +6,7 @@ a trusted proxy), and the counts reach the metrics."""
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import os
 import socket
@@ -288,6 +289,69 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
             output
         ), output
         assert f"(pid {os.getpid()}); choose another listener, or stop it" in output, output
+    finally:
+        daemon.stop()
+
+
+def test_a_request_head_is_held_to_the_limit_to_the_byte(tmp_path: Path) -> None:
+    """A head of `max_header_bytes` is served and one a byte larger is not
+    (issue 1470), however its bytes are divided into reads."""
+
+    default, guide, small = support.free_port(), support.free_port(), support.free_port()
+    daemon = start_daemon(
+        tmp_path,
+        listeners=[(default, False), (guide, False)],
+        config_extra=(
+            "\n[listener.limits]\nmax_header_bytes = '16KB'\n"
+            f"\n[[listener]]\naddress = '127.0.0.1:{small}'\n"
+            "\n[listener.limits]\nmax_header_bytes = '2KB'\n"
+        ),
+    )
+
+    def status(port: int, size: int, piece: int) -> int:
+        """The status a head of `size` bytes gets, sent `piece` at a time."""
+
+        start = b"GET /catalog HTTP/1.1\r\nHost: localhost\r\nX-Big: "
+        end = b"\r\n\r\n"
+        head = start + b"a" * (size - len(start) - len(end)) + end
+        assert len(head) == size
+
+        with connect(port) as sock:
+            answer = b""
+
+            # A head refused part way is answered, and its connection
+            # closed, before the rest of it has been sent.
+
+            with contextlib.suppress(ConnectionError):
+                for offset in range(0, size, piece):
+                    sock.sendall(head[offset : offset + piece])
+
+            with contextlib.suppress(ConnectionError):
+                while b"\r\n\r\n" not in answer and (chunk := sock.recv(65536)):
+                    answer += chunk
+
+        status_line, _, rest = answer.partition(b"\r\n")
+        refused = b" 431 " in status_line
+        assert refused == (b"connection: close" in rest.lower()), answer[:200]
+        return int(status_line.split(b" ")[1]) if status_line else 0
+
+    try:
+        daemon.deploy("shop", SHOP, "--processes", "1")
+        wrong = []
+
+        for port, limit in ((default, 64 << 10), (guide, 16 << 10), (small, 2 << 10)):
+            for size in (limit - 1, limit, limit + 1, limit + 600, limit * 9 // 8, limit * 2):
+                for piece in (size, 1000):
+                    expected = 200 if size <= limit else 431
+                    got = status(port, size, piece)
+
+                    # A reset can overtake the answer to a head that was
+                    # refused with some of it still to be sent.
+
+                    if got != expected and not (got == 0 and expected == 431 and piece < size):
+                        wrong.append((limit, size - limit, piece, got))
+
+        assert wrong == []
     finally:
         daemon.stop()
 

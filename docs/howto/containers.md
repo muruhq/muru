@@ -516,13 +516,14 @@ caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIM
 | `--runtime-dir DIR` | the build record's `runtime_dir`, else `/opt/muru` | where the image holds the runtime library; no key in the serve table |
 | `--spool-quota SIZE` | 1GB | the most request bodies spooled to disk at once |
 | `--max-body-size SIZE` | 100MB | the largest request body the application may ask for: a cap, also `MURU_SERVE_MAX_BODY_SIZE` and `max_body_size` in `[serve.limits]` |
+| `--max-queued-requests N` | 500 | how many [requests may wait](timeouts.md#how-many-requests-may-wait) for a worker at once, 0 for no limit; one more is answered 503 at once |
 | `--websocket-max-message-size SIZE` | 64MB | the largest [WebSocket message](asgi.md#websockets) the application may ask for a client to send: a cap, also `MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE` and `websocket_max_message_size` in `[serve.limits]` |
 | `--timeout NAME=DURATION` | | a timeout by name, repeatable, also `MURU_SERVE_TIMEOUT`: `queue`, `deadline`, `body_idle` and `response_idle` are caps on what the application asks, as the keys of `[serve.limits]` are, and the others are values |
 | `--shutdown-delay DURATION` | `0s` | how long the listener keeps accepting after SIGTERM; see [stopping](#stopping) |
 | `--shutdown-budget DURATION` | `8s` | how long the whole stop may take, the delay included |
 | `--trusted-proxy ADDRESS` | loopback peers' headers | a proxy whose forwarding headers are applied: an address, a CIDR range, or `loopback`, `private` or `unix`, repeatable; see [behind a proxy](behind-a-proxy.md) |
 
-`--interface`, `--factory`, `--sync-threads`, `--concurrency`,
+`--interface`, `--factory`, `--sync-threads`, `--loop`, `--concurrency`,
 `--preload`, `--hooks`, `--max-requests`,
 `--max-lifetime`, `--max-surge`, `--max-unavailable`, `--memory`, the
 connection limits, `--static`, `--no-compression` and
@@ -606,6 +607,21 @@ Muru calls `gc.freeze()` before each fork, which stops the garbage
 collector's writes, but not the reference counts'. So plan for each
 worker to end up holding a copy of the host's memory, as well as what it
 allocates itself.
+
+Requests that wait for a worker take their memory from the headroom, about
+44 KB each and up to three times that in an overload, when they come and go
+quickly. At most 500 wait at once by default, [and one more is answered
+503](timeouts.md#how-many-requests-may-wait). In an overload of a minute that
+took muructl and the edge from 27 MB to 90 MB, which is within the headroom
+of the smallest container. 1,000 took them to 130 MB, which is not, and the
+memory guard would then replace workers for memory that the edge holds.
+
+An application that is sent larger bursts and answers them quickly can let
+more wait, in a container with the memory for it:
+
+```
+docker run --memory 2g -e MURU_SERVE_MAX_QUEUED_REQUESTS=1000 registry.example.com/shop
+```
 
 ### The memory guard
 
@@ -872,7 +888,7 @@ in `spool/` under the run directory, within `--spool-quota`, and
 [data directory](#keeping-data).
 
 `--processes` sizes the default group. A named group's own `processes`, `threads`, `sync_threads` and
-`concurrency` size its workers, and a group that leaves one out takes
+`concurrency` size its workers, as its `loop` chooses their event loop, and a group that leaves one out takes
 the release's.
 
 `/readyz` counts each group: every group needs `--min-ready` workers

@@ -323,6 +323,17 @@ with `--fix`; the formatters keep what it inserts.
 - ADRs are append-only. Never edit the decision in an existing record; add a
   new one that supersedes it and set the old record's status to superseded.
 
+- Take the documentation's performance figures only from a `muructl` built
+  by `just pgo`, with the profile-guided optimization a release has, and
+  never from `cargo build --release`, which is slower than what users
+  install. The scripts in `bench/pages/` run that build by default: do not
+  set `MURUCTL` to a plain one for them, and run `just pgo` again when the
+  code has changed since. To compare two builds, build both the same way.
+
+- When the edge learns to do something a busy site does on every request,
+  add it to the training load in `packaging/pgo/train.py`. The compiler
+  makes code the training never runs small instead of fast.
+
 - Add a changelog fragment under `changelog.d/` for user-visible changes
   (see `changelog.d/README.md`), and keep generated references (CLI,
   configuration, API) up to date by running their generators.
@@ -345,6 +356,7 @@ with `--fix`; the formatters keep what it inserts.
 | `just test-docker` | Container scenarios (needs a container runtime) |
 | `just test-linux` | Linux suites inside the development container |
 | `just bench` | Performance scenarios against other servers (see bench/README.md; Linux for real numbers) |
+| `just pgo` | Build muructl as a release does, with profile-guided optimization, as `target/pgo/muructl`; what the documentation's benchmarks run |
 | `just docs` | Build the documentation from nothing, as CI does, with warnings as errors |
 | `just mostlyclean` | Remove the dev profile's build output from the checkout, and from the Linux VM when it is running |
 | `just changelog-draft` | Preview the changelog the fragments would produce |
@@ -369,6 +381,7 @@ on macOS, but it must not be skipped silently when it could have run.
 | `crates/` | Rust workspace crates (section 14.1 of the specification) |
 | `proto/` | Worker and admin protocol definitions |
 | `packages/` | The two PyPI distributions; `packages/muru/python/muru/` holds the runtime library's Python sources |
+| `packaging/` | Service files, the development scripts, and in `pgo/` the training load of muructl's profile-guided optimization |
 | `docs/` | Sphinx documentation, including the specification and ADRs |
 | `tests/` | Python, integration and conformance tests and fixture applications |
 | `changelog.d/` | towncrier changelog fragments |
