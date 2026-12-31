@@ -104,8 +104,15 @@ const OWN_REASONS: &[(&str, &str, &str, Capped)] = &[
         "--timeout hard=",
         Capped::No,
     ),
+    ("queue_full", "max_queued_requests", "", Capped::No),
     (
-        "queue_full",
+        "queue_too_slow",
+        "queue_timeout",
+        "--timeout queue=",
+        Capped::Timeout,
+    ),
+    (
+        "queue_timeout",
         "queue_timeout",
         "--timeout queue=",
         Capped::Timeout,

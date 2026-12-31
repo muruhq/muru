@@ -438,7 +438,7 @@ impl AsgiToWsgi {
             };
 
             // Section 6.14: a request that waited for a thread past its
-            // deadline is answered 503 queue_full.
+            // deadline is answered 503 queue_timeout.
 
             if past_deadline(head.deadline_unix_ms) {
                 sink.send(
@@ -446,7 +446,7 @@ impl AsgiToWsgi {
                     Outgoing::Abort {
                         error: "the request waited past its deadline for an application thread"
                             .to_owned(),
-                        reason: "queue_full".to_owned(),
+                        reason: "queue_timeout".to_owned(),
                         detail: String::new(),
                     },
                 );

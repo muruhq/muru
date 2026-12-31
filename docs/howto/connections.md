@@ -27,6 +27,14 @@ max_requests_per_connection = 1000
 max_concurrent_streams = 256
 ```
 
+How many requests may wait for a worker is a limit of its own,
+[`max_queued_requests`](timeouts.md#how-many-requests-may-wait), 2500 for
+the whole edge by default. It goes in the same `[limits]` table and not in
+a listener's. An open connection with no request on it costs little, so to
+bound memory in an overload lower `max_queued_requests` and not
+`max_connections`: an HTTP/2 connection can carry many requests, and most
+of the open connections may be idle.
+
 ## A listener's own limits
 
 A `[[listener]]` entry takes a `limits` table with the same keys, and

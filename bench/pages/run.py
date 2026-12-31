@@ -203,6 +203,8 @@ class Variant:
     backpressure: int = 0
     tls: bool = False
     worker_connections: int = 0
+    max_queued: int | None = None
+    limit_concurrency: int = 0
     own_sockets: bool = False
     loop: str = "uvloop"
     processes: int = WORKERS
@@ -318,6 +320,11 @@ class Variant:
                 "--loop",
                 self.loop,
                 "--no-access-log",
+                *(
+                    ["--limit-concurrency", str(self.limit_concurrency)]
+                    if self.limit_concurrency
+                    else []
+                ),
                 "--log-level",
                 "warning",
                 "pages_app:asgi",
@@ -445,6 +452,9 @@ class Variant:
 
         if self.concurrency:
             command += ["--concurrency", str(self.concurrency)]
+
+        if self.max_queued is not None:
+            command += ["--max-queued-requests", str(self.max_queued)]
 
         return command
 
@@ -972,7 +982,7 @@ def oha_command(
     """
 
     command = ["oha", "-z", f"{seconds}s", "-c", str(connections), "--no-tui"]
-    command += ["--output-format", "json"]
+    command += ["--output-format", "json", "--stats-success-breakdown"]
 
     if rate:
         command += ["-q", str(max(1, round(rate)))]
@@ -1172,9 +1182,16 @@ def cell(
             spread = server.connections()
 
         report = json.loads(load.communicate()[0])
-        latency = report["latencyPercentiles"]
         summary = report["summary"]
         responses = report.get("statusCodeDistribution", {})
+        good = responses.get("200", 0)
+
+        # What counts is the requests answered 200. oha's own rate counts
+        # those that a server refused, and those still waiting when the time
+        # was up, as well, and its times count the refusals.
+
+        latency = report["latencyPercentilesSuccessful"]
+        average = summary["average"] if good == sum(responses.values()) else None
 
         # A load that no response came back for has no times: oha gives
         # null for each, and so does the cell.
@@ -1184,15 +1201,15 @@ def cell(
 
         runs.append(
             {
-                "rps": summary["requestsPerSec"],
-                "mean_ms": ms(summary["average"]),
+                "rps": good / summary["total"],
+                "mean_ms": ms(average),
                 "p50_ms": ms(latency["p50"]),
                 "p90_ms": ms(latency["p90"]),
                 "p95_ms": ms(latency["p95"]),
                 "p99_ms": ms(latency["p99"]),
                 "percentiles_ms": {name: ms(value) for name, value in latency.items()},
                 "success": summary["successRate"],
-                "ok": responses.get("200", 0),
+                "ok": good,
                 "responses": sum(responses.values()),
                 "statuses": responses,
                 "errors": report.get("errorDistribution", {}),

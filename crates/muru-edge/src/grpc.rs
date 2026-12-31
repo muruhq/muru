@@ -352,14 +352,26 @@ pub(crate) async fn handle(
 
         let acquired = tokio::time::timeout(
             queue_timeout.saturating_sub(queued.elapsed()),
-            pool.acquire_avoiding(&head.mount, avoid, false, &mut opening),
+            pool.acquire_avoiding(
+                &head.mount,
+                avoid,
+                false,
+                limits.queue_timeout,
+                &mut opening,
+            ),
         )
         .await;
         recording.waited(queued);
 
         let lease = match acquired {
             Ok(Ok(lease)) => lease,
-            Ok(Err(error)) => {
+            Ok(Err(
+                refused @ (crate::link::Unserved::QueueFull | crate::link::Unserved::QueueTooSlow),
+            )) => {
+                let status = Status::new(code::UNAVAILABLE, refused.reason().1);
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+            Ok(Err(crate::link::Unserved::NoWorker(error))) => {
                 tracing::warn!(%error, "no worker connection for a gRPC call");
                 let status = Status::new(
                     code::UNAVAILABLE,

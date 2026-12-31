@@ -59,6 +59,7 @@ pub fn report(log: &AccessLog, routing: &Routing, app: &str, limit: usize) -> pb
             entry.threads = workers.iter().any(|worker| worker.threads > 0);
             entry.threads_of = clamp(workers.iter().map(|worker| worker.threads).sum());
             entry.event_loop = workers.iter().any(|worker| worker.loop_slots > 0);
+            entry.queue_wait_ms = pool.shortened().map(millis);
         }
     }
 
@@ -201,6 +202,7 @@ pub fn admin_list(report: pb::Requests) -> admin::RequestList {
                 group: group.group,
                 queued: group.queued,
                 queued_oldest_ms: group.queued_oldest_ms,
+                queue_wait_ms: group.queue_wait_ms,
                 threads: group.threads,
                 threads_busy: group.threads_busy,
                 threads_of: group.threads_of,

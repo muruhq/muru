@@ -25,46 +25,46 @@
 <text x="148.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">A loop</text>
 <path d="M76.0,302.0 V274.3 Q76.0,270.3 80.0,270.3 H106.0 Q110.0,270.3 110.0,274.3 V302.0 Z" fill="#a9cbf4"/>
 <text x="93.0" y="266.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
-<path d="M112.0,302.0 V238.2 Q112.0,234.2 116.0,234.2 H142.0 Q146.0,234.2 146.0,238.2 V302.0 Z" fill="#6ba6ec"/>
-<text x="129.0" y="230.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.1</text>
-<path d="M148.0,302.0 V173.2 Q148.0,169.2 152.0,169.2 H178.0 Q182.0,169.2 182.0,173.2 V302.0 Z" fill="#257de0"/>
-<text x="165.0" y="165.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.2</text>
-<path d="M184.0,302.0 V148.3 Q184.0,144.3 188.0,144.3 H214.0 Q218.0,144.3 218.0,148.3 V302.0 Z" fill="#124d94"/>
-<text x="201.0" y="140.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">5.0</text>
+<path d="M112.0,302.0 V237.6 Q112.0,233.6 116.0,233.6 H142.0 Q146.0,233.6 146.0,237.6 V302.0 Z" fill="#6ba6ec"/>
+<text x="129.0" y="229.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.2</text>
+<path d="M148.0,302.0 V171.6 Q148.0,167.6 152.0,167.6 H178.0 Q182.0,167.6 182.0,171.6 V302.0 Z" fill="#257de0"/>
+<text x="165.0" y="163.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.2</text>
+<path d="M184.0,302.0 V146.3 Q184.0,142.3 188.0,142.3 H214.0 Q218.0,142.3 218.0,146.3 V302.0 Z" fill="#124d94"/>
+<text x="201.0" y="138.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">5.0</text>
 <text x="320.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Objects of its own</text>
 <path d="M248.0,302.0 V274.3 Q248.0,270.3 252.0,270.3 H278.0 Q282.0,270.3 282.0,274.3 V302.0 Z" fill="#a9cbf4"/>
 <text x="265.0" y="266.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
-<path d="M284.0,302.0 V242.7 Q284.0,238.7 288.0,238.7 H314.0 Q318.0,238.7 318.0,242.7 V302.0 Z" fill="#6ba6ec"/>
-<text x="301.0" y="234.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
-<path d="M320.0,302.0 V180.9 Q320.0,176.9 324.0,176.9 H350.0 Q354.0,176.9 354.0,180.9 V302.0 Z" fill="#257de0"/>
-<text x="337.0" y="172.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.9</text>
-<path d="M356.0,302.0 V163.8 Q356.0,159.8 360.0,159.8 H386.0 Q390.0,159.8 390.0,163.8 V302.0 Z" fill="#124d94"/>
-<text x="373.0" y="155.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.5</text>
+<path d="M284.0,302.0 V242.4 Q284.0,238.4 288.0,238.4 H314.0 Q318.0,238.4 318.0,242.4 V302.0 Z" fill="#6ba6ec"/>
+<text x="301.0" y="234.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
+<path d="M320.0,302.0 V180.2 Q320.0,176.2 324.0,176.2 H350.0 Q354.0,176.2 354.0,180.2 V302.0 Z" fill="#257de0"/>
+<text x="337.0" y="172.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.0</text>
+<path d="M356.0,302.0 V163.0 Q356.0,159.0 360.0,159.0 H386.0 Q390.0,159.0 390.0,163.0 V302.0 Z" fill="#124d94"/>
+<text x="373.0" y="155.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.5</text>
 <text x="492.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Shared objects</text>
 <path d="M420.0,302.0 V274.3 Q420.0,270.3 424.0,270.3 H450.0 Q454.0,270.3 454.0,274.3 V302.0 Z" fill="#a9cbf4"/>
 <text x="437.0" y="266.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
-<path d="M456.0,302.0 V251.1 Q456.0,247.1 460.0,247.1 H486.0 Q490.0,247.1 490.0,251.1 V302.0 Z" fill="#6ba6ec"/>
-<text x="473.0" y="243.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.7</text>
-<path d="M492.0,302.0 V233.3 Q492.0,229.3 496.0,229.3 H522.0 Q526.0,229.3 526.0,233.3 V302.0 Z" fill="#257de0"/>
-<text x="509.0" y="225.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.3</text>
-<path d="M528.0,302.0 V222.1 Q528.0,218.1 532.0,218.1 H558.0 Q562.0,218.1 562.0,222.1 V302.0 Z" fill="#124d94"/>
-<text x="545.0" y="214.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.6</text>
+<path d="M456.0,302.0 V250.9 Q456.0,246.9 460.0,246.9 H486.0 Q490.0,246.9 490.0,250.9 V302.0 Z" fill="#6ba6ec"/>
+<text x="473.0" y="242.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.7</text>
+<path d="M492.0,302.0 V232.9 Q492.0,228.9 496.0,228.9 H522.0 Q526.0,228.9 526.0,232.9 V302.0 Z" fill="#257de0"/>
+<text x="509.0" y="224.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.3</text>
+<path d="M528.0,302.0 V221.7 Q528.0,217.7 532.0,217.7 H558.0 Q562.0,217.7 562.0,221.7 V302.0 Z" fill="#124d94"/>
+<text x="545.0" y="213.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.7</text>
 <text x="664.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">A shared lock</text>
 <path d="M592.0,302.0 V274.3 Q592.0,270.3 596.0,270.3 H622.0 Q626.0,270.3 626.0,274.3 V302.0 Z" fill="#a9cbf4"/>
 <text x="609.0" y="266.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
-<path d="M628.0,302.0 V242.1 Q628.0,238.1 632.0,238.1 H658.0 Q662.0,238.1 662.0,242.1 V302.0 Z" fill="#6ba6ec"/>
-<text x="645.0" y="234.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
-<path d="M664.0,302.0 V185.1 Q664.0,181.1 668.0,181.1 H694.0 Q698.0,181.1 698.0,185.1 V302.0 Z" fill="#257de0"/>
-<text x="681.0" y="177.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.8</text>
-<path d="M700.0,302.0 V160.9 Q700.0,156.9 704.0,156.9 H730.0 Q734.0,156.9 734.0,160.9 V302.0 Z" fill="#124d94"/>
-<text x="717.0" y="152.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.6</text>
+<path d="M628.0,302.0 V241.6 Q628.0,237.6 632.0,237.6 H658.0 Q662.0,237.6 662.0,241.6 V302.0 Z" fill="#6ba6ec"/>
+<text x="645.0" y="233.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
+<path d="M664.0,302.0 V183.7 Q664.0,179.7 668.0,179.7 H694.0 Q698.0,179.7 698.0,183.7 V302.0 Z" fill="#257de0"/>
+<text x="681.0" y="175.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.9</text>
+<path d="M700.0,302.0 V159.2 Q700.0,155.2 704.0,155.2 H730.0 Q734.0,155.2 734.0,159.2 V302.0 Z" fill="#124d94"/>
+<text x="717.0" y="151.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.6</text>
 <text x="836.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">A Django page</text>
 <path d="M764.0,302.0 V274.3 Q764.0,270.3 768.0,270.3 H794.0 Q798.0,270.3 798.0,274.3 V302.0 Z" fill="#a9cbf4"/>
 <text x="781.0" y="266.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
-<path d="M800.0,302.0 V255.5 Q800.0,251.5 804.0,251.5 H830.0 Q834.0,251.5 834.0,255.5 V302.0 Z" fill="#6ba6ec"/>
-<text x="817.0" y="247.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.6</text>
-<path d="M836.0,302.0 V226.1 Q836.0,222.1 840.0,222.1 H866.0 Q870.0,222.1 870.0,226.1 V302.0 Z" fill="#257de0"/>
-<text x="853.0" y="218.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.5</text>
-<path d="M872.0,302.0 V205.0 Q872.0,201.0 876.0,201.0 H902.0 Q906.0,201.0 906.0,205.0 V302.0 Z" fill="#124d94"/>
-<text x="889.0" y="197.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.2</text>
+<path d="M800.0,302.0 V254.0 Q800.0,250.0 804.0,250.0 H830.0 Q834.0,250.0 834.0,254.0 V302.0 Z" fill="#6ba6ec"/>
+<text x="817.0" y="246.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.6</text>
+<path d="M836.0,302.0 V222.3 Q836.0,218.3 840.0,218.3 H866.0 Q870.0,218.3 870.0,222.3 V302.0 Z" fill="#257de0"/>
+<text x="853.0" y="214.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.6</text>
+<path d="M872.0,302.0 V199.5 Q872.0,195.5 876.0,195.5 H902.0 Q906.0,195.5 906.0,199.5 V302.0 Z" fill="#124d94"/>
+<text x="889.0" y="191.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.4</text>
 </svg>

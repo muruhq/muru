@@ -6,7 +6,7 @@ it fires:
 | Name | Default | Measured | When it fires |
 | --- | --- | --- | --- |
 | `header_read` | 30s | from the connection's first byte to a complete request head | the connection is closed |
-| `queue` | 5s | from arrival to a worker thread picking the request up | 503 `queue_full` with `Retry-After: 1`, or `cold_start_timeout` when the group had no worker and none started |
+| `queue` | 5s | from arrival to a worker thread picking the request up | 503 `queue_timeout` with `Retry-After: 1`, or `cold_start_timeout` when the group had no worker and none started; it is [shorter while the workers are behind](#when-the-workers-are-behind) |
 | `deadline` | 60s | from arrival to the response head | 504 `deadline`; the worker is told to abandon the request, and its place is free for another once it has |
 | `body_idle` | 60s | between two chunks of a streamed request body | 408 `client_timeout` if no response has started |
 | `response_idle` | 60s | between two chunks of a streamed response | the response is cut off and the connection closed |
@@ -18,6 +18,10 @@ queue timeout turns a backlog into fast 503s with a `Retry-After`, which
 load balancers and clients handle better than slow successes. `deadline`
 bounds the slowest acceptable request; the access log shows `app=` time per
 request, so the right value is the slowest legitimate one plus margin.
+`queue` says how long a request may wait, and
+[`max_queued_requests`](#how-many-requests-may-wait) how many may wait at
+once. When the workers have been behind for a while, Muru [shortens the
+wait](#when-the-workers-are-behind) by itself.
 
 Timeouts are of two kinds. Those about a request say how long it may
 wait, run and pause: `queue_timeout`, `request_deadline`,
@@ -180,6 +184,154 @@ where each came from:
 
 A default that a cap lowers is not reported as a warning. The 413 and
 504 pages of a request a cap bounded name the cap.
+
+## When the workers are behind
+
+A burst of requests and an overload look alike at first: more arrive than
+the workers can take, and the rest wait. A burst passes, and everyone in it
+is served if the workers get to them within `queue_timeout`. In an overload
+the queue never empties. With a queue timeout of 5 seconds, every request
+would then wait for nearly 5 seconds, by which time many clients have given
+up, and the workers would spend their time on answers no one reads.
+
+So Muru shortens the wait while the workers are behind:
+
+| | A request may wait for | With the default of 5s |
+| --- | --- | --- |
+| As a rule | `queue_timeout` | 5s |
+| The workers are behind: no request has had a worker within a tenth of `queue_timeout`, for half of `queue_timeout` | a fifth of `queue_timeout`, but at least twice as long as a request holds its place in a worker | 1s, once no request has had a worker within 0.5s for 2.5s |
+
+The wait is the whole `queue_timeout` again once every request has had a
+worker within that tenth for half of `queue_timeout`, or as soon as none
+waits. So it stays short through an overload in which the application is
+faster at some moments than at others. Each worker group is judged by its
+own requests, and so is a [mount](mounts.md) with threads or `concurrency`
+of its own, so a slow group does not shorten the wait of the others.
+
+A request is also refused at once when it would not be reached in the time
+it may wait. Muru knows how many wait before it and how fast the workers
+take them, once it has watched them take 32 or more. A client is so told
+within a millisecond or two what it would otherwise be told after seconds.
+When no request gets a worker at all, because every one is held by a request
+that does not end, there is no pace to go by, and each waits for the whole
+of `queue_timeout`.
+
+Both are answered 503 `queue_too_slow` with `Retry-After: 1`. The [access
+log](logging.md) has `queue=` for how long the request waited, which is next
+to nothing for one refused at once. A request that waited for the whole of
+`queue_timeout` is `queue_timeout` as before.
+
+There is nothing to set but `queue_timeout` itself, which the other times
+follow. A service whose requests always wait for more than a fifth of it,
+because its clients are willing to, such as a batch job that keeps 50
+requests open to a few threads, needs a longer one:
+
+```toml
+[tool.muru.groups.reports]
+paths = ["/reports"]
+timeouts = { queue_timeout = "30s" }
+```
+
+Here a request waits for 30 seconds as a rule, and for 6 while the workers
+are behind.
+
+To see whether the workers are behind:
+
+- The log has a warning, `the workers are behind`, with the group and how
+  long a request may wait, at most once a minute, and a line when they have
+  caught up.
+
+- `muructl requests` has a column `WAITS-AT-MOST` for the groups it is true
+  of.
+
+- The [metrics](metrics.md) have `muru_queue_behind`, 1 while they are, and
+  `muru_queue_refused_total` with the limit `wait` for the requests
+  answered `queue_too_slow`.
+
+More workers are the cure when it happens in ordinary traffic. A group that
+[scales](scaling.md) takes the requests that are refused as a reason to
+grow, as it does those that wait.
+
+An event loop takes up to `concurrency` requests at once, 1,000 by default,
+and those wait inside the worker, where Muru does not see them as queued.
+For an ASGI application whose requests compute, a lower
+[`concurrency`](asgi.md) keeps them in the edge's queue, where they can be
+told in time.
+
+## How many requests may wait
+
+A request that finds every worker busy waits in the edge. At most 2,500
+requests wait at once, or 500 under `muructl serve`, unless
+`max_queued_requests` says otherwise. One more is answered 503 `queue_full`
+with `Retry-After: 1` at once, before its body is read. Requests that are
+running do not count, and one that finds a worker free is never refused.
+
+The limit is there for the memory that waiting requests take, which the
+time they may wait does not bound: at 10,000 requests a second, 50,000 can
+arrive within 5 seconds. Each takes about 44 KB in the edge while it waits,
+or 57 KB over TLS, so 1,000 take about 44 MB or 57 MB. That is measured
+with small requests, each on an HTTP/1.1 connection of its own. While
+requests come and go quickly, as they do in an overload, it is up to twice
+as much or more: with 2,500 waiting and more being refused, the edge of a
+daemon grew from 32 MB to 213 MB, and to 239 MB over TLS. `muructl serve` has
+the lower limit because a [container has little memory to spare for
+it](containers.md#where-the-memory-goes).
+
+The option limits a different set of requests at each place it is set:
+
+| Where | Counts | Default |
+| --- | --- | --- |
+| `[limits]` of the daemon; `[tool.muru.serve]`, `[serve]` or `--max-queued-requests` for `muructl serve`; `--max-queued-requests` for `muructl run` | every request that waits in the edge | 2500; 500 for `muructl serve` |
+| `[app.NAME.limits]`, or `muructl app set NAME --limit` | those of one application, all its worker groups together | none |
+| `[tool.muru]`, or a release's table in an applied file | those of each of the release's worker groups | none |
+| a [worker group](worker-groups.md) | those of that group | the release's |
+
+A request is refused when any limit over it is reached, and 0 is no limit.
+
+```toml
+[tool.muru]
+entrypoint = "shop.wsgi:application"
+processes = 2
+threads = 8
+max_queued_requests = 200
+
+[tool.muru.groups.reports]
+paths = ["/reports"]
+processes = 1
+max_queued_requests = 10
+timeouts = { queue_timeout = "20s" }
+```
+
+Here 10 requests may wait for the slow group, for up to 20 seconds each.
+The next one for `/reports` is refused, whatever room the default group
+has. On a node with several applications, an operator can keep one from
+taking every place in the queue:
+
+```
+muructl app set shop --limit max_queued_requests=500
+```
+
+That holds for the release that is serving, with no new deploy, and
+`muructl daemon reload` applies a changed `[limits]` table at once. The
+requests that wait already stay.
+
+Raise the limit when bursts of more requests than that are ordinary and the
+workers get through them within `queue_timeout`, and lower it where the
+edge has less memory to spare. How long a request waits is better left to
+[`queue_timeout`](#when-the-workers-are-behind), which holds however fast
+the workers are: a queue of 1,000 is a wait of a third of a second for
+workers that answer 3,000 requests a second, and of 10 seconds for workers
+that answer 100.
+
+`muructl status` shows the limit of the whole edge, and the
+[metrics](metrics.md) have the limits as `muru_queue_limit`, the requests
+that wait as `muru_queue_depth` and those refused as
+`muru_queue_refused_total`, by the limit that refused them.
+
+A request for a group with no worker, such as one [scaled to
+zero](scaling.md#scale-to-zero), waits for one to start and counts in the
+same way. If it is refused, the group is started all the same. Requests
+for a [managed server](managed-servers.md) are not counted.
 
 ## The caps in force
 

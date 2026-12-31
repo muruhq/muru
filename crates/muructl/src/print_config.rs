@@ -494,6 +494,16 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         ));
     }
 
+    // The flag of the same name is the whole run's, and not the release's.
+
+    if resolved.max_queued_requests > 0 {
+        top.push(Row::new(
+            "max_queued_requests",
+            resolved.max_queued_requests,
+            app(false, "max_queued_requests"),
+        ));
+    }
+
     if let Some(us) = resolved.switch_interval_us {
         top.push(Row::new(
             "switch_interval",
@@ -1167,6 +1177,14 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
 
     if let Some(requests) = resolved.max_requests {
         top.push(Row::new("max_requests", requests, app("max_requests")));
+    }
+
+    if resolved.max_queued_requests > 0 {
+        top.push(Row::new(
+            "max_queued_requests",
+            resolved.max_queued_requests,
+            app("max_queued_requests"),
+        ));
     }
 
     if let Some(us) = resolved.switch_interval_us {

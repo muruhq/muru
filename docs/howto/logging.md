@@ -286,11 +286,12 @@ It is shown from a tenth of a millisecond. The delay is inside the
 for a worker, which is `queue=`. The [JSON line](#the-json-line) has
 each part on its own, as `pickup_ms`, `gil_ms` and `loop_ms`.
 
-A request that never reached a worker, as one answered with a 503
-`queue_full` is, shows the time it waited and no application time:
+A request that never reached a worker, such as one answered 503 because it
+waited for the whole queue timeout, shows the time it waited and no
+application time:
 
 ```
-05:42:27.903 503 GET /report 158B 5.00s queue=5.00s reason=queue_full id=01M5P6X4HQ740HFT2N80MAV4YV
+05:42:27.903 503 GET /report 158B 5.00s queue=5.00s reason=queue_timeout id=01M5P6X4HQ740HFT2N80MAV4YV
 ```
 
 ### Clients that leave before the response

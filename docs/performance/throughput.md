@@ -119,9 +119,9 @@ the 5 there were, and what that did to the requests it answered:
 | A 14 byte response, requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 worker | 32,200 | 6,200 | 76,300 | 56,800 | 27,600 | 75,800 |
-| 2 workers | 39,000 | 10,000 | 149,400 | 60,200 | 55,800 | 131,300 |
+| 2 workers | 39,000 | 9,900 | 149,400 | 60,200 | 55,800 | 131,300 |
 | 3 workers | 43,100 | 13,300 | 194,400 | 60,200 | 81,900 | 143,200 |
-| 4 workers | 45,300 | 17,700 | 193,700 | 58,500 | 108,000 | 144,800 |
+| 4 workers | 45,300 | 17,700 | 193,600 | 58,500 | 108,000 | 144,800 |
 | 4 workers compared with 1 | 1.4 times | 2.8 times | 2.5 times | 1.0 times | 3.9 times | 1.9 times |
 
 | Cores used at the peak, of 5 | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
@@ -161,17 +161,17 @@ it did on 3 cores, and its label the requests a second it answered:
 | A 14 byte response, 4 workers, requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
 | 3 cores | 29,000 | 19,700 | 124,200 | 35,800 | 79,900 | 69,400 |
-| 4 cores | 38,800 | 25,300 | 140,400 | 48,900 | 107,200 | 94,300 |
-| 5 cores | 45,500 | 17,600 | 194,400 | 58,600 | 107,700 | 146,600 |
+| 4 cores | 38,800 | 25,300 | 140,300 | 48,900 | 107,200 | 94,300 |
+| 5 cores | 45,400 | 17,600 | 194,400 | 58,600 | 107,700 | 146,600 |
 | 6 cores | 50,700 | 17,800 | 170,100* | 65,000 | 106,700 | 159,100* |
-| 6 cores compared with 3 | 1.7 times | 0.9 times | 1.4 times | 1.8 times | 1.3 times | 2.3 times |
+| 6 cores compared with 3 | 1.8 times | 0.9 times | 1.4 times | 1.8 times | 1.3 times | 2.3 times |
 
 \* The load generator held this back. With 6 cores for the server it had 2,
 and used all of them.
 
 - **Muru answered more with every core it was given.** From 3 cores to 6,
-  twice as many, its 4 workers answered 1.7 times as many requests under WSGI
-  and 1.8 times under ASGI. The workers were the same throughout, so it was
+  twice as many, its 4 workers answered 1.8 times as many requests, under WSGI
+  and ASGI alike. The workers were the same throughout, so it was
   the cores that had held it back.
 
 - **uvicorn stopped at 4 cores,** one for each of its workers. It needs
@@ -198,13 +198,13 @@ servers, on the same 5 cores:
 
 | 5 ms of Python, requests a second, peak (higher is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 worker | 196 | 189 | 199 | 199 | 194 | 201 |
-| 2 workers | 395 | 376 | 393 | 392 | 392 | 395 |
-| 3 workers | 590 | 548 | 587 | 586 | 583 | 590 |
-| 4 workers | 788 | 729 | 773 | 775 | 770 | 780 |
-| 4 workers compared with 1 | 4.0 times | 3.9 times | 3.9 times | 3.9 times | 4.0 times | 3.9 times |
+| 1 worker | 189 | 182 | 192 | 193 | 188 | 194 |
+| 2 workers | 389 | 370 | 387 | 386 | 386 | 389 |
+| 3 workers | 583 | 542 | 580 | 580 | 577 | 583 |
+| 4 workers | 781 | 723 | 767 | 768 | 764 | 774 |
+| 4 workers compared with 1 | 4.1 times | 4.0 times | 4.0 times | 4.0 times | 4.1 times | 4.0 times |
 
-Every server got nearly 4 times as much from 4 workers. At about 200 requests
+Every server got about 4 times as much from 4 workers. At up to 195 requests
 a second for each worker, the server's own work is lost in the handler's:
 Muru's edge used 0.09 of a core with 4 workers. The lower half of the chart
 above shows the same thing from the other side: 4 workers that compute fill 4
@@ -216,7 +216,7 @@ them.
 The same benchmark was run in a Linux virtual machine on a computer with an
 Apple M4 processor, with the same versions of uvicorn and Granian. There
 uvicorn answered 277,100 requests a second with 4 workers, and Granian ASGI
-223,800. Here it is 108,100 and 147,200: both are lower, and they have changed
+223,800. Here it is 108,100 and 147,100: both are lower, and they have changed
 places.
 
 uvicorn does all its work on one thread, so it is likely to gain the most
@@ -409,7 +409,7 @@ half of the most it could answer:
 | --- | --- | --- | --- | --- | --- | --- |
 | Mean response time, back to back | 0.14 ms | 0.12 ms | 0.12 ms | 0.17 ms | 0.14 ms | 0.14 ms |
 | Mean response time, idle | 0.53 ms | 0.54 ms | 0.53 ms | 0.57 ms | 0.62 ms | 0.61 ms |
-| Requests a second, peak (higher is better) | 23,000 | 46,700 | 45,600 | 25,300 | 60,300 | 58,600 |
+| Requests a second, peak (higher is better) | 23,000 | 46,700 | 45,600 | 25,300 | 60,200 | 58,600 |
 | CPU time for a request, peak | 0.21 ms | 0.10 ms | 0.10 ms | 0.19 ms | 0.08 ms | 0.08 ms |
 | Muru's own time, empty handler at half of capacity | 0.26 ms | 0.21 ms | 0.21 ms | 0.31 ms | 0.29 ms | 0.30 ms |
 

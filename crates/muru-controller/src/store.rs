@@ -3401,6 +3401,7 @@ pub(crate) mod tests {
             sync_threads: 8,
             event_loop: Default::default(),
             concurrency: 1000,
+            max_queued_requests: 0,
             preload: Preload::Auto,
             hooks: None,
             preload_modules: Vec::new(),

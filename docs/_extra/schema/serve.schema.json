@@ -524,6 +524,13 @@
           "description": "How long a worker lives before it is replaced.",
           "type": "string"
         },
+        "max_queued_requests": {
+          "default": 500,
+          "description": "Requests that may wait for a worker at once; one more is answered 503. 0 for no limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_requests": {
           "description": "Requests a worker serves before it is replaced.",
           "format": "uint64",

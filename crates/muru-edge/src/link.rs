@@ -350,6 +350,9 @@ enum Moving {
 /// own is held against its side's count.
 struct MountSlots {
     reserved: usize,
+    /// The most requests it may have at once, when it has slots of its
+    /// own.
+    most: usize,
     own: Option<Arc<Semaphore>>,
     allowance: Option<Arc<Semaphore>>,
     connections: Option<Arc<Semaphore>>,
@@ -373,6 +376,7 @@ impl WorkerSlots {
                 let handoff = usize::try_from(pool.handoff_threads).unwrap_or(usize::MAX);
                 let slots = MountSlots {
                     reserved,
+                    most: max,
                     own: (max > 0).then(|| Arc::new(Semaphore::new(reserved))),
                     allowance: (max > reserved).then(|| Arc::new(Semaphore::new(max - reserved))),
                     connections: (connections > 0).then(|| Arc::new(Semaphore::new(connections))),
@@ -983,6 +987,8 @@ pub struct LinkPool {
     connects: Option<Arc<crate::metrics::ConnectTally>>,
     /// Where the waits for a slot of them are, likewise.
     queue: Option<Arc<crate::metrics::QueueTally>>,
+    /// How many requests may wait for a slot (issue 1509).
+    rooms: crate::queue::Rooms,
 }
 
 /// One request's place in the queue for a slot, given back when it gets
@@ -1024,6 +1030,52 @@ pub(crate) struct Lease {
     pub(crate) connect: Option<Duration>,
 }
 
+/// Why a pool has no slot for a request.
+#[derive(Debug)]
+pub(crate) enum Unserved {
+    /// It has no worker to give it to.
+    NoWorker(io::Error),
+    /// As many requests as may wait for a worker do already (issue 1509).
+    QueueFull,
+    /// The workers are too far behind: they would not have reached it in
+    /// the time it may wait, or did not in the shorter time they leave it.
+    QueueTooSlow,
+}
+
+impl From<io::Error> for Unserved {
+    fn from(error: io::Error) -> Self {
+        Self::NoWorker(error)
+    }
+}
+
+impl Unserved {
+    /// What a request that found no slot is answered: the reason, and the
+    /// sentence that says it.
+    pub(crate) fn reason(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::NoWorker(_) => (
+                "no_workers",
+                "No worker is available to handle the request.",
+            ),
+            Self::QueueFull => (
+                "queue_full",
+                "Too many requests are waiting for a worker already.",
+            ),
+            Self::QueueTooSlow => (
+                "queue_too_slow",
+                "The workers are too far behind to reach the request in time.",
+            ),
+        }
+    }
+
+    fn problem(&self) -> Problem {
+        let (reason, message) = self.reason();
+        let mut problem = Problem::new(StatusCode::SERVICE_UNAVAILABLE, reason, message);
+        problem.retry_after = Some(1);
+        problem
+    }
+}
+
 impl LinkPool {
     /// Connect once to every worker socket and size its pool from what its
     /// HELLO declares (section 5.1): the edge acts on the capabilities, not
@@ -1045,7 +1097,11 @@ impl LinkPool {
         kept: &Kept,
         tallies: GroupTallies,
     ) -> anyhow::Result<Self> {
-        let GroupTallies { connects, queue } = tallies;
+        let GroupTallies {
+            connects,
+            queue,
+            rooms,
+        } = tallies;
         let mut workers: Vec<Arc<WorkerSlots>> = Vec::with_capacity(sockets.len());
         let mut unreachable = Vec::new();
 
@@ -1102,6 +1158,7 @@ impl LinkPool {
             connected: true,
             connects,
             queue,
+            rooms,
         })
     }
 
@@ -1173,6 +1230,7 @@ impl LinkPool {
             connected: false,
             connects: None,
             queue: None,
+            rooms: crate::queue::Rooms::default(),
         }
     }
 
@@ -1183,6 +1241,7 @@ impl LinkPool {
 
         Self {
             queue: Some(crate::metrics::QUEUES.tally(app, release, group)),
+            rooms: crate::queue::Rooms::of(app, release, group),
             wake: Some(key),
             ..Self::empty()
         }
@@ -1211,8 +1270,9 @@ impl LinkPool {
     /// Take a connection from the worker with the most free slots for the
     /// mount, waiting for the first to free one if every worker is busy.
     #[cfg(test)]
-    pub(crate) async fn acquire(&self, mount: &str) -> io::Result<Lease> {
-        self.acquire_avoiding(mount, None, false, &mut false).await
+    pub(crate) async fn acquire(&self, mount: &str) -> Result<Lease, Unserved> {
+        self.acquire_avoiding(mount, None, false, Duration::from_secs(5), &mut false)
+            .await
     }
 
     /// As `acquire`, but not from `avoid` while there is another worker:
@@ -1222,13 +1282,34 @@ impl LinkPool {
     /// while the request has a slot and waits on a connection it is
     /// opening, so a caller that gives up the wait can tell a worker
     /// that did not answer from workers that stayed busy (issue 1328).
+    /// A request that would wait is refused when as many wait already as
+    /// may, or when it would not be reached within `timeout`, which is its
+    /// queue timeout; while the workers are behind it may wait for less
+    /// than that, and only then is the wait ended here and not by the
+    /// caller (issue 1509).
     pub(crate) async fn acquire_avoiding(
         &self,
         mount: &str,
         avoid: Option<usize>,
         upgrade: bool,
+        timeout: Duration,
         opening: &mut bool,
-    ) -> io::Result<Lease> {
+    ) -> Result<Lease, Unserved> {
+        self.acquire_placed(mount, avoid, upgrade, timeout, opening, None)
+            .await
+    }
+
+    /// As `acquire_avoiding`, for a request that may have waited already,
+    /// for its group to be woken, and has its `places` in the queue.
+    async fn acquire_placed(
+        &self,
+        mount: &str,
+        avoid: Option<usize>,
+        upgrade: bool,
+        timeout: Duration,
+        opening: &mut bool,
+        mut places: Option<crate::queue::Places>,
+    ) -> Result<Lease, Unserved> {
         if self.workers.is_empty() {
             let Some(key) = &self.wake else {
                 return Err(io::Error::other(if !self.connected {
@@ -1237,7 +1318,19 @@ impl LinkPool {
                     "the group has no worker in routing"
                 } else {
                     "none of the group's workers could be connected to"
-                }));
+                })
+                .into());
+            };
+
+            // The group is wanted all the same when the request is
+            // refused.
+
+            let places = match self.enter(false) {
+                Ok(places) => places,
+                Err(refused) => {
+                    crate::wake::wakes().tell(key);
+                    return Err(refused);
+                }
             };
 
             // The request counts as waiting here, where the metrics see
@@ -1252,7 +1345,9 @@ impl LinkPool {
             let pool = crate::wake::wakes().wait(key).await?;
             drop(queued);
             drop(waiting);
-            let mut lease = Box::pin(pool.acquire_avoiding(mount, None, upgrade, opening)).await?;
+            let mut lease =
+                Box::pin(pool.acquire_placed(mount, None, upgrade, timeout, opening, Some(places)))
+                    .await?;
             lease.woken.get_or_insert(pool);
             return Ok(lease);
         }
@@ -1297,10 +1392,14 @@ impl LinkPool {
 
             // The last branch is polled once the others have found no slot
             // free, so the time is counted for a request that waits, and
-            // one that does not costs nothing.
+            // one that does not costs nothing. It ends only for a request
+            // that may not wait, or no longer; one sent again has waited
+            // before, and may, as has one whose group had to start.
 
             let mut queued = None;
+            let mut turn = None;
             let side = side_name(self.workers[chosen].on_loop(mount));
+            let admitted = avoid.is_some() || connecting.is_some();
 
             let (best, permit, borrowed) = tokio::select! {
                 biased;
@@ -1309,13 +1408,45 @@ impl LinkPool {
                     (chosen, permit, borrowed)
                 }
                 taken = self.first_slot(mount, upgrade, &others), if !others.is_empty() => taken?,
-                never = async {
+                refused = async {
+                    let mut shortened = None;
+
+                    if let Some((line, slots)) = self.line(chosen, mount, upgrade) {
+                        let admitted = admitted || places.is_some();
+
+                        match self.rooms.join(line, slots, timeout, admitted) {
+                            Some((joined, wait)) => {
+                                turn = Some(joined);
+                                shortened = wait;
+                            }
+                            None => return self.too_slow(),
+                        }
+                    }
+
+                    if places.is_none() {
+                        match self.enter(admitted) {
+                            Ok(entered) => places = Some(entered),
+                            Err(refused) => return refused,
+                        }
+                    }
+
                     queued = self.queue.as_ref().map(|queue| queue.wait(side));
-                    std::future::pending::<std::convert::Infallible>().await
-                } => match never {},
+
+                    match shortened {
+                        Some(wait) => tokio::time::sleep(wait).await,
+                        None => std::future::pending().await,
+                    }
+
+                    self.too_slow()
+                } => return Err(refused),
             };
 
+            if let Some(turn) = turn {
+                self.rooms.served(turn);
+            }
+
             drop(queued);
+            places = None;
             drop(waiting);
             let worker = &self.workers[best];
 
@@ -1350,7 +1481,7 @@ impl LinkPool {
                             tried.push(best);
                             continue;
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(error.into()),
                     }
                 }
             };
@@ -1368,6 +1499,67 @@ impl LinkPool {
                 connect: connecting,
             });
         }
+    }
+
+    /// Take a request's places in the queue, or refuse it.
+    fn enter(&self, admitted: bool) -> Result<crate::queue::Places, Unserved> {
+        self.rooms.enter(admitted).map_err(|limit| {
+            if let Some(queue) = &self.queue {
+                queue.refuse(limit);
+            }
+
+            Unserved::QueueFull
+        })
+    }
+
+    /// The line a request to the mount waits in, and how many slots it is
+    /// for: those of the mount when it has its own, else those of the side
+    /// it runs on. None for a WebSocket that waits for one of a bounded
+    /// number to close, which says nothing of how the workers fare.
+    fn line<'a>(
+        &self,
+        worker: usize,
+        mount: &'a str,
+        upgrade: bool,
+    ) -> Option<((&'a str, &'static str), usize)> {
+        let worker = &self.workers[worker];
+        let on_loop = worker.on_loop(mount);
+        let own = worker.mounts.get(mount);
+
+        if upgrade && own.is_some_and(|slots| slots.connections.is_some()) {
+            return None;
+        }
+
+        if own.is_some_and(|slots| slots.own.is_some()) {
+            let most = |worker: &Arc<WorkerSlots>| {
+                let slots = worker.mounts.get(mount);
+                slots.map_or(0, |slots| slots.most)
+            };
+            let slots = self.workers.iter().map(most).sum();
+            return Some(((mount, side_name(on_loop)), slots));
+        }
+
+        let slots = |worker: &Arc<WorkerSlots>| {
+            let side = worker.side(on_loop).or_else(|| worker.side(!on_loop));
+            side.map_or(0, |side| side.slots)
+        };
+        let slots = self.workers.iter().map(slots).sum();
+        Some((("", side_name(on_loop)), slots))
+    }
+
+    /// Refuse a request that the workers are too far behind for.
+    fn too_slow(&self) -> Unserved {
+        if let Some(queue) = &self.queue {
+            queue.refuse(crate::queue::Limit::Wait);
+        }
+
+        Unserved::QueueTooSlow
+    }
+
+    /// How long a request may wait for a slot now, while the workers are
+    /// behind, when that is less than its queue timeout.
+    pub fn shortened(&self) -> Option<Duration> {
+        self.rooms.shortened()
     }
 
     /// A slot from whichever of the workers frees one first (issue 1089),
@@ -3335,27 +3527,30 @@ async fn handle_inner(
 
             let acquired = tokio::time::timeout(
                 queue_timeout,
-                pool.acquire_avoiding(&head.mount, avoid, upgrade.is_some(), &mut opening),
+                pool.acquire_avoiding(
+                    &head.mount,
+                    avoid,
+                    upgrade.is_some(),
+                    queue_timeout,
+                    &mut opening,
+                ),
             )
             .await;
 
             // The time waited is recorded whether a worker was found or not,
-            // so a 503 for a full queue logs the whole wait.
+            // so a 503 for the queue timeout logs the whole wait.
 
             recording.waited(queued);
 
             let lease = match acquired {
                 Ok(Ok(lease)) => lease,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "no worker connection");
-                    let mut problem = Problem::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "no_workers",
-                        "No worker is available to handle the request.",
-                    );
-                    problem.retry_after = Some(1);
+                Ok(Err(unserved)) => {
+                    if let Unserved::NoWorker(error) = &unserved {
+                        tracing::warn!(%error, "no worker connection");
+                    }
+
                     *failing.recording.lock().expect("recording poisoned") = Some(recording);
-                    return failing.respond(problem);
+                    return failing.respond(unserved.problem());
                 }
                 Err(_) if opening => {
                     // Issue 1328: the request had its slot, and its time
@@ -3391,7 +3586,7 @@ async fn handle_inner(
                     } else {
                         Problem::new(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            "queue_full",
+                            "queue_timeout",
                             "Every worker stayed busy for the whole queue timeout.",
                         )
                     };
@@ -4668,9 +4863,13 @@ impl Failing<'_> {
                 "mount_not_loaded",
                 description,
             ),
-            "queue_full" => {
-                Problem::new(StatusCode::SERVICE_UNAVAILABLE, "queue_full", description)
-            }
+            // The name a runtime library of an earlier version has for it
+            // is the first.
+            "queue_full" | "queue_timeout" => Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "queue_timeout",
+                description,
+            ),
             _ => Problem::new(StatusCode::BAD_GATEWAY, "worker_crashed", description),
         };
 
@@ -5694,8 +5893,8 @@ mod tests {
 
     use super::{
         Awaited, Conn, Held, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, LoopLoad,
-        REPLAY_LIMIT, Replay, Return, Side, Slot, busier, connect_within, is_event_stream,
-        redirect_from,
+        REPLAY_LIMIT, Replay, Return, Side, Slot, Unserved, busier, connect_within,
+        is_event_stream, redirect_from,
     };
     use crate::routing::RedirectFlags;
 
@@ -5769,7 +5968,7 @@ mod tests {
         for body_ending in [false, true] {
             let mut opening = false;
             let lease = pool
-                .acquire_avoiding("default", None, false, &mut opening)
+                .acquire_avoiding("default", None, false, Duration::from_secs(5), &mut opening)
                 .await
                 .unwrap();
             let (near, far) = UnixStream::pair().unwrap();
@@ -6246,7 +6445,7 @@ mod tests {
 
         for _ in 0..10 {
             let mut lease = pool
-                .acquire_avoiding("", None, true, &mut false)
+                .acquire_avoiding("", None, true, Duration::from_secs(5), &mut false)
                 .await
                 .unwrap();
             assert_eq!(lease.worker, 2);
@@ -6337,6 +6536,7 @@ mod tests {
         let tallies = crate::metrics::GroupTallies {
             connects: None,
             queue: Some(Arc::default()),
+            rooms: crate::queue::Rooms::default(),
         };
         let kept = Kept::default();
         let pool = LinkPool::connect_counted(&paths, &kept, tallies);
@@ -6395,13 +6595,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_over_the_limit_on_those_that_wait_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = pb::Hello {
+            protocol_version: pb::PROTOCOL_VERSION.to_owned(),
+            slots: 1,
+            ..Default::default()
+        };
+        let mut pool = pool_of(dir.path(), hello).await;
+        pool.rooms = crate::queue::Rooms::of("limited-link", "r1", "default");
+        crate::queue::group_room("limited-link", "r1", "default").set_limit(1);
+        let pool = Arc::new(pool);
+
+        // One that finds a worker free does not count.
+
+        let busy = pool.acquire("").await.unwrap();
+        let waiter = Arc::clone(&pool);
+        let waiting = tokio::spawn(async move { waiter.acquire("").await.unwrap() });
+
+        while pool.waiting() < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let refused = tokio::time::timeout(Duration::from_secs(5), pool.acquire(""))
+            .await
+            .expect("it is refused and does not wait");
+        assert!(matches!(refused, Err(Unserved::QueueFull)));
+
+        // One sent again waits, though as many do already.
+
+        let mut opening = false;
+        let timeout = Duration::from_secs(5);
+        let again = pool.acquire_avoiding("", Some(0), false, timeout, &mut opening);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), again)
+                .await
+                .is_err()
+        );
+
+        // The one that waited gets the worker, and there is room again.
+
+        drop(busy);
+        let _busy = waiting.await.unwrap();
+        assert!(waits(&pool, "").await);
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_less_while_the_workers_are_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = pb::Hello {
+            protocol_version: pb::PROTOCOL_VERSION.to_owned(),
+            slots: 1,
+            mount_pools: vec![pb::MountPool {
+                mount: "own".to_owned(),
+                reserved: 1,
+                max: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut pool = pool_of(dir.path(), hello).await;
+        pool.rooms = crate::queue::Rooms::of("behind-link", "r1", "default");
+        pool.queue = Some(Arc::default());
+        let pool = Arc::new(pool);
+        let timeout = Duration::from_millis(400);
+
+        let ask = |mount: &'static str, times: usize| {
+            for _ in 0..times {
+                let pool = Arc::clone(&pool);
+                tokio::spawn(async move {
+                    let mut opening = false;
+                    let lease = pool.acquire_avoiding(mount, None, false, timeout, &mut opening);
+                    let lease = tokio::time::timeout(timeout, lease).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    drop(lease);
+                });
+            }
+        };
+
+        // More come than the one worker serves, for as long as it takes.
+
+        let mut refused = None;
+
+        for _ in 0..400 {
+            ask("", 2);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            if pool.shortened().is_some() {
+                let began = Instant::now();
+                let mut opening = false;
+                let asked = pool.acquire_avoiding("", None, false, timeout, &mut opening);
+
+                if let Err(unserved) = asked.await {
+                    refused = Some((unserved, began.elapsed()));
+                    break;
+                }
+            }
+        }
+
+        let (unserved, waited) = refused.expect("a request was refused");
+        assert!(matches!(unserved, Unserved::QueueTooSlow));
+        assert!(waited < timeout, "{waited:?}");
+        assert_eq!(unserved.reason().0, "queue_too_slow");
+
+        // A mount with a slot of its own has a line of its own.
+
+        let own = pool.acquire("own").await.unwrap();
+        assert!(waits(&pool, "own").await);
+        drop(own);
+        assert!(pool.acquire("own").await.is_ok());
+    }
+
+    #[tokio::test]
     async fn a_waiting_request_sent_again_does_not_take_the_worker_it_avoids() {
         let dir = tempfile::tempdir().unwrap();
         let (pool, mut held) = two_busy_workers(dir.path()).await;
         let waiter = Arc::clone(&pool);
         let mut retried = tokio::spawn(async move {
             waiter
-                .acquire_avoiding("", Some(0), false, &mut false)
+                .acquire_avoiding("", Some(0), false, Duration::from_secs(5), &mut false)
                 .await
                 .unwrap()
         });
@@ -6469,7 +6781,9 @@ mod tests {
 
         let key = ("between".to_owned(), "r1".to_owned(), "default".to_owned());
         let empty = LinkPool::connect(&[], &Kept::default()).await.unwrap();
-        let error = empty.acquire("").await.err().unwrap();
+        let Err(Unserved::NoWorker(error)) = empty.acquire("").await else {
+            panic!("a pool with no workers served a request");
+        };
         assert_eq!(error.to_string(), "the group has no worker in routing");
 
         let waiting = LinkPool::waking(key.clone());
@@ -6672,6 +6986,7 @@ mod tests {
             crate::metrics::GroupTallies {
                 connects: Some(Arc::clone(&connects)),
                 queue: None,
+                rooms: crate::queue::Rooms::default(),
             },
         )
         .await

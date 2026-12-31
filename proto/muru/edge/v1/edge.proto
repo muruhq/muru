@@ -193,6 +193,7 @@ message Limits {
   uint64 websocket_max_message_size = 16;
   uint64 websocket_ping_interval_ms = 17;
   uint64 websocket_idle_timeout_ms = 18;
+  uint64 max_queued_requests = 19;      // section 4.18: the requests that may wait for a worker at once in the whole edge; 0 for no limit
 }
 
 // Section 4.6: the limits one level states for a request. A release's,
@@ -523,6 +524,8 @@ message AppWorkers {
   // the application's on this node, and its project's.
   repeated RequestFilter request_filters = 28;
   repeated RequestFilter project_request_filters = 29;
+  uint64 max_queued_requests = 30;      // section 4.18: the requests that may wait for a worker of the default group at once; 0 for no limit
+  uint64 max_queued_requests_app = 31;  // section 4.18: the operator's limit on those of every group and release of the application together; 0 for no limit
 }
 
 // Section 4.23: a rewrite rule of a release or of a route. A request
@@ -589,6 +592,7 @@ message Group {
   repeated string hosts = 5;            // ADR 0033: the hosts it takes, lower case; every host when empty
   repeated string methods = 6;          // ADR 0033: the methods it takes, upper case; every method when empty
   RequestLimits limits = 7;             // section 4.6: the group's own queue_timeout, over its release's
+  uint64 max_queued_requests = 8;       // section 4.18: the requests that may wait for one of its workers at once; 0 for no limit
 }
 
 message Applied {
@@ -791,6 +795,7 @@ message RequestGroup {
   bool event_loop = 10;                 // the group's workers have an event loop
   uint32 event_loop_busy = 11;
   uint64 event_loop_oldest_ms = 12;
+  optional uint64 queue_wait_ms = 13;   // how long a request may wait for a slot now, while the workers are behind; absent when that is its queue timeout
 }
 
 message InFlightRequest {

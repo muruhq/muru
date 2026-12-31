@@ -124,15 +124,15 @@ to 3.15t:
 
 | One process of one thread, requests a second (higher is better) | 3.15 | 3.15t | Change |
 | --- | --- | --- | --- |
-| A 14 byte response | 14,252 | 14,283 | +0% |
-| A plain loop of 2 ms | 439 | 402 | -8% |
-| Making, sorting and dropping 3,000 objects | 820 | 794 | -3% |
-| Encoding and decoding JSON | 358 | 325 | -9% |
-| A Django page with a table of 100 rows | 99 | 82 | -16% |
+| A 14 byte response | 14,251 | 14,282 | +0% |
+| A plain loop of 2 ms | 437 | 401 | -8% |
+| Making, sorting and dropping 3,000 objects | 818 | 793 | -3% |
+| Encoding and decoding JSON | 357 | 323 | -9% |
+| A Django page with a table of 100 rows | 97 | 81 | -17% |
 
 Making objects and answering a small request cost little more. The rest served
 a tenth or so fewer requests, and the Django page, which is closest to what
-real views do, 16% fewer.
+real views do, 17% fewer.
 
 ## Processes or threads
 
@@ -158,8 +158,8 @@ GIL matters most:
 
 | Requests a second, peak, 2 ms of Python (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 492 | 975 | 1,930 | 2,683 |
-| 3.15t | 2,439 | 2,473 | 2,468 | 2,478 |
+| 3.15 | 485 | 969 | 1,923 | 2,677 |
+| 3.15t | 2,433 | 2,467 | 2,461 | 2,472 |
 
 - **One process served 5 times as many requests without the GIL.** With it,
   the 16 threads had one core between them.
@@ -180,12 +180,14 @@ could serve. The figure is p90, the 90th percentile of the response time: 9 in
 
 | p90 at 2,013 requests a second, ms (lower is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | cannot serve it | cannot serve it | 276 | 2.7 |
+| 3.15 | refused 74% | refused 48% | 276 | 2.7 |
 | 3.15t | 4.8 | 4.7 | 4.3 | 4.0 |
 
-Where the table says a split cannot serve the load, requests arrived faster
-than it could answer them, so the queue grew for as long as they were sent.
-Four processes with the GIL could only just not keep up, at a peak of 1,930 a
+Where the table says that a split refused requests, more arrived than it could
+answer. Muru answered as many as the split can serve, half of them after
+about a second, and [refused the rest with a 503](overload.md). A server that
+takes them all in lets the queue grow instead, for as long as they are sent.
+Four processes with the GIL could only just not keep up, at a peak of 1,923 a
 second. Where the load could be served, the two builds differed in p90 by no
 more than 1.5 ms.
 
@@ -196,8 +198,8 @@ queries a database does:
 
 | Requests a second, peak, 2 ms of Python and a 20 ms wait (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 479 | 725 | 712 | 712 |
-| 3.15t | 705 | 705 | 705 | 705 |
+| 3.15 | 473 | 718 | 705 | 705 |
+| 3.15t | 699 | 699 | 699 | 699 |
 
 Sixteen threads that each spend about 22 ms on a request can serve about
 700 a second, and every arrangement but one did. The one that fell short
@@ -212,8 +214,8 @@ for 20 ms:
 
 | Requests a second, peak, 10 ms of Python and a 20 ms wait (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 102 | 201 | 394 | 516 |
-| 3.15t | 477 | 483 | 487 | 486 |
+| 3.15 | 96 | 195 | 387 | 509 |
+| 3.15t | 471 | 477 | 481 | 480 |
 
 The next table sends every split 387 requests a second, three quarters of what
 8 processes with the GIL could serve. A request with nothing in its way takes
@@ -221,7 +223,7 @@ about 31 ms:
 
 | p90 at 387 requests a second, ms (lower is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | cannot serve it | cannot serve it | 43 | 31 |
+| 3.15 | refused 73% | refused 45% | 43 | 31 |
 | 3.15t | 35 | 34 | 34 | 34 |
 
 With 8 processes the build with the GIL was as quick as the work allows. With
@@ -255,11 +257,11 @@ served as with one thread, so with 4 threads the best possible is 4:
 
 | One free-threaded process, requests served compared with 1 thread (higher is better) | 2 threads | 4 threads | 6 threads |
 | --- | --- | --- | --- |
-| A plain loop | 2.1 | 4.2 | 5.0 |
-| Reading 1,000 objects the thread made itself | 2.0 | 3.9 | 4.5 |
-| Reading 1,000 objects that every thread reads | 1.7 | 2.3 | 2.6 |
-| Computing, and taking a shared lock 100 times | 2.0 | 3.8 | 4.6 |
-| Rendering a Django page | 1.6 | 2.5 | 3.2 |
+| A plain loop | 2.2 | 4.2 | 5.0 |
+| Reading 1,000 objects the thread made itself | 2.0 | 4.0 | 4.5 |
+| Reading 1,000 objects that every thread reads | 1.7 | 2.3 | 2.7 |
+| Computing, and taking a shared lock 100 times | 2.0 | 3.9 | 4.6 |
+| Rendering a Django page | 1.6 | 2.6 | 3.4 |
 
 - **Threads that share nothing gained a full core each up to 4.** Past that, 6
   threads served 4.5 to 5.0 times what one did. The servers had 6 cores, and
@@ -268,7 +270,7 @@ served as with one thread, so with 4 threads the best possible is 4:
 - **Reading the same objects cost much more than reading separate ones.** With
   4 threads reading the same 1,000 objects, the process served 2.3 times what
   one thread did, and with 6 hardly more. Reading objects of their own, 4
-  threads served 3.9 times. The work is the same, but each request took 2.2 ms
+  threads served 4.0 times. The work is the same, but each request took 2.2 ms
   of CPU among 4 threads instead of 1.3 ms alone, since the threads kept
   taking the objects' reference counts from each other.
 
@@ -277,7 +279,7 @@ served as with one thread, so with 4 threads the best possible is 4:
   what 4 threads served.
 
 - **The Django page was held up as much as the shared objects.** Four threads
-  served 2.5 times what one did, and six 3.2 times. Each request took 12 ms of
+  served 2.6 times what one did, and six 3.4 times. Each request took 12 ms of
   CPU on one thread, 18 ms among 4 and 21 ms among 6.
 
 ### How long a lock is held
@@ -305,25 +307,25 @@ same work, so what differs is the lock:
 
 | Requests a second, peak, 10 ms of Python (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15t, no lock | 534 | 534 | 535 | 534 |
-| 3.15t, held for 0.1 ms | 529 | 532 | 534 | 533 |
-| 3.15t, held for 1 ms | 498 | 523 | 530 | 533 |
-| 3.15t, held for 5 ms | 184 | 364 | 510 | 532 |
-| 3.15, no lock | 104 | 201 | 397 | 576 |
-| 3.15, held for 0.1 ms | 102 | 200 | 396 | 578 |
-| 3.15, held for 1 ms | 100 | 199 | 395 | 579 |
-| 3.15, held for 5 ms | 101 | 200 | 395 | 579 |
+| 3.15t, no lock | 528 | 528 | 528 | 527 |
+| 3.15t, held for 0.1 ms | 522 | 525 | 528 | 526 |
+| 3.15t, held for 1 ms | 491 | 517 | 524 | 527 |
+| 3.15t, held for 5 ms | 177 | 357 | 503 | 525 |
+| 3.15, no lock | 97 | 194 | 390 | 569 |
+| 3.15, held for 0.1 ms | 95 | 194 | 389 | 572 |
+| 3.15, held for 1 ms | 94 | 193 | 389 | 572 |
+| 3.15, held for 5 ms | 95 | 193 | 389 | 573 |
 
 - **A lock held for 1 ms or less mattered little.** At 0.1 ms it made no
   difference, and at 1 ms, a tenth of the request, one process of 16
   threads served 7% less.
 
 - **Held for 5 ms, half the request, it took two thirds of what one process
-  served.** 184 requests a second is just under the ceiling of 200. The other
+  served.** 177 requests a second is close to the ceiling of 200. The other
   threads were waiting for the lock, and the cores were idle.
 
 - **More processes lifted the ceiling, since each has a lock of its own.** Two
-  served 364 requests a second, close to two ceilings of 200. With 4 the
+  served 357 requests a second, close to two ceilings of 200. With 4 the
   ceiling was above what the cores could do, and with 8 the lock made no
   difference.
 
@@ -342,16 +344,16 @@ and held the lock only while computing:
 
 | Requests a second, peak, 3 ms of Python and a 7 ms wait (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15t, no lock | 1,387 | 1,402 | 1,410 | 1,410 |
-| 3.15t, held for 0.1 ms | 1,367 | 1,393 | 1,409 | 1,409 |
-| 3.15t, held for 1 ms | 891 | 1,365 | 1,400 | 1,405 |
-| 3.15, no lock | 326 | 647 | 1,259 | 1,463 |
-| 3.15, held for 0.1 ms | 325 | 647 | 1,258 | 1,464 |
-| 3.15, held for 1 ms | 326 | 648 | 1,259 | 1,461 |
+| 3.15t, no lock | 1,381 | 1,396 | 1,404 | 1,404 |
+| 3.15t, held for 0.1 ms | 1,361 | 1,387 | 1,403 | 1,403 |
+| 3.15t, held for 1 ms | 885 | 1,359 | 1,393 | 1,398 |
+| 3.15, no lock | 319 | 641 | 1,253 | 1,456 |
+| 3.15, held for 0.1 ms | 319 | 641 | 1,251 | 1,457 |
+| 3.15, held for 1 ms | 319 | 642 | 1,252 | 1,455 |
 
-One free-threaded process stopped at 891 requests a second when the lock was
-held for 1 ms, where it served 1,387 with no lock. With the GIL one process
-served 326 either way, the most that one core computes.
+One free-threaded process stopped at 885 requests a second when the lock was
+held for 1 ms, where it served 1,381 with no lock. With the GIL one process
+served 319 either way, the most that one core computes.
 
 **Waiting while holding a lock is worse, and it is so on both builds.** In
 the last case the request waited for 4.5 of its 7 ms with the lock held, so
@@ -360,8 +362,8 @@ of the lock:
 
 | Requests a second, peak, a wait of 4.5 ms with the lock held (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15t | 197 | 395 | 781 | 1,361 |
-| 3.15 | 180 | 383 | 761 | 1,398 |
+| 3.15t | 191 | 388 | 775 | 1,354 |
+| 3.15 | 173 | 377 | 755 | 1,391 |
 
 One process then served fewer than 200 requests a second on either build,
 with the cores nearly idle. A query or a call to another service made with a
@@ -399,8 +401,8 @@ database.
 
 | The Django page, requests a second, peak (higher is better) | 1 process of 16 threads | 2 of 8 | 4 of 4 | 8 of 2 |
 | --- | --- | --- | --- | --- |
-| 3.15 | 77 | 197 | 390 | 567 |
-| 3.15t | 230 | 300 | 381 | 442 |
+| 3.15 | 74 | 193 | 386 | 564 |
+| 3.15t | 227 | 297 | 378 | 439 |
 
 - **One free-threaded process served three times what one process with the
   GIL did,** and two fifths of what 8 processes with the GIL did. For the
@@ -428,7 +430,7 @@ things were found:
   every thread at once.
 
 Those are not the whole of it. The test left out the site's middleware
-and the server, and with them four threads served 2.5 times what one did.
+and the server, and with them four threads served 2.6 times what one did.
 
 Other frameworks and templates share different things, so this is a
 reason to measure, and not a figure to expect. Later versions of the
@@ -456,8 +458,8 @@ counted once:
   free-threaded build.
 
 - **One free-threaded process did not save memory here.** It held 157 MB and
-  served 230 requests a second. Four processes with the GIL held 134 MB and
-  served 390.
+  served 227 requests a second. Four processes with the GIL held 134 MB and
+  served 386.
 
 The sum comes out differently for an application where each process loads
 a lot of data for itself. With 1 GB of data in each process, 4 processes
@@ -488,7 +490,7 @@ nine tenths of what 4 processes of 4 threads with the GIL could serve:
 | 3.15, 4 processes of 4 threads | 1.4 | 6.2 | 27 |
 | 3.15t, 4 processes of 4 threads | 1.5 | 1.5 | 3.4 |
 | 3.15t, 1 process of 16 threads | 1.5 | 2.0 | 2.7 |
-| 3.15, 1 process of 16 threads | cannot serve it | cannot serve it | cannot serve it |
+| 3.15, 1 process of 16 threads | refused 49% | refused 62% | refused 69% |
 
 At half load the two builds were alike, since a fast request seldom met a slow
 one. At nine tenths load, p90 was within 4 ms without the GIL, and 27 ms with
@@ -519,10 +521,10 @@ There were 16 `sync_threads` in all, however many workers there were:
 
 | Requests a second, peak (higher is better) | 3.15 | 3.15t |
 | --- | --- | --- |
-| 1 worker, on the event loop | 488 | 447 |
-| 1 worker, through `to_thread` | 472 | 2,168 |
-| 4 workers, on the event loop | 1,916 | 1,724 |
-| 4 workers, through `to_thread` | 1,837 | 2,251 |
+| 1 worker, on the event loop | 485 | 444 |
+| 1 worker, through `to_thread` | 469 | 2,165 |
+| 4 workers, on the event loop | 1,913 | 1,721 |
+| 4 workers, through `to_thread` | 1,833 | 2,248 |
 
 The next table has the response times at three quarters of what the event
 loops with the GIL could serve, which was 366 requests a second for 1 worker
@@ -651,7 +653,7 @@ the servers and the machine, and not the application:
 | Muru WSGI, 1 process of 16 threads | 44,700 | 63,300 |
 | Granian WSGI | 171,700 | 180,000 |
 | Muru ASGI | 66,100 | 62,100 |
-| Granian ASGI | 159,300 | 127,200 |
+| Granian ASGI | 159,300 | 127,100 |
 
 - **Muru's figures here say how many cores there were.** It used 5 or more
   of the 6 in nearly every case. [Adding
@@ -797,9 +799,10 @@ carries two requests and is then closed. Memory is the proportional set
 size that Linux reports, which divides each shared page among the
 processes that share it.
 
-Every request was answered 200, except where a table says that a server
-cannot serve the load. There the requests that had waited 5 seconds in
-Muru's queue were answered 503.
+Every request was answered 200, except where a table says that some were
+refused. Those were answered 503, because Muru could tell that they would
+not be reached in time, or because they had waited for as long as a request
+may.
 
 These are the limits of what was measured:
 

@@ -1247,6 +1247,157 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
         )
 
 
+def time_panel(
+    x0: float,
+    y0: float,
+    width: float,
+    height: float,
+    series: list[tuple[str, list[float]]],
+    high: float,
+    over: tuple[int, int],
+    heading: str,
+) -> list[str]:
+    """Lines of a figure for each second, with the seconds of the overload shaded."""
+
+    seconds = max(len(values) for _, values in series)
+
+    def sx(second: float) -> float:
+        return x0 + second / seconds * width
+
+    def sy(value: float) -> float:
+        return y0 + height - min(value, high) / high * height
+
+    out = [text(x0, y0 - 14, heading, 12, INK, weight="600")]
+    out.append(
+        f'<rect x="{sx(over[0]):.1f}" y="{y0}" width="{sx(over[1]) - sx(over[0]):.1f}" '
+        f'height="{height}" fill="#f3f3f3"/>'
+    )
+    out.append(text(sx(over[0]) + 6, y0 + 15, "150% of capacity sent", 11, MUTED))
+
+    for step in range(5):
+        tick = high * step / 4
+        out.append(
+            f'<line x1="{x0}" x2="{x0 + width}" y1="{sy(tick):.1f}" y2="{sy(tick):.1f}" '
+            f'stroke="{GRID}"/>'
+        )
+        out.append(text(x0 - 6, sy(tick) + 4, f"{tick:g}", 11, MUTED, "end"))
+
+    for second in range(0, seconds + 1, 10):
+        out.append(text(sx(second), y0 + height + 16, f"{second} s", 11, MUTED, "middle"))
+
+    for color, values in series:
+        points = " ".join(f"{sx(i + 0.5):.1f},{sy(v):.1f}" for i, v in enumerate(values))
+        out.append(
+            f'<polyline points="{points}" fill="none" stroke="{color}" stroke-width="2" '
+            f'stroke-linejoin="round"/>'
+        )
+
+    return out
+
+
+def each_second(cell: dict[str, Any]) -> list[float]:
+    """The requests answered 200 in each second of an overload, the median of the runs."""
+
+    length = min(len(run["series"]) for run in cell["runs"])
+    return [
+        statistics.median(run["series"][second]["answered"] for run in cell["runs"])
+        for second in range(length)
+    ]
+
+
+def overload(cells: Cells, bursts: Cells, out: Path) -> None:
+    """What each server did with half as much again as it can serve, and with a burst."""
+
+    def middle(cell: dict[str, Any], *names: str) -> float:
+        found = []
+
+        for one in cell["runs"]:
+            value: Any = one
+
+            for name in names:
+                value = value[name] if name in value else 0
+
+            found.append(float(value))
+
+        return statistics.median(found)
+
+    print("OVERLOAD: answered a second, share of the requests by outcome, p50 / p95 / p99 s,")
+    print("    seconds until as before, seconds with none answered, run for nobody, peak MB")
+
+    for clients in ("wait", "leave"):
+        for cell in (c for c in cells if c["clients"] == clients):
+            sent = middle(cell, "during", "sent")
+            outcomes = sorted({name for one in cell["runs"] for name in one["during"]["outcomes"]})
+            shares = {
+                name: f"{middle(cell, 'during', 'outcomes', name) / sent:.0%}" for name in outcomes
+            }
+            times = [middle(cell, "during", "times_ms", p) / 1000 for p in ("p50", "p95", "p99")]
+            memory = statistics.median(
+                sum(one["rss_peak_by_role_mb"].values()) for one in cell["runs"]
+            )
+            none = sum(1 for answered in each_second(cell) if answered < 5)
+            print(
+                f"{clients} {cell['variant']}: {cell['answered_a_second']:.0f} of"
+                f" {cell['capacity'] * 1.5:.0f}, {shares}, "
+                + " / ".join(f"{taken:.2f}" for taken in times)
+                + f", {cell['recovered_s']:.0f} s, {none} s,"
+                f" {cell['ran_for_nobody'] / cell['ran']:.0%}, {memory:.0f} MB"
+            )
+
+    print("BURST variant path: served of 500, 1000, 1500, 2000 and 4000, last answer s")
+
+    for variant, path in dict.fromkeys((c["variant"], c["path"]) for c in bursts):
+        row = [c for c in bursts if (c["variant"], c["path"]) == (variant, path)]
+        print(
+            f"{variant} {path}: " + ", ".join(f"{c['served']:.0f} {c['last_s']:.2f}" for c in row)
+        )
+
+    panels = {
+        "WSGI": [("muru-wsgi-serve", "muru-wsgi"), ("gunicorn",) * 2, ("granian-wsgi",) * 2],
+        "ASGI": [
+            ("muru-asgi-serve", "muru-asgi"),
+            ("muru-asgi-c8", "muru-asgi-c8"),
+            ("uvicorn",) * 2,
+            ("granian-asgi",) * 2,
+        ],
+    }
+    names = {
+        "muru-wsgi": "Muru WSGI",
+        "gunicorn": "gunicorn",
+        "granian-wsgi": "Granian WSGI",
+        "muru-asgi": "Muru ASGI",
+        "muru-asgi-c8": "Muru ASGI, concurrency 8",
+        "uvicorn": "uvicorn",
+        "granian-asgi": "Granian ASGI",
+    }
+    body: list[str] = []
+
+    for index, (interface, shown) in enumerate(panels.items()):
+        top = 118 + index * 268
+        colors = [COLOR[color] for _, color in shown]
+        body += legend(62, top - 40, [names[color] for _, color in shown], colors)
+        body += time_panel(
+            62,
+            top,
+            870,
+            170,
+            [
+                (COLOR[color], each_second(pick(cells, variant=variant, clients="leave")))
+                for variant, color in shown
+            ],
+            1000,
+            (10, 25),
+            interface,
+        )
+
+    title = (
+        "Requests answered each second through an overload, when clients give up after 2 seconds"
+    )
+    (out / "overload-answered.svg").write_text(
+        document(960, 590, title, f"4 worker processes. {NOTE}", body, HIGHER)
+    )
+
+
 def main() -> int:
     """Draw every chart from one run's results and print the figures beside them."""
 
@@ -1297,6 +1448,7 @@ def main() -> int:
         load("mixed-capacity"),
         out,
     )
+    overload(load("overload"), load("burst"), out)
     return 0
 
 

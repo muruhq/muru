@@ -19,25 +19,25 @@
 <line x1="62" x2="462" y1="112.0" y2="112.0" stroke="#e6e6e6"/>
 <text x="56.0" y="116.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">600</text>
 <text x="112.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1 x 16</text>
-<path d="M76.0,302.0 V281.6 Q76.0,277.6 80.0,277.6 H106.0 Q110.0,277.6 110.0,281.6 V302.0 Z" fill="#257de0"/>
-<text x="93.0" y="273.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">77</text>
-<path d="M112.0,302.0 V233.0 Q112.0,229.0 116.0,229.0 H142.0 Q146.0,229.0 146.0,233.0 V302.0 Z" fill="#f47230"/>
-<text x="129.0" y="225.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">230</text>
+<path d="M76.0,302.0 V282.6 Q76.0,278.6 80.0,278.6 H106.0 Q110.0,278.6 110.0,282.6 V302.0 Z" fill="#257de0"/>
+<text x="93.0" y="274.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">74</text>
+<path d="M112.0,302.0 V234.0 Q112.0,230.0 116.0,230.0 H142.0 Q146.0,230.0 146.0,234.0 V302.0 Z" fill="#f47230"/>
+<text x="129.0" y="226.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">227</text>
 <text x="212.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2 x 8</text>
-<path d="M176.0,302.0 V243.8 Q176.0,239.8 180.0,239.8 H206.0 Q210.0,239.8 210.0,243.8 V302.0 Z" fill="#257de0"/>
-<text x="193.0" y="235.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">197</text>
-<path d="M212.0,302.0 V210.9 Q212.0,206.9 216.0,206.9 H242.0 Q246.0,206.9 246.0,210.9 V302.0 Z" fill="#f47230"/>
-<text x="229.0" y="202.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">300</text>
+<path d="M176.0,302.0 V244.8 Q176.0,240.8 180.0,240.8 H206.0 Q210.0,240.8 210.0,244.8 V302.0 Z" fill="#257de0"/>
+<text x="193.0" y="236.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">193</text>
+<path d="M212.0,302.0 V211.9 Q212.0,207.9 216.0,207.9 H242.0 Q246.0,207.9 246.0,211.9 V302.0 Z" fill="#f47230"/>
+<text x="229.0" y="203.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">297</text>
 <text x="312.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4 x 4</text>
-<path d="M276.0,302.0 V182.6 Q276.0,178.6 280.0,178.6 H306.0 Q310.0,178.6 310.0,182.6 V302.0 Z" fill="#257de0"/>
-<text x="293.0" y="174.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">390</text>
-<path d="M312.0,302.0 V185.4 Q312.0,181.4 316.0,181.4 H342.0 Q346.0,181.4 346.0,185.4 V302.0 Z" fill="#f47230"/>
-<text x="329.0" y="177.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">381</text>
+<path d="M276.0,302.0 V183.6 Q276.0,179.6 280.0,179.6 H306.0 Q310.0,179.6 310.0,183.6 V302.0 Z" fill="#257de0"/>
+<text x="293.0" y="175.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">386</text>
+<path d="M312.0,302.0 V186.4 Q312.0,182.4 316.0,182.4 H342.0 Q346.0,182.4 346.0,186.4 V302.0 Z" fill="#f47230"/>
+<text x="329.0" y="178.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">378</text>
 <text x="412.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">8 x 2</text>
-<path d="M376.0,302.0 V126.3 Q376.0,122.3 380.0,122.3 H406.0 Q410.0,122.3 410.0,126.3 V302.0 Z" fill="#257de0"/>
-<text x="393.0" y="118.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">567</text>
-<path d="M412.0,302.0 V166.1 Q412.0,162.1 416.0,162.1 H442.0 Q446.0,162.1 446.0,166.1 V302.0 Z" fill="#f47230"/>
-<text x="429.0" y="158.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">442</text>
+<path d="M376.0,302.0 V127.3 Q376.0,123.3 380.0,123.3 H406.0 Q410.0,123.3 410.0,127.3 V302.0 Z" fill="#257de0"/>
+<text x="393.0" y="119.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">564</text>
+<path d="M412.0,302.0 V167.1 Q412.0,163.1 416.0,163.1 H442.0 Q446.0,163.1 446.0,167.1 V302.0 Z" fill="#f47230"/>
+<text x="429.0" y="159.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">439</text>
 <text x="532.0" y="92.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">Memory of the Python processes, MB. Lower is better</text>
 <line x1="532" x2="932" y1="302.0" y2="302.0" stroke="#e6e6e6"/>
 <text x="526.0" y="306.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>

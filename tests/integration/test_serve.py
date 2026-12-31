@@ -795,6 +795,7 @@ def test_probe_answers_over_the_run_directory(tmp_path: Path) -> None:
         )
         assert status.returncode == 0, status.stdout + status.stderr
         assert "plain-wsgi" in status.stdout, status.stdout
+        assert "at most 500 requests may wait" in status.stdout, status.stdout
 
         # The commands that take an application name the one served when
         # given none.

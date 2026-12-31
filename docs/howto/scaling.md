@@ -34,9 +34,17 @@ ASGI has threads and an event loop, and is as busy as the busier of the
 two. When fewer than `min_spare` idle workers
 remain for `scale_out_window` (5 seconds by default), the group grows by
 what is missing, up to `max_step_up` (4) at a time and never past
-`max_workers`. While requests queue at the edge the group is saturated and
+`max_workers`. While requests queue at the edge, or are refused because [as
+many wait as may](timeouts.md#how-many-requests-may-wait), the group is saturated and
 the signals cannot say how much more is wanted, so each step soon after
 the last doubles the previous one, still bounded by `max_step_up`.
+
+A sudden rise in load can have some requests refused before the new workers
+are there. Once no request has had a worker promptly for half of
+`queue_timeout`, 2.5 seconds by default, a request [may wait for less
+time](timeouts.md#when-the-workers-are-behind), and that is sooner than
+`scale_out_window` ends. A longer `queue_timeout` for the group lets them wait
+until it has grown.
 
 A worker with an event loop is counted differently, as [scaling an
 ASGI group](#scaling-an-asgi-group) describes.

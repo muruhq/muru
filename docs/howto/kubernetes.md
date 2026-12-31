@@ -133,7 +133,11 @@ The pieces, in turn:
   not fit. [Container limits](containers.md#container-limits) shows where
   the memory goes and the lines that report it. The `resizePolicy` lets
   the limits change without a restart; [resizing](#resizing) says what
-  that changes.
+  that changes. Requests that wait for a worker take memory in the edge, so
+  at most 500 wait unless `MURU_SERVE_MAX_QUEUED_REQUESTS` says otherwise, as
+  [where the memory goes](containers.md#where-the-memory-goes) describes.
+  More are answered 503 with `Retry-After`, and the pod goes on answering the
+  others.
 - **Logs.** With `MURU_SERVE_LOG_FORMAT=json` every line on standard
   output is one JSON record, a traceback included, carrying the pod, its
   namespace and its node from the Downward API variables, which is what a

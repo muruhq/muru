@@ -323,6 +323,24 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_queue_refused_total",
+        kind: Kind::Counter,
+        help: "Requests refused a wait for a worker slot, by the limit that was reached: wait when the workers were too far behind to reach the request in time, else how many may wait in the worker group, the application or the edge.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_queue_behind",
+        kind: Kind::Gauge,
+        help: "1 while a group's workers are so far behind that a request may wait for less than its queue timeout, else 0.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_queue_limit",
+        kind: Kind::Gauge,
+        help: "How many requests may wait for a worker slot, by limit: group, app or edge. A limit that is not set has no series.",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_request_oldest_seconds",
         kind: Kind::Gauge,
         help: "The age of the oldest request in flight, by state: queued for a worker slot, or running. An open WebSocket is not among them. 0 when there is none.",
@@ -2002,6 +2020,9 @@ impl Connects {
 #[derive(Debug, Default)]
 pub struct QueueTally {
     sides: Mutex<BTreeMap<&'static str, Queue>>,
+    /// The requests that were not let wait, by the limit that refused
+    /// them, in the order of `queue::Limit::ALL`.
+    refused: [AtomicU64; 4],
 }
 
 /// The requests that wait for one side now, and what all have waited
@@ -2066,6 +2087,11 @@ impl QueueTally {
         }
     }
 
+    /// A request was not let wait, by this limit (issue 1509).
+    pub fn refuse(&self, limit: crate::queue::Limit) {
+        self.refused[limit as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// How many requests wait for the side now, and how long all that
     /// have waited for it did.
     #[cfg(test)]
@@ -2076,7 +2102,8 @@ impl QueueTally {
             .unwrap_or_default()
     }
 
-    /// `muru_queue_waiting_seconds_total` for each side.
+    /// `muru_queue_waiting_seconds_total` for each side, and
+    /// `muru_queue_refused_total` for each limit.
     fn samples(&self, labels: &[(String, String)], into: &mut Vec<Sample>) {
         let now = Instant::now();
 
@@ -2087,6 +2114,16 @@ impl QueueTally {
                 name: "muru_queue_waiting_seconds_total".to_owned(),
                 labels: with_side,
                 value: queue.by(now).as_secs_f64(),
+            });
+        }
+
+        for (limit, refused) in crate::queue::Limit::ALL.iter().zip(&self.refused) {
+            let mut with_limit = labels.to_vec();
+            with_limit.push(("limit".to_owned(), limit.name().to_owned()));
+            into.push(Sample {
+                name: "muru_queue_refused_total".to_owned(),
+                labels: with_limit,
+                value: refused.load(Ordering::Relaxed) as f64,
             });
         }
     }
@@ -2135,13 +2172,18 @@ impl Queues {
         )
     }
 
-    /// `muru_queue_waiting_seconds_total` for every group there has
-    /// been.
+    /// The waits and the refusals of every group there has been. The
+    /// group of no application, which an edge with no routing yet has, is
+    /// left out.
     fn samples(&self) -> Vec<Sample> {
         let groups = self.groups.lock().expect("queues poisoned");
         let mut samples = Vec::new();
 
         for ((app, release, group), tally) in groups.iter() {
+            if app.is_empty() {
+                continue;
+            }
+
             let labels = [
                 ("app".to_owned(), app.clone()),
                 ("release".to_owned(), release.clone()),
@@ -2162,6 +2204,8 @@ pub struct GroupTallies {
     pub connects: Option<Arc<ConnectTally>>,
     /// The waits for a slot of them.
     pub queue: Option<Arc<QueueTally>>,
+    /// How many requests may wait for one (issue 1509).
+    pub rooms: crate::queue::Rooms,
 }
 
 impl GroupTallies {
@@ -2170,6 +2214,7 @@ impl GroupTallies {
         Self {
             connects: Some(CONNECTS.tally(app, release, group)),
             queue: Some(QUEUES.tally(app, release, group)),
+            rooms: crate::queue::Rooms::of(app, release, group),
         }
     }
 }
@@ -2324,6 +2369,24 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     samples.extend(CONNECTS.samples());
     samples.extend(QUEUES.samples());
 
+    // Issue 1509: how many requests may wait, where a limit is set.
+
+    let mut limits = Vec::new();
+    let mut limited: Vec<String> = Vec::new();
+    let mut limit =
+        |of: crate::queue::Limit, labels: &[(&str, &str)], room: &crate::queue::Room| {
+            if room.limit() > 0 {
+                let mut labels = labels.to_vec();
+                labels.push(("limit", of.name()));
+                limits.push(Sample::new(
+                    "muru_queue_limit",
+                    &labels,
+                    room.limit() as f64,
+                ));
+            }
+        };
+    limit(crate::queue::Limit::Edge, &[], &crate::queue::edge());
+
     for pools in routing.app_pools() {
         let (app, release) = pools.labels();
 
@@ -2332,6 +2395,15 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
 
         if pools.server().is_some() {
             continue;
+        }
+
+        if !limited.iter().any(|seen| seen == app) {
+            limited.push(app.to_owned());
+            limit(
+                crate::queue::Limit::App,
+                &[("app", app)],
+                &crate::queue::app_room(app),
+            );
         }
 
         for (group, pool) in pools.pools() {
@@ -2346,6 +2418,16 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
                 &labels,
                 pool.waiting() as f64,
             ));
+            samples.push(Sample::new(
+                "muru_queue_behind",
+                &labels,
+                f64::from(u8::from(pool.shortened().is_some())),
+            ));
+            limit(
+                crate::queue::Limit::Group,
+                &labels,
+                &crate::queue::group_room(app, release, &group),
+            );
 
             // Section 5.1: a request is held against the side that runs
             // it, so a group has a series for each side its workers have,
@@ -2413,6 +2495,8 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
         }
     }
 
+    samples.extend(limits);
+
     for upstream in routing.upstreams() {
         samples.extend(upstream.samples());
     }
@@ -2462,8 +2546,9 @@ pub fn exported(mode: Mode, samples: impl IntoIterator<Item = Sample>) -> Vec<Sa
 }
 
 /// Fold samples from several sources into one set: counters and gauges
-/// with the same name and labels are summed, and of the snapshot version
-/// and the age of the oldest request it is the highest reported.
+/// with the same name and labels are summed, and of the snapshot version,
+/// the age of the oldest request and how many may wait it is the highest
+/// reported.
 pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
     let mut folded: Vec<Sample> = Vec::new();
 
@@ -2475,7 +2560,10 @@ pub fn aggregate(samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
             Some(seen)
                 if matches!(
                     sample.name.as_str(),
-                    "muru_snapshot_version" | "muru_request_oldest_seconds"
+                    "muru_snapshot_version"
+                        | "muru_request_oldest_seconds"
+                        | "muru_queue_limit"
+                        | "muru_queue_behind"
                 ) =>
             {
                 seen.value = seen.value.max(sample.value);
@@ -3103,8 +3191,28 @@ mod tests {
         assert_eq!(tally.only_side(), "");
         let mut samples = Vec::new();
         tally.samples(&[], &mut samples);
-        assert_eq!(samples.len(), 2);
+        assert_eq!(samples.len(), 6);
         assert_eq!(samples[1].value, 0.0);
+
+        // Those that were not let wait are counted by the limit that
+        // refused them.
+
+        tally.refuse(crate::queue::Limit::App);
+        samples.clear();
+        tally.samples(&[], &mut samples);
+        let refused: Vec<(String, f64)> = samples[2..]
+            .iter()
+            .map(|sample| (sample.labels[0].1.clone(), sample.value))
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                ("wait".to_owned(), 0.0),
+                ("group".to_owned(), 0.0),
+                ("app".to_owned(), 1.0),
+                ("edge".to_owned(), 0.0)
+            ]
+        );
     }
 
     #[test]

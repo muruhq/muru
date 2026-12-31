@@ -145,7 +145,12 @@ chosen before one that has one.
 A request that finds every slot of its group taken waits at the edge
 for the first slot to free on any of the group's workers, up to the
 `queue` timeout, 5 seconds by default, and is then answered 503
-`queue_full`. Requests waiting on a worker are given its slots in the
+`queue_timeout`. While the workers are [far
+behind](../howto/timeouts.md#when-the-workers-are-behind) it may wait for a
+fifth of that, and one that would not be reached in time is answered 503
+`queue_too_slow` at once. When as many wait as [may wait at
+once](../howto/timeouts.md#how-many-requests-may-wait), it is answered 503
+`queue_full` and does not wait. Requests waiting on a worker are given its slots in the
 order they arrived.
 
 Everything on the link is a frame: a 6 byte header giving its length,

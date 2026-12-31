@@ -196,6 +196,7 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
             rewrite: Vec::new(),
             client_classes: Default::default(),
             asked: muru_edge::RequestLimits::default(),
+            max_queued_requests: 0,
             accel_redirect: false,
             cgi_local_redirect: false,
             grpc_web_origins: Vec::new(),

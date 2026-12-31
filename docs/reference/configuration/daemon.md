@@ -199,6 +199,7 @@ The `[limits]` table: sizes and durations as the configuration writes them. Its 
 | `max_connections_per_client` | integer | `256` | Open connections per client address; 0 disables it. |
 | `max_header_bytes` | string | `"64KB"` | Largest request head, for example 64KB. |
 | `max_headers` | integer | `100` | Most headers in a request. |
+| `max_queued_requests` | integer | `2500` | Requests that may wait for a worker at once, every application's together: one more is answered 503. 0 for no limit. |
 | `max_requests_per_connection` | integer | `0` | Requests served on one connection before it is closed; 0 for no limit. |
 | `queue_timeout` | string | `"30s"` | The longest an application may ask for a request to wait for a worker. |
 | `request_deadline` | string | `"10m"` | The longest an application may ask for a request to take to produce its response head. |
