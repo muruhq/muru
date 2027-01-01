@@ -352,12 +352,55 @@ open changes how the requests are shared out, so measure with the proxy
 you will use.
 
 Both servers do far better when their processes cannot take on more
-connections than they can serve. With gunicorn's `--worker-connections` set to
-16, for its 8 threads, its p90 at three quarters load of the even traffic was
-34 ms instead of 1,719 ms. uvicorn has no such setting. Started by a script
-that gave each of its processes a listening socket of its own, as Granian
-does, its p90 was 25 ms. Without it, uvicorn's was 93 ms in the same
-measurement and 236 ms in the table.
+connections than they can serve. gunicorn limits them with
+`--worker-connections`, and four values of it were measured against the
+default, for the same 8 threads. The closer the limit was to the number of
+threads, the better:
+
+| gunicorn's p90 (lower is better) | Even, 75% load | Uneven, 75% load | Even, 90% load | Uneven, 90% load |
+| --- | --- | --- | --- | --- |
+| 1,000, the default | 1,736 ms | 1,690 ms | 1,770 ms | 1,860 ms |
+| 32, four times the threads | 61 ms | 60 ms | 62 ms | 78 ms |
+| 16, twice the threads | 34 ms | 28 ms | 35 ms | 45 ms |
+| 9, one more than the threads | 22 ms | 12 ms | 23 ms | 29 ms |
+| 8, as many as the threads | 20 ms | 10 ms | 20 ms | 16 ms |
+
+The price is keep-alive. gunicorn keeps at most as many idle connections open
+as the limit is above the number of threads. With a limit of 16 a process
+keeps 8, and with 9 it keeps one. With a limit of 8 it keeps none, says so in
+a warning at start, and closes each connection after its response. Every
+second request of these visits then had to open a connection of its own,
+against 1 to 6 in 100 with a limit of 9. That cost next to nothing here, on
+one machine and without TLS. To a browser over HTTPS it is a handshake for
+every request.
+
+Behind nginx it is nginx's connections that count. This is the same traffic at
+three quarters load, with nginx on the same machine and connected over a Unix
+socket, either with a connection for each request or with a pool of them kept
+open:
+
+| gunicorn's p90 behind nginx, 75% load (lower is better) | Even, a connection per request | Uneven, a connection per request | Even, a pool | Uneven, a pool |
+| --- | --- | --- | --- | --- |
+| 1,000, the default | 1,565 ms | 690 ms | 59 ms | 481 ms |
+| 16, twice the threads | 39 ms | 32 ms | 48 ms | 25 ms |
+| 9, one more than the threads | 23 ms | 13 ms | 65 ms | 18 ms |
+| 8, as many as the threads | 21 ms | 11 ms | 21 ms | 11 ms |
+
+With a pool, a limit of 9 was no better than the default for the even traffic.
+The connections nginx keeps idle take places that requests on other
+connections wait for. With a limit of 8 gunicorn closes them all, so nginx has
+no pool to keep, and the two ways of connecting came to the same.
+
+So for requests that mostly wait, set `--worker-connections` to one more than
+the threads, or to the number of threads behind a proxy on the same machine.
+Requests that compute have little to gain from it, as [a process that is busy
+computing](load-balancing.md#where-the-requests-went) leaves new connections to
+the others anyway.
+
+uvicorn has no such setting. Started by a script that gave each of its
+processes a listening socket of its own, as Granian does, its p90 at three
+quarters load of the even traffic was 25 ms. Without it, uvicorn's was 93 ms in
+the same measurement and 236 ms in the table further up.
 
 In Muru's metrics, a full pool shows as
 `muru_worker_sync_threads_busy` equal to `muru_worker_sync_threads`

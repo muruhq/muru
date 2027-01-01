@@ -445,12 +445,15 @@ Each of these can be looked for in your own application, on any server:
   was small for requests that compute.
 
 - **If requests mostly wait and run on threads,** the difference is largest on
-  gunicorn. Setting `--worker-connections` to about twice the threads makes a
-  full process stop accepting. For a handler that blocks for 20 ms on 8
-  threads, at three quarters load, setting it to 16 brought gunicorn's p90
-  from 1,719 ms to 34 ms. Muru's was 20 ms. [ASGI with synchronous
-  code](wsgi-and-asgi.md#asgi-with-synchronous-code) has the rest of that
-  measurement.
+  gunicorn. Set its `--worker-connections` to one more than the threads, or to
+  the number of threads behind a proxy on the same machine, so that a full
+  process stops accepting. For a handler that blocks for 20 ms on 8 threads, at
+  three quarters load, a limit of 9 brought gunicorn's p90 from 1,736 ms to
+  22 ms, and one of 8 to 20 ms. Muru's was 20 ms. gunicorn then keeps one idle
+  connection open in each process, or none, so most visitors need a new
+  connection for their next page, and a handshake with it over HTTPS. [ASGI
+  with synchronous code](wsgi-and-asgi.md#asgi-with-synchronous-code) has the
+  rest of that measurement.
 
 - **If gunicorn or uvicorn is behind nginx and costs differ,** compare a
   connection for each request with a pool of them, under your own traffic.
