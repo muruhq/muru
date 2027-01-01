@@ -124,8 +124,8 @@ the server itself, or the proxy in front of it. These measurements were
 made both ways. With no proxy, each server was given the certificate.
 With nginx in front, nginx had the certificate and spoke plain HTTP to
 the server over a Unix socket with connections kept open. The
-certificate was self-signed, with an ECDSA P-256 key, a kind that
-certificate authorities commonly issue.
+certificate was self-signed, with an ECDSA P-256 key. A key of another type
+[changes what a handshake costs](#the-type-of-key-the-certificate-has).
 
 TLS costs in two places: a handshake when a connection opens, and the
 encryption of what is sent over it.
@@ -229,8 +229,8 @@ ones the fewer requests each visitor makes.
 
 **A returning visitor's handshake is shorter, if the server allows
 it.** A browser keeps a ticket from its last connection to a site and
-offers it on the next, and a server that accepts it skips the most
-expensive part of the handshake. The client in these measurements did
+offers it on the next, and a server that accepts it skips the part of the
+handshake that uses the certificate's key. The client in these measurements did
 the same. The table gives the share of visits whose connection resumed
 an earlier session, at half load:
 
@@ -250,7 +250,7 @@ few resumed. gunicorn's tickets are good for nothing, since it sets TLS up
 afresh for each connection.
 
 **With a handler that does some work, TLS is a small part of the response.**
-The last table is the measurement of [requests of uneven
+This table is the measurement of [requests of uneven
 cost](load-balancing.md#requests-of-uneven-cost), as visits of two requests,
 with and without TLS. A visit's first request is timed from before it
 connects, so the handshake is in the figures. They are p90, the 90th
@@ -285,6 +285,46 @@ percentile of the response time: 9 in 10 requests were answered within it:
 
 Leave room for TLS when you size a server: measure its capacity with TLS
 on, and with clients that open new connections, as yours do.
+
+### The type of key the certificate has
+
+Every other figure for HTTPS in this section was measured with an ECDSA
+P-256 key. Yours may be of another type. The client that requests the
+certificate makes the key, and Certbot, which many sites use with Let's
+Encrypt, has made P-384 keys unless told otherwise since version 5.11.0 of
+December 2026, when it renews a certificate as well.
+
+The type of the key changes the cost of a full handshake more than the choice
+between these two servers does. The table gives the CPU for a request of 14
+bytes on a connection of its own, nginx's included, for Muru doing its own TLS
+and for nginx doing it in front of uvicorn:
+
+| CPU time for a request on its own connection (lower is better) | Muru WSGI, full handshake | Muru WSGI, session resumed | uvicorn behind nginx, full handshake | uvicorn behind nginx, session resumed |
+| --- | --- | --- | --- | --- |
+| ECDSA P-256 | 0.55 ms | 0.54 ms | 0.64 ms | 0.57 ms |
+| ECDSA P-384 | 1.00 ms | 0.53 ms | 0.88 ms | 0.58 ms |
+| RSA, 2048 bits | 1.19 ms | 0.53 ms | 1.29 ms | 0.58 ms |
+
+These were taken at 300 requests a second. A server with so little to do uses
+more CPU for each request than one at its peak, so compare these figures with
+each other and not with those above.
+
+- **A P-384 key made the request cost Muru 1.8 times as much CPU, and nginx
+  with uvicorn 1.4 times.** An RSA key cost both about twice as much. Of the
+  two, Muru used less CPU with P-256 and RSA keys, and nginx with P-384.
+
+- **A resumed session cost the same whatever the key,** since the key is not
+  used. So the type matters most where most visitors are new ones, or where
+  the server [seldom resumes a session](#what-tls-adds).
+
+- **With a P-384 or RSA key, expect fewer requests a second than this page
+  shows where each comes on a new connection.** Every server's handshakes cost
+  more. Over connections kept open the type of key makes next to no
+  difference, as there are few handshakes.
+
+The cost is no reason to go back to P-256: Certbot changed its default on
+security advice, and a site has to be very busy with new visitors for the
+difference to show.
 
 ## As each server would be deployed
 
