@@ -1007,6 +1007,28 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
     (out / "tls-peak.svg").write_text(document(960, 375, title, subtitle, body, HIGHER))
 
 
+def keys(cells: Cells) -> None:
+    """The CPU of a request on a new HTTPS connection, by the type of the certificate's key."""
+
+    print("KEYS type, handshake | cpu ms; connection and handshake p50 ms; resumed")
+    servers = list(dict.fromkeys(c["label"] for c in cells))
+
+    for certificate in dict.fromkeys(c["certificate"] for c in cells):
+        for resume in (False, True):
+            row = [
+                pick(cells, label=label, certificate=certificate, resume=resume)
+                for label in servers
+            ]
+            print(
+                f"{certificate}, {'resumed' if resume else 'full'} | "
+                + " | ".join(
+                    f"{c['label']} {c['cpu_ms_per_request']:.3f}; {c['connect_p50_ms']:.2f};"
+                    f" {resumed(c):.0f}%"
+                    for c in row
+                )
+            )
+
+
 def site(cells: Cells, server: str, pooled: bool = False, **axes: Any) -> dict[str, Any]:
     """A server's cell of the sites scenario, as its documentation has it deployed.
 

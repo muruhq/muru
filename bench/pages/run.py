@@ -1,6 +1,6 @@
 """The measurements behind the documentation's Performance page and those under it.
 
-Sixteen scenarios, each run against Muru and against gunicorn, uvicorn and
+Seventeen scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -38,8 +38,12 @@ Granian where the comparison applies:
              after uneven
     tls      the peak and the uneven visits with TLS, each server
              terminating it itself and behind nginx terminating it, with a
-             self-signed ECDSA certificate; and the peak with a connection
-             for each request, with TLS and without; after uneven
+             self-signed ECDSA P-256 certificate; and the peak with a
+             connection for each request, with TLS and without; after uneven
+    keys     the CPU of a request on a new HTTPS connection at 300 a second,
+             with an ECDSA P-256, an ECDSA P-384 and an RSA 2048 bit key,
+             with a full handshake and with a session resumed, for Muru and
+             for nginx in front of uvicorn
     sites    each server with TLS as its documentation has it deployed, with 1
              worker and with 4: Muru and Granian terminating it themselves,
              gunicorn and uvicorn behind nginx on a Unix socket, with a
@@ -62,7 +66,8 @@ Granian where the comparison applies:
 A visit is a connection that carries a page view's requests for the
 application and closes: two requests, one after another, unless a scenario
 says otherwise. Visits arrive at a steady rate from the Rust client in
-held/ (visits.rs), which resumes TLS sessions as a returning browser does.
+held/ (visits.rs), which resumes TLS sessions as a returning browser does,
+unless keys tells it not to.
 Connections a load generator keeps for a whole run stay with the worker
 process that accepted them, which no browser's do, and make a server whose
 processes accept connections themselves queue requests behind a busy
@@ -150,14 +155,20 @@ DAEMON = WORK / "daemon"
 NGINX = WORK / "nginx"
 NGINX_WORKERS = 6
 
-# A self-signed certificate for the servers and nginx that terminate TLS:
-# ECDSA P-256, as certificate authorities issue by default, made once and
-# kept apart from WORK, which each server start empties.
-
 PER_MS_FILE = Path("/tmp/muru-bench-iterations-per-ms")
+
+# Self-signed certificates for the servers and nginx that terminate TLS, by
+# the type of their key, each with how openssl is told to make one. They are
+# made once and kept apart from WORK, which each server start empties. Every
+# scenario but keys uses ECDSA P-256. Certbot made P-384 its default for new
+# ECDSA keys in December 2026, so a full run is to move to it.
+
 TLS = Path("/tmp/muru-bench-tls")
-CERTIFICATE = TLS / "cert.pem"
-KEY = TLS / "key.pem"
+CERTIFICATES = {
+    "P-256": ["ec", "-pkeyopt", "ec_paramgen_curve:P-256"],
+    "P-384": ["ec", "-pkeyopt", "ec_paramgen_curve:P-384"],
+    "RSA-2048": ["rsa:2048"],
+}
 
 # The readiness check trusts that certificate as the load generator does,
 # without verifying it.
@@ -204,6 +215,7 @@ class Variant:
     streams_group: int = 0
     backpressure: int = 0
     tls: bool = False
+    certificate: str = "P-256"
     worker_connections: int = 0
     max_queued: int | None = None
     limit_concurrency: int = 0
@@ -235,6 +247,18 @@ class Variant:
         """Whether the server itself terminates TLS, with nothing in front of it."""
 
         return self.tls and not self.front
+
+    @property
+    def certificate_file(self) -> Path:
+        """The certificate that terminates its TLS, for the type of key it has."""
+
+        return TLS / f"{self.certificate}-cert.pem"
+
+    @property
+    def key_file(self) -> Path:
+        """The private key of that certificate."""
+
+        return TLS / f"{self.certificate}-key.pem"
 
     @property
     def unix(self) -> bool:
@@ -274,7 +298,11 @@ class Variant:
                 str(self.threads),
                 "--bind",
                 self.address(),
-                *(["--certfile", str(CERTIFICATE), "--keyfile", str(KEY)] if self.edge_tls else []),
+                *(
+                    ["--certfile", str(self.certificate_file), "--keyfile", str(self.key_file)]
+                    if self.edge_tls
+                    else []
+                ),
                 *(
                     ["--worker-connections", str(self.worker_connections)]
                     if self.worker_connections
@@ -315,7 +343,12 @@ class Variant:
                 str(self.processes),
                 *bind,
                 *(
-                    ["--ssl-certfile", str(CERTIFICATE), "--ssl-keyfile", str(KEY)]
+                    [
+                        "--ssl-certfile",
+                        str(self.certificate_file),
+                        "--ssl-keyfile",
+                        str(self.key_file),
+                    ]
                     if self.edge_tls
                     else []
                 ),
@@ -355,7 +388,8 @@ class Variant:
             command += ["--backpressure", str(self.backpressure)]
 
         if self.edge_tls:
-            command += ["--ssl-certificate", str(CERTIFICATE), "--ssl-keyfile", str(KEY)]
+            command += ["--ssl-certificate", str(self.certificate_file)]
+            command += ["--ssl-keyfile", str(self.key_file)]
 
         environment["PYTHONPATH"] = str(HERE)
         return [*command, self.target], environment
@@ -470,7 +504,10 @@ class Variant:
                     "[[listener]]",
                     f'address = "{listener}"',
                     *(
-                        [f'tls = {{ certificate = "{CERTIFICATE}", key = "{KEY}" }}']
+                        [
+                            f'tls = {{ certificate = "{self.certificate_file}",'
+                            f' key = "{self.key_file}" }}'
+                        ]
                         if self.edge_tls
                         else []
                     ),
@@ -645,19 +682,19 @@ http {{
 # TLS 1.2 and 1.3, and a shared cache of sessions to resume without
 # session tickets.
 
-NGINX_TLS = f"""\
-ssl_certificate {CERTIFICATE};
-        ssl_certificate_key {KEY};
+NGINX_TLS = """\
+ssl_certificate {certificate};
+        ssl_certificate_key {key};
         ssl_protocols TLSv1.2 TLSv1.3;
         ssl_session_cache shared:MozSSL:10m;
         ssl_session_timeout 1d;
         ssl_session_tickets off;"""
 
 
-def certificate() -> None:
-    """Make the self-signed certificate the servers and nginx serve, once."""
+def make_certificate(variant: Variant) -> None:
+    """Make the self-signed certificate that the variant or its nginx serves, once."""
 
-    if CERTIFICATE.exists() and KEY.exists():
+    if variant.certificate_file.exists() and variant.key_file.exists():
         return
 
     TLS.mkdir(parents=True, exist_ok=True)
@@ -667,9 +704,7 @@ def certificate() -> None:
             "req",
             "-x509",
             "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
+            *CERTIFICATES[variant.certificate],
             "-nodes",
             "-days",
             "30",
@@ -678,9 +713,9 @@ def certificate() -> None:
             "-addext",
             "subjectAltName=DNS:localhost,IP:127.0.0.1",
             "-keyout",
-            str(KEY),
+            str(variant.key_file),
             "-out",
-            str(CERTIFICATE),
+            str(variant.certificate_file),
         ],
         check=True,
         capture_output=True,
@@ -783,7 +818,7 @@ class Running:
                 raise RuntimeError(f"something already listens on port {port}; stop it first")
 
         if variant.tls:
-            certificate()
+            make_certificate(variant)
 
         if variant.mode == "daemon":
             DAEMON.mkdir()
@@ -807,7 +842,9 @@ class Running:
                     if keepalive
                     else "",
                     ssl=" ssl" if variant.tls else "",
-                    tls=NGINX_TLS if variant.tls else "",
+                    tls=NGINX_TLS.format(certificate=variant.certificate_file, key=variant.key_file)
+                    if variant.tls
+                    else "",
                 )
             )
             self.nginx = self.start(
@@ -1114,6 +1151,7 @@ def cell(
     idle: float = 0.0,
     slow: Slow | None = None,
     random: bool = False,
+    resume: bool = True,
     **axes: Any,
 ) -> dict[str, Any]:
     """Measure one load on a running server, repeated, and say what was seen.
@@ -1123,7 +1161,8 @@ def cell(
     the visits client, and `connections` is not used; with `idle` as well,
     a visit leaves its connection open that many seconds after its last
     request, with `slow` some of the requests ask for another path, and with
-    `random` visits arrive at random moments. What the application said of
+    `random` visits arrive at random moments. With `resume` false no visit
+    resumes the TLS session of an earlier one. What the application said of
     each request a visit sent is summed up under `served` in the run.
     """
 
@@ -1144,7 +1183,9 @@ def cell(
             time.sleep(1)
 
         command = (
-            visits_command(variant, path, rate, seconds, visit, idle, slow, random, index + 1)
+            visits_command(
+                variant, path, rate, seconds, visit, idle, slow, random, index + 1, resume
+            )
             if visit
             else oha_command(variant, path, connections, rate, seconds, reuse)
         )
@@ -1246,7 +1287,9 @@ def cell(
         "loop": variant.event_loop,
         "front": variant.front,
         "tls": variant.tls,
+        "certificate": variant.certificate if variant.tls else None,
         "reuse": reuse,
+        "resume": resume,
         "visit": visit,
         "idle": idle,
         "path": path,
@@ -1835,6 +1878,34 @@ def tls(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+def keys(logs: Path) -> list[dict[str, Any]]:
+    """What a new HTTPS connection costs by the type of the certificate's key.
+
+    One server that terminates TLS itself and one behind nginx are enough,
+    since the handshake is done by the TLS library each was built with and
+    not by what is behind it. Each request comes on a connection of its own,
+    with a full handshake and then with the session of an earlier one
+    resumed. The rate is low, so the cost is of a server with little to do:
+    a request costs less at its peak, and the two are not to be compared.
+    """
+
+    plain = {variant.key: variant for variant in deployed(variants(4))}
+    tested = [plain["muru-wsgi-daemon"], behind(plain["uvicorn"], "nginx-unix-keepalive")]
+    results = []
+
+    for variant in tested:
+        for certificate in CERTIFICATES:
+            secured = replace(variant, key=f"{variant.key}+tls", tls=True, certificate=certificate)
+
+            with Running(secured, logs) as server:
+                for resume in (False, True):
+                    results.append(
+                        cell(server, "/hello", 0, 300, 20, 3, visit=1, resume=resume, load="rate")
+                    )
+
+    return results
+
+
 def sites(logs: Path) -> list[dict[str, Any]]:
     """Every server with TLS, as it would be deployed.
 
@@ -1961,6 +2032,7 @@ def visits_command(
     slow: Slow | None = None,
     random: bool = False,
     seed: int = 1,
+    resume: bool = True,
 ) -> list[str]:
     """The visits client's command line: visits of `visit` requests at `rate` a second.
 
@@ -1984,6 +2056,9 @@ def visits_command(
 
     if variant.tls:
         command.append("--tls")
+
+    if not resume:
+        command.append("--no-resume")
 
     return pinned(OPTIONS["load_cpus"], command)
 
@@ -2440,6 +2515,7 @@ SCENARIOS = {
     "proxy": proxy,
     "proxy-visits": proxy_visits,
     "tls": tls,
+    "keys": keys,
     "sites": sites,
     "idle": idle,
     "mixed": mixed,
