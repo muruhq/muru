@@ -140,6 +140,14 @@ def replace(page: str, name: str, value: str, pattern: str) -> str:
     return page
 
 
+def updated(page: str, results: Path) -> str:
+    """The page with the peaks and times of those results in it."""
+
+    lines = ",\n  ".join(json.dumps(row, separators=(",", ":")) for row in peaks(results))
+    page = replace(page, "BENCH", f"[{lines}]", r"\[.*?\]\]")
+    return replace(page, "TIMES", json.dumps(times(results), separators=(",", ":")), r"\{.*?\}")
+
+
 def main() -> int:
     """Rewrite the peaks and times in the page."""
 
@@ -150,11 +158,7 @@ def main() -> int:
         print(f"no peaks of Muru in {results}", file=sys.stderr)
         return 1
 
-    lines = ",\n  ".join(json.dumps(row, separators=(",", ":")) for row in rows)
-    page = replace(PAGE.read_text(), "BENCH", f"[{lines}]", r"\[.*?\]\]")
-    page = replace(page, "TIMES", json.dumps(times(results), separators=(",", ":")), r"\{.*?\}")
-
-    PAGE.write_text(page)
+    PAGE.write_text(updated(PAGE.read_text(), results))
     print(f"{len(rows)} peaks and the times written to {PAGE.relative_to(ROOT)}")
     return 0
 

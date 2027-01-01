@@ -162,10 +162,18 @@ one hardware thread of each, and the clients on the other 2:
 
 The results the pages were written from are kept in `pages/results/`, with
 the versions and the machine in `manifest.json`, so the charts and tables
-can be redrawn without a run. To keep them small, each run's requests by
-second and its histograms of response times are left out:
+can be redrawn without a run. `keep.py` copies a run there, and leaves out
+each run's requests by second and its histograms of response times to keep
+the files small. A run of some of the scenarios or servers replaces only what
+it measured again, and `manifest.json` lists it under `later`:
 
+    uv run python bench/pages/keep.py bench/results/pages-<time>
     uv run python bench/pages/charts.py bench/pages/results
+
+`scripts/check-performance-charts.py`, which `just lint` and CI run, draws the
+charts from `pages/results/` and fails when one differs from the
+documentation's, or when the calculator below has other figures. It does not
+read the tables of the pages: compare those with what the scripts print.
 
 The calculator on the Scaling model page, which is
 `docs/_static/scaling-model/index.html`, lists Muru's measured peaks beside
@@ -187,4 +195,7 @@ for it. The whole run takes four to five hours:
     uv run python bench/pages/free_charts.py bench/pages/results
 
 Its results are the `free-*.json` files in `pages/results/`, with
-`free-manifest.json` beside them.
+`free-manifest.json` beside them. Seven of their cells are of rates that one or
+two processes with the GIL cannot serve. Those are from a later run than the
+rest, of the same loads, since the edge had begun to refuse what it cannot
+serve in time.
