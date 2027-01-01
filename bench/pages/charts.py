@@ -183,8 +183,13 @@ def bar_panel(
     values: list[list[float]],
     high: float,
     heading: str,
+    marked: list[list[bool]] | None = None,
 ) -> list[str]:
-    """Grouped bars from zero, a bar a color in each group, every bar labeled."""
+    """Grouped bars from zero, a bar a color in each group, every bar labeled.
+
+    A bar that is `marked` has an asterisk after its figure, which the
+    heading says the meaning of.
+    """
 
     def sy(value: float) -> float:
         return y0 + height - value / high * height
@@ -215,7 +220,8 @@ def bar_panel(
                 f"{x + r:.1f},{top:.1f} H{x + bar - r:.1f} Q{x + bar:.1f},{top:.1f} "
                 f'{x + bar:.1f},{top + r:.1f} V{bottom:.1f} Z" fill="{color}"/>'
             )
-            out.append(text(x + bar / 2, top - 4, short(value), 10, INK, "middle"))
+            label = short(value) + ("*" if marked and marked[g][s] else "")
+            out.append(text(x + bar / 2, top - 4, label, 10, INK, "middle"))
 
     return out
 
@@ -283,13 +289,13 @@ def hello(cells: Cells) -> None:
         if key == "muru-asgi-c8":
             continue
 
-        b2b, idle, peak = (
+        b2b, idle, most = (
             pick(cells, variant=key, load=load) for load in ("back to back", "idle", "peak")
         )
         mine = f"{own(b2b):.3f}, {own(idle):.3f}" if "muru" in b2b else "-"
         print(
-            f"{key} | {b2b['mean_ms']:.3f}, {idle['mean_ms']:.2f} | {peak['rps']:.0f} | "
-            f"{b2b['cpu_ms_per_request']:.3f}, {peak['cpu_ms_per_request']:.3f} | {mine}"
+            f"{key} | {b2b['mean_ms']:.3f}, {idle['mean_ms']:.2f} | {peak(most)} | "
+            f"{b2b['cpu_ms_per_request']:.3f}, {most['cpu_ms_per_request']:.3f} | {mine}"
         )
 
 
@@ -301,13 +307,13 @@ def modes(hello: Cells, share: Cells) -> None:
     for interface in ("wsgi", "asgi"):
         for mode in MODES:
             key = f"muru-{interface}" + ("" if mode == "run" else f"-{mode}")
-            b2b, idle, peak = (
+            b2b, idle, most = (
                 pick(hello, variant=key, load=load) for load in ("back to back", "idle", "peak")
             )
             empty = pick(share, variant=key, cpu_ms=0, utilization=0.5)
             print(
-                f"{key} | {b2b['mean_ms']:.3f} | {idle['mean_ms']:.2f} | {peak['rps']:.0f} | "
-                f"{b2b['cpu_ms_per_request']:.3f}, {peak['cpu_ms_per_request']:.3f} | "
+                f"{key} | {b2b['mean_ms']:.3f} | {idle['mean_ms']:.2f} | {peak(most)} | "
+                f"{b2b['cpu_ms_per_request']:.3f}, {most['cpu_ms_per_request']:.3f} | "
                 f"{own(empty):.3f} ({100 * own(empty) / empty['mean_ms']:.0f}%)"
             )
 
@@ -533,13 +539,14 @@ def workers(cells: Cells) -> None:
 
     for path in ("/hello", "/cpu?ms=5", "/wait?ms=30&cpu=3"):
         rows = [
-            [pick(cells, variant=key, path=path, processes=n)["rps"] for n in (1, 2, 3, 4)]
+            [pick(cells, variant=key, path=path, processes=n) for n in (1, 2, 3, 4)]
             for key in SERVERS
         ]
         print(
             f"{path} | "
             + " | ".join(
-                " ".join(f"{rps:.0f}" for rps in row) + f" x{row[-1] / row[0]:.2f}" for row in rows
+                " ".join(peak(c) for c in row) + f" x{row[-1]['rps'] / row[0]['rps']:.2f}"
+                for row in rows
             )
         )
 
@@ -619,6 +626,39 @@ def counted_panel(
     return out
 
 
+def processors(said: str) -> int:
+    """How many CPUs a list as taskset takes one names."""
+
+    ranges = (part.partition("-") for part in said.split(","))
+    return sum(int(last or first) - int(first) + 1 for first, _, last in ranges)
+
+
+def held_back(cell: dict[str, Any]) -> bool:
+    """Whether the load generator, and not the server, was the limit of a peak.
+
+    It was when it used 95% or more of its CPUs, or 85% or more while the
+    server had a whole CPU of its own to spare. Its use alone does not say: a
+    server can fill its CPUs as the generator nearly does.
+
+    A uvicorn worker does everything on one thread, so with no proxy CPUs
+    past one for each worker are not to spare, whatever the generator does.
+    """
+
+    share = client(cell) / processors(cell["load_cpus"])
+    given = processors(cell["server_cpus"])
+
+    if cell["server"] == "uvicorn" and not cell["front"]:
+        given = min(given, cell["processes"])
+
+    return share >= 0.95 or (share >= 0.85 and given - used(cell) >= 1)
+
+
+def peak(cell: dict[str, Any]) -> str:
+    """The most requests a second, with an asterisk where the load generator held it back."""
+
+    return f"{cell['rps']:.0f}{'*' if held_back(cell) else ''}"
+
+
 def used(cell: dict[str, Any], part: str = "") -> float:
     """The cores a server kept busy, or one part of it did."""
 
@@ -643,8 +683,7 @@ def capped(cells: Cells, given: Cells, out: Path) -> None:
 
     for n, row in zip(counts, zip(*rows, strict=True), strict=True):
         print(
-            f"{n} | "
-            + " | ".join(f"{c['rps']:.0f}, {used(c):.2f}, {used(c, 'edge'):.2f}" for c in row)
+            f"{n} | " + " | ".join(f"{peak(c)}, {used(c):.2f}, {used(c, 'edge'):.2f}" for c in row)
         )
 
     body = legend(20, 70, ["Worker processes", "Muru's edge"], [WORKER, EDGE])
@@ -688,7 +727,7 @@ def capped(cells: Cells, given: Cells, out: Path) -> None:
         for n, row in zip(counts, zip(*rows, strict=True), strict=True):
             print(
                 f"{kind} {n} | "
-                + " | ".join(f"{c['rps']:.0f}, {used(c):.2f}, {client(c):.2f}" for c in row)
+                + " | ".join(f"{peak(c)}, {used(c):.2f}, {client(c):.2f}" for c in row)
             )
 
         bars = [
@@ -866,13 +905,15 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
     names = {c["variant"]: c["label"] for c in plain}
     keys = [key for key in SERVERS if key in names]
     drawn: list[list[float]] = [[] for _ in keys]
-    peaks: dict[str, list[float]] = {}
+    peaks: dict[str, Cells] = {}
 
     for where, kept, cells in (
         ("no proxy", plain, alone),
         ("behind nginx", plain_behind, behind),
     ):
-        print(f"TLS hello, {where}: peak rps, cpu ms | " + ", ".join(keys))
+        print(
+            f"TLS hello, {where}: peak rps, cpu ms, cores used, client's CPUs | " + ", ".join(keys)
+        )
         rows = {
             "plain, kept open": [pick(kept, variant=key, load="peak") for key in keys],
             "TLS, kept open": [
@@ -889,11 +930,16 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
         for title, row in rows.items():
             print(
                 f"{title} | "
-                + " | ".join(f"{c['rps']:.0f}, {c['cpu_ms_per_request']:.3f}" for c in row)
+                + " | ".join(
+                    f"{peak(c)}, {c['cpu_ms_per_request']:.3f}, {used(c):.1f}"
+                    f" of {processors(c['server_cpus'])}, {client(c):.1f}"
+                    f" of {processors(c['load_cpus'])}"
+                    for c in row
+                )
             )
 
         for title, row in rows.items():
-            peaks[f"{where}, {title}"] = [c["rps"] / 1000 for c in row]
+            peaks[f"{where}, {title}"] = row
 
         for position in range(len(keys)):
             for title in ("plain, connection a request", "TLS, connection a request"):
@@ -949,9 +995,10 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
         220,
         list(setups),
         colors,
-        list(setups.values()),
+        [[c["rps"] / 1000 for c in row] for row in setups.values()],
         200,
-        "Thousands of requests a second",
+        "Thousands of requests a second. * The load generator was the limit",
+        [[held_back(c) for c in row] for row in setups.values()],
     )
     title = (
         "Peak requests a second for a 14 byte response, from the headline setup to a deployed one"
@@ -1001,8 +1048,7 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
                 print(
                     f"{processes}, {title}{', nginx keeps connections open' if pooled else ''} | "
                     + " | ".join(
-                        f"{c['rps']:.0f}, {c['cpu_ms_per_request']:.3f}, {used(c):.1f}, "
-                        f"{client(c):.1f}"
+                        f"{peak(c)}, {c['cpu_ms_per_request']:.3f}, {used(c):.1f}, {client(c):.1f}"
                         for c in row
                     )
                 )
@@ -1068,11 +1114,8 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
     )
 
     for position, (path, reuse, scale, high, heading) in enumerate(panels):
-        values = [
-            [
-                site(cells, key, pooled, path=path, reuse=reuse, processes=n)["rps"] / scale
-                for n in (1, 4)
-            ]
+        shown = [
+            [site(cells, key, pooled, path=path, reuse=reuse, processes=n) for n in (1, 4)]
             for _, key, pooled in groups
         ]
         body += bar_panel(
@@ -1082,9 +1125,10 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
             125,
             [label for label, _, _ in groups],
             shades,
-            values,
+            [[c["rps"] / scale for c in row] for row in shown],
             high,
             heading,
+            [[held_back(c) for c in row] for row in shown],
         )
 
     title = "Peak requests a second over HTTPS, each server as it would be deployed"
@@ -1092,7 +1136,15 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
         "gunicorn and uvicorn are behind nginx, which connects to them for each request, or keeps "
         "its connections open."
     )
-    body.append(text(20, 62, f"The server and nginx had 5 cores. {NOTE}", 12, MUTED))
+    body.append(
+        text(
+            20,
+            62,
+            f"The server and nginx had 5 cores. * The load generator was the limit. {NOTE}",
+            12,
+            MUTED,
+        )
+    )
     (out / "sites-peak.svg").write_text(document(1080, 710, title, subtitle, body, HIGHER))
 
 

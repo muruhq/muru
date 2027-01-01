@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-from charts import HIGHER, LOWER, NOTE, Cells, bar_panel, document, legend, pick
+from charts import HIGHER, LOWER, NOTE, Cells, bar_panel, document, legend, peak, pick
 
 # Each build, with the color it has on the charts that compare the two.
 
@@ -347,7 +347,7 @@ def servers(cells: Cells, out: Path) -> None:
             row = [pick(cells, variant=variant, utilization=load) for load in loads]
             held = row[-1]["memory"]
             print(
-                f"{variant} | {most['rps']:.0f} | "
+                f"{variant} | {peak(most)} | "
                 + ", ".join(
                     f"{c['rate']:.0f}/s {c['p50_ms']:.1f}/{c['p90_ms']:.1f}/{c['p99_ms']:.0f}"
                     for c in row

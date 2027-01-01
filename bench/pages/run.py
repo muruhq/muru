@@ -92,7 +92,8 @@ CPUs and the load generator to others with taskset, when --server-cpus and
 --load-cpus are given. A load generator can hold back the fastest servers
 at the peak of a hello, so --peak-server-cpus and --peak-load-cpus give
 hello, workers, cores and the peaks of tls another division, with more for
-it, as far as the CPUs go.
+it, as far as the CPUs go. Behind nginx tls uses it for the peaks with a
+connection for each request alone.
 
 Results go to bench/results/pages-<time>/ as one JSON file a scenario and
 a manifest. charts.py draws the pages' charts and prints their tables from
@@ -181,6 +182,7 @@ OPTIONS: dict[str, str] = {
     "proxy_muru": "daemon",
     "fronts": ",".join(FRONTS),
     "mixed_parts": "load,limit,concurrency,capacity",
+    "tls_parts": "alone-new,alone-rest,behind-new,behind-rest",
     "records": "",
 }
 
@@ -1766,6 +1768,13 @@ def proxy_visits(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+# What the tls scenario measures, in parts that can be run by themselves: the
+# peaks with a connection for each request, and the rest, for the servers on
+# their own and behind nginx.
+
+TLS_PARTS = ("alone-new", "alone-rest", "behind-new", "behind-rest")
+
+
 def tls(logs: Path) -> list[dict[str, Any]]:
     """Every server with TLS: terminating it itself, and behind nginx terminating it.
 
@@ -1775,21 +1784,22 @@ def tls(logs: Path) -> list[dict[str, Any]]:
     for each request, which is measured here both ways.
     """
 
-    rates = rates_measured(logs)
+    parts = OPTIONS["tls_parts"].split(",")
     results = []
 
-    for front in ("", "nginx-unix-keepalive"):
+    for where, front in (("alone", ""), ("behind", "nginx-unix-keepalive")):
         measured = []
 
         for variant in deployed(variants(4)):
             placed = behind(variant, front) if front else variant
             secured = replace(placed, key=f"{placed.key}+tls", tls=True)
 
-            # nginx shares the servers' CPUs, and it and they are what limits
-            # the peak behind it, so it keeps the usual division.
+            # A load generator does its own half of every connection and
+            # handshake, so it needs its larger share of the CPUs for these,
+            # with nginx in front or not.
 
-            with nullcontext() if front else peak_cpus():
-                with Running(placed, logs) as server:
+            for arranged in (placed, secured) if f"{where}-new" in parts else ():
+                with peak_cpus(), Running(arranged, logs) as server:
                     measured.append(
                         cell(
                             server,
@@ -1803,25 +1813,23 @@ def tls(logs: Path) -> list[dict[str, Any]]:
                         )
                     )
 
-                with Running(secured, logs) as server:
-                    measured.append(cell(server, "/hello", 64, 0, 10, 3, load="peak"))
-                    measured.append(
-                        cell(
-                            server,
-                            "/hello",
-                            64,
-                            0,
-                            10,
-                            3,
-                            reuse=False,
-                            load="peak, new connections",
-                        )
-                    )
+            if f"{where}-rest" not in parts:
+                continue
+
+            # Over connections kept open nginx, which shares the servers'
+            # CPUs, and they are what limits the peak behind it, so it keeps
+            # the usual division.
+
+            with nullcontext() if front else peak_cpus(), Running(secured, logs) as server:
+                measured.append(cell(server, "/hello", 64, 0, 10, 3, load="peak"))
 
             with Running(secured, logs) as server:
-                measured += visit_loads(server, rates, others=() if front else (1, 6))
+                others = () if front else (1, 6)
+                measured += visit_loads(server, rates_measured(logs), others=others)
 
-        (logs / f"tls-{front or 'none'}.json").write_text(json.dumps(measured, indent=1) + "\n")
+        if measured:
+            (logs / f"tls-{front or 'none'}.json").write_text(json.dumps(measured, indent=1) + "\n")
+
         results += measured
 
     return results
@@ -2588,6 +2596,11 @@ def main() -> int:
         help="the parts of mixed to run: load, limit, concurrency, capacity",
     )
     parser.add_argument(
+        "--tls-parts",
+        default=OPTIONS["tls_parts"],
+        help=f"the parts of tls to run: {', '.join(TLS_PARTS)}",
+    )
+    parser.add_argument(
         "--records",
         default="",
         help="a directory to keep a record of every request sent as a visit in",
@@ -2600,6 +2613,7 @@ def main() -> int:
     OPTIONS["quick"] = "yes" if args.quick else ""
     OPTIONS["proxy_muru"], OPTIONS["fronts"] = args.proxy_muru, args.fronts
     OPTIONS["mixed_parts"], OPTIONS["records"] = args.mixed_parts, args.records
+    OPTIONS["tls_parts"] = args.tls_parts
 
     # Servers holding thousands of connections need more descriptors than
     # a login shell's 1024; the packaged systemd units give the daemon
@@ -2610,9 +2624,10 @@ def main() -> int:
 
     unknown = [name for name in args.scenarios if name not in SCENARIOS]
     unknown += [front for front in args.fronts.split(",") if front not in FRONTS]
+    unknown += [part for part in args.tls_parts.split(",") if part not in TLS_PARTS]
 
     if unknown:
-        parser.error(f"unknown scenario or front: {', '.join(unknown)}")
+        parser.error(f"unknown scenario, front or part: {', '.join(unknown)}")
 
     if not Path("/proc/self/stat").exists():
         print("these measurements run on Linux: see the module's docstring", file=sys.stderr)
