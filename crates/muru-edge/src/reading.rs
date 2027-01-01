@@ -83,6 +83,12 @@ pub struct Mark {
     /// The edge has written to the client since the last read that was
     /// marked, or nothing was read yet: the next read starts a request.
     wrote: AtomicBool,
+    /// The connection speaks HTTP/2.
+    http2: AtomicBool,
+    /// The last write had to wait for the client.
+    blocked: AtomicBool,
+    /// How many writes there have been, to tell whether there are more.
+    writes: AtomicU64,
 }
 
 impl Mark {
@@ -92,11 +98,14 @@ impl Mark {
             epoch: Instant::now(),
             read_at: AtomicU64::new(0),
             wrote: AtomicBool::new(true),
+            http2: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
         }
     }
 
     /// Bytes were read from the client.
-    fn read(&self) {
+    pub(crate) fn read(&self) {
         if self.wrote.swap(false, Ordering::Relaxed) {
             let nanos = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
             self.read_at.store(nanos + 1, Ordering::Relaxed);
@@ -105,11 +114,50 @@ impl Mark {
 
     /// Bytes were written to the client: what was read before them was
     /// not the next request's.
-    fn wrote(&self) {
+    pub(crate) fn wrote(&self) {
+        // The connection's own task is the only one that writes.
+
+        let writes = self.writes.load(Ordering::Relaxed);
+        self.writes.store(writes.wrapping_add(1), Ordering::Relaxed);
+
         if !self.wrote.load(Ordering::Relaxed) {
             self.wrote.store(true, Ordering::Relaxed);
             self.read_at.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// A write had to wait for the client to take what it was sent, or
+    /// no longer does.
+    pub(crate) fn blocked_at_write(&self, blocked: bool) {
+        if self.blocked.load(Ordering::Relaxed) != blocked {
+            self.blocked.store(blocked, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether there is something to send that the client has not taken.
+    pub fn blocked(&self) -> bool {
+        self.blocked.load(Ordering::Relaxed)
+    }
+
+    /// How many writes there have been.
+    pub fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    /// The connection opened with the preface of HTTP/2.
+    pub(crate) fn speaks_http2(&self) {
+        self.http2.store(true, Ordering::Relaxed);
+    }
+
+    /// When the head that is now arriving began to, over HTTP/1.x. Over
+    /// HTTP/2 a read need not belong to a request.
+    pub fn arriving(&self) -> Option<Instant> {
+        if self.http2.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let read_at = self.read_at.load(Ordering::Relaxed);
+        (read_at > 0).then(|| self.epoch + Duration::from_nanos(read_at - 1))
     }
 
     /// How long ago the request whose head has just been parsed began to
@@ -135,13 +183,44 @@ impl Default for Mark {
 pub struct Marked<S> {
     inner: S,
     mark: Arc<Mark>,
+    /// How much of the HTTP/2 preface the connection has opened with,
+    /// until it is known whether it does.
+    preface: Option<usize>,
 }
 
 impl<S> Marked<S> {
     /// `inner`, with what is read from it and written to it noted in
     /// `mark`.
     pub fn new(inner: S, mark: Arc<Mark>) -> Self {
-        Self { inner, mark }
+        Self {
+            inner,
+            mark,
+            preface: Some(0),
+        }
+    }
+
+    /// Look for the HTTP/2 preface in what the connection opens with.
+    fn open(&mut self, matched: usize, read: &[u8]) {
+        let rest = &crate::HTTP2_PREFACE[matched..];
+        let length = read.len().min(rest.len());
+
+        self.preface = if read[..length] != rest[..length] {
+            None
+        } else if length == rest.len() {
+            self.mark.speaks_http2();
+            None
+        } else {
+            Some(matched + length)
+        };
+    }
+
+    /// Note what came of a write.
+    fn note(&self, wrote: &Poll<std::io::Result<usize>>) {
+        self.mark.blocked_at_write(wrote.is_pending());
+
+        if matches!(wrote, Poll::Ready(Ok(count)) if *count > 0) {
+            self.mark.wrote();
+        }
     }
 }
 
@@ -159,6 +238,10 @@ where
         let read = Pin::new(&mut this.inner).poll_read(context, buffer);
 
         if matches!(read, Poll::Ready(Ok(()))) && buffer.filled().len() > before {
+            if let Some(matched) = this.preface {
+                this.open(matched, &buffer.filled()[before..]);
+            }
+
             this.mark.read();
         }
 
@@ -178,9 +261,7 @@ where
         let this = &mut *self;
         let wrote = Pin::new(&mut this.inner).poll_write(context, data);
 
-        if matches!(wrote, Poll::Ready(Ok(count)) if count > 0) {
-            this.mark.wrote();
-        }
+        this.note(&wrote);
 
         wrote
     }
@@ -193,9 +274,7 @@ where
         let this = &mut *self;
         let wrote = Pin::new(&mut this.inner).poll_write_vectored(context, data);
 
-        if matches!(wrote, Poll::Ready(Ok(count)) if count > 0) {
-            this.mark.wrote();
-        }
+        this.note(&wrote);
 
         wrote
     }
@@ -208,7 +287,9 @@ where
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(context)
+        let flushed = Pin::new(&mut self.inner).poll_flush(context);
+        self.mark.blocked_at_write(flushed.is_pending());
+        flushed
     }
 
     fn poll_shutdown(

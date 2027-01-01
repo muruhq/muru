@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 
 pub mod access;
+pub mod activity;
 pub mod auth;
 pub mod body;
 pub mod buckets;
@@ -794,7 +795,9 @@ impl Tuning {
             .keep_alive(true)
             .max_headers(limits.max_headers)
             .max_buf_size(limits.max_header_bytes.max(8192))
-            .header_read_timeout(limits.header_read_timeout);
+            // The edge times a head itself (`activity`): hyper's timer
+            // runs while a connection waits for its next request too.
+            .header_read_timeout(None);
         protocols
             .http2()
             .timer(TokioTimer::new())
@@ -2191,14 +2194,14 @@ async fn serve<I>(
     let local = on.address;
     let limits = Arc::clone(&tuning.limits);
 
-    // Section 4.18: an idle keep-alive connection waits this long for its
-    // next request; a trusted proxy gets the longer wait. The same timer
-    // bounds reading a request head on the connection.
+    // Section 4.18: an idle connection waits this long for its next
+    // request, whatever its protocol; a trusted proxy gets the longer
+    // wait. A request head that is arriving has a time of its own.
 
     let keep_alive = if trusted {
         limits.keep_alive_timeout_proxy
     } else {
-        limits.keep_alive_timeout.min(limits.header_read_timeout)
+        limits.keep_alive_timeout
     };
     let max_requests = limits.max_requests_per_connection;
     let head_timeout = limits.header_read_timeout;
@@ -2212,9 +2215,26 @@ async fn serve<I>(
     // Section 11.1: when each request's first byte arrived, which hyper
     // does not say, noted as the connection is read.
 
-    let mark = Arc::new(reading::Mark::new());
+    let activity = activity::Activity::new();
+    let mark = Arc::clone(activity.mark());
     let io = reading::Marked::new(io, Arc::clone(&mark));
-    let service = service_fn(move |request: http::Request<Incoming>| {
+    let mut watch = activity::Watch::new(Arc::clone(&activity), keep_alive, head_timeout);
+    let service = service_fn(move |mut request: http::Request<Incoming>| {
+        // Section 4.18: the connection is in use from here until the
+        // response has been sent, or until the WebSocket that the request
+        // opens has closed, for which it goes along with the request.
+
+        let busy = activity.begin();
+        let http2 = request.version() == http::Version::HTTP_2;
+
+        if request
+            .extensions()
+            .get::<hyper::upgrade::OnUpgrade>()
+            .is_some()
+        {
+            request.extensions_mut().insert(busy.clone());
+        }
+
         // The head has just been parsed. A connection of HTTP/1.x reads
         // one request at a time, so the bytes it began with are this
         // request's; HTTP/2's reads are shared by its requests.
@@ -2238,7 +2258,7 @@ async fn serve<I>(
         // state, for as long as the connection is open: under every
         // streaming response and every idle keep-alive connection.
 
-        Box::pin(async move {
+        let answer = async move {
             // Section 4.6: answered as the parser answers one it refuses,
             // before the request is anything to route or to record.
 
@@ -3620,6 +3640,12 @@ async fn serve<I>(
             }
 
             Ok::<_, Infallible>(response)
+        };
+
+        Box::pin(async move {
+            answer
+                .await
+                .map(|response| response.map(|body| activity::Tracked::new(body, busy, http2)))
         })
     });
 
@@ -3633,9 +3659,9 @@ async fn serve<I>(
     // first gives the first request the head read timeout to arrive and
     // then closes after its response.
 
-    let mut protocols = tuning.protocols.clone();
-    protocols.http1().header_read_timeout(keep_alive);
-    let connection = protocols.serve_connection_with_upgrades(TokioIo::new(io), service);
+    let connection = tuning
+        .protocols
+        .serve_connection_with_upgrades(TokioIo::new(io), service);
     let mut connection = std::pin::pin!(connection);
     let mut draining = state.draining.subscribe();
 
@@ -3650,11 +3676,45 @@ async fn serve<I>(
     };
     let mut drain = std::pin::pin!(drain);
 
-    let ended = tokio::select! {
-        ended = connection.as_mut() => ended,
-        _ = &mut drain => {
-            connection.as_mut().graceful_shutdown();
-            connection.await
+    // Section 4.18: one that has been idle for its timeout is told to
+    // finish in the same way. hyper waits for the client to answer a
+    // GOAWAY, which one that has gone never does, so a connection that
+    // was told to finish and does nothing more is dropped.
+
+    let mut drained = false;
+    let now = Instant::now();
+
+    let first = match watch.due(now) {
+        activity::Due::At(when) => when,
+        activity::Due::Close | activity::Due::Cut => now,
+    };
+
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(first.into()));
+
+    let ended = loop {
+        tokio::select! {
+            biased;
+            ended = connection.as_mut() => break ended.map_err(|error| error.to_string()),
+            () = &mut drain, if !drained => {
+                drained = true;
+                connection.as_mut().graceful_shutdown();
+                timer.as_mut().reset(watch.close(Instant::now()).into());
+            }
+            () = &mut timer => {
+                let now = Instant::now();
+
+                let next = match watch.due(now) {
+                    activity::Due::At(when) => when,
+                    activity::Due::Close => {
+                        guard.closed_idle();
+                        connection.as_mut().graceful_shutdown();
+                        watch.close(now)
+                    }
+                    activity::Due::Cut => break Err("it was given up on".to_owned()),
+                };
+
+                timer.as_mut().reset(next.into());
+            }
         }
     };
 

@@ -542,13 +542,26 @@ level = 'default'                          # fast, default or best
 | --- | --- | --- | --- |
 | max_connections | listener | 65536 | Open connections per listener per edge process. Idle connections are reclaimed before this is reached, so only active work can fill it (see Connection pressure below) |
 | max_connections_per_client | listener | 256 | Per client address (IPv6 grouped by /64), applied before global limits so one client cannot push others out. Trusted proxies are exempt. 0 disables it |
-| keep_alive_timeout | listener | 20 s, 75 s for trusted proxies | Idle time before an HTTP/1.1 keep-alive connection is closed. Peers listed in [proxy] trusted get the longer value (keep_alive_timeout_proxy), so it exceeds common load balancer idle timeouts such as 60 s |
+| keep_alive_timeout | listener | 20 s, 75 s for trusted proxies | Idle time before a connection is closed, over HTTP/1.1 and HTTP/2 alike (below). Peers listed in [proxy] trusted get the longer value (keep_alive_timeout_proxy), so it exceeds common load balancer idle timeouts such as 60 s |
 | max_requests_per_connection | listener | 0 (unlimited) | Close a keep-alive connection after this many requests |
 | http2.max_concurrent_streams | listener | 128 | Concurrent streams per HTTP/2 connection |
-| http2.idle_timeout | listener | 20 s, 75 s for trusted proxies | Idle HTTP/2 connections are closed with GOAWAY |
 | max_queued_requests | edge, application, worker group | 2500 for the edge, 500 under muructl serve; none for the others | Requests that may wait for a worker at once (below). 0 is no limit |
 | websocket_max_message_size | asked by a release and a requests rule, capped by the operator | 1 MiB, capped at 64 MiB | A larger message from a client closes the connection with 1009. One of the limits on a request (section 4.6): what a socket takes is what its release or the rule that covers its path asks, lowered to the caps |
 | websocket.ping_interval, websocket.idle_timeout | mount | 30 s, 5 min | Keepalive pings and idle closure for WebSockets |
+
+**Idle connections** (issue 156, ADR 0160). The edge times idle connections itself, by one rule for both protocols.
+
+- A connection is active while a request is in progress on it, from the arrival of the request's head until its response body has been sent or dropped, and while a WebSocket is open on it. Event streams, gRPC streams and WebSockets over HTTP/2 need no rule of their own. Anything else is idle, a connection that has sent nothing yet included.
+
+- An HTTP/1.1 connection is active too while a request head is arriving. The head has header_read_timeout from its first byte, whatever is left of the idle time, and the connection is dropped when that is over.
+
+- An idle HTTP/1.1 connection is closed. An HTTP/2 one gets GOAWAY and finishes its streams. A client that has gone never answers the PING that is sent with GOAWAY, so a connection that was told to close, by this or by a drain, is dropped once 5 seconds pass with no request in progress and nothing sent.
+
+- A request writes when it ended and sets no timer. Each connection has one timer, which looks at what was written when it fires and is set for when the connection can next be due.
+
+- HTTP/2 has no timeout of its own. Nobody has asked for the two protocols to differ, and a setting for it can be added without changing anything.
+
+- The connections closed so are counted in muru_connections_closed_idle_total by listener.
 
 **Connection pressure.** Idle keep-alive connections must never lock out new clients, and one client must never crowd out others. The edge responds to rising connection counts in stages:
 

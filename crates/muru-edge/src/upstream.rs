@@ -1745,7 +1745,9 @@ async fn relay(
     recording: Option<Recording>,
     ended: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
-    let (client, server) = match (upgrade.into_on_upgrade().await, upstream_side.await) {
+    let (client_side, _busy) = upgrade.into_parts();
+
+    let (client, server) = match (client_side.await, upstream_side.await) {
         (Ok(client), Ok(server)) => (client, server),
         (Err(error), _) | (_, Err(error)) => {
             tracing::debug!(%error, "the WebSocket handover failed");

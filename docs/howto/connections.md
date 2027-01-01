@@ -7,7 +7,7 @@ client, and how long and how much each one may be used:
 | --- | --- | --- |
 | `max_connections` | 65536 | open connections per listener; a client beyond it gets a fast `503` with `Retry-After` while the overload reserve (one percent of the limit, at least one) lasts, and is closed beyond that |
 | `max_connections_per_client` | 256 | open connections per client address (IPv6 grouped by /64), applied first, so one client cannot crowd others out; a connection over the share is closed at once; `0` disables it; trusted proxies are exempt |
-| `keep_alive_timeout` | 20s | how long an idle HTTP/1.1 connection waits for its next request before it is closed |
+| `keep_alive_timeout` | 20s | how long a connection may have no request in progress before it is closed, over HTTP/1.1 and HTTP/2 alike |
 | `keep_alive_timeout_proxy` | 75s | the same for peers in `[proxy] trusted`, so it exceeds the idle timeouts of common load balancers |
 | `max_requests_per_connection` | 0 | requests served on one HTTP/1.1 connection before it is closed with `Connection: close`; `0` leaves it open |
 | `http2.max_concurrent_streams` | 128 | concurrent streams per HTTP/2 connection |
@@ -81,12 +81,17 @@ the connections accepted from then on.
 `--max-requests-per-connection`, and `--timeout keep_alive=15s` or
 `--timeout keep_alive_proxy=90s`.
 
-The keep-alive timer is the one that bounds reading a request head on
-that connection, so on an untrusted connection the shorter of
-`keep_alive_timeout` and `header_read_timeout` applies to both, and on a
-trusted proxy's connection `keep_alive_timeout_proxy` does. A client
-whose idle connection was closed between requests retries on a new one,
-which browsers and HTTP libraries do.
+A connection is idle from the end of its last response until the next
+request begins to arrive. An open WebSocket and a response that is still
+being sent keep it in use. Once a request head has begun to arrive over
+HTTP/1.1, `header_read_timeout` is the time it has, from its first byte
+and whatever the keep-alive timeout is.
+
+An idle HTTP/1.1 connection is closed. An HTTP/2 one is sent GOAWAY, which
+lets a request that was already on its way finish, and is dropped when the
+client has not closed it 5 seconds later. A client whose idle connection
+was closed between requests retries on a new one, which browsers and HTTP
+libraries do.
 
 Every connection on a [Unix socket listener](behind-a-proxy.md#a-proxy-on-a-unix-socket)
 is a proxy's: it is exempt from `max_connections_per_client` and kept
@@ -97,7 +102,8 @@ listener.
 Each listener's open connections and what it refused are served on
 `/metrics` as `muru_connections_open` and
 `muru_connections_refused_total` by reason: `client_limit`, `overloaded`
-(answered `503`) and `paused` (closed beyond the reserve); the
+(answered `503`) and `paused` (closed beyond the reserve), and those it
+closed for being idle as `muru_connections_closed_idle_total`; the
 [metrics guide](metrics.md) lists them.
 
 ## The backlog

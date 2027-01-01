@@ -1,8 +1,8 @@
 """Connection limits (design specification section 4.18): a client over
 its share of connections is closed, a full listener answers 503 while its
 reserve lasts, a connection closes after its share of requests, an idle
-keep-alive connection is closed after the keep-alive timeout (longer for
-a trusted proxy), and the counts reach the metrics."""
+connection of either protocol is closed after the keep-alive timeout
+(longer for a trusted proxy), and the counts reach the metrics."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+from support import http2
 from support import server as support
 from support.daemon import SHOP, start_daemon
 
@@ -177,6 +178,64 @@ def test_an_idle_keep_alive_connection_is_closed_after_the_timeout() -> None:
         server.stop()
 
 
+def counted(server: support.Server, name: str) -> float:
+    """A listener's metric, as the run's own page of them has it."""
+
+    assert server.dashboard_port is not None
+    client = http.client.HTTPConnection("127.0.0.1", server.dashboard_port, timeout=10)
+
+    try:
+        client.request("GET", "/metrics")
+        text = client.getresponse().read().decode()
+    finally:
+        client.close()
+
+    start = f'{name}{{listener="127.0.0.1:{server.port}"}} '
+    (line,) = [line for line in text.splitlines() if line.startswith(start)]
+    return float(line.removeprefix(start))
+
+
+def test_idle_is_having_no_request_in_progress_over_either_protocol() -> None:
+    """Issue 156: an idle HTTP/2 connection is closed with GOAWAY, also
+    when the client does not answer it, and one with a request in progress
+    or a head on its way outlasts the timeout."""
+
+    server = support.start(
+        "plain_wsgi:application", workers=1, threads=2, args=["--timeout", "keep_alive=1s"]
+    )
+
+    try:
+        idle, gone, busy = (http2.Connection(server.port) for _ in range(3))
+        assert idle.get("/") == gone.get("/") == 200
+        began = time.monotonic()
+        stream = busy.start("/sleep?seconds=2.5")
+        slow = connect(server.port)
+        slow.sendall(b"GET / HTTP/1.1\r\n")
+
+        idle.until_closed()
+        assert idle.going_away
+        assert 0.8 <= time.monotonic() - began < 2.4
+
+        # The head took twice the keep-alive timeout to arrive.
+
+        time.sleep(max(0.0, began + 2 - time.monotonic()))
+        slow.sendall(b"Host: localhost\r\n\r\n")
+        assert b"200 OK" in slow.recv(65536)
+        assert busy.finish(stream) == 200
+
+        # The PING that comes with the GOAWAY is never answered.
+
+        gone.until_closed(answer=False)
+        assert gone.going_away
+        assert 5 <= time.monotonic() - began < 9.5
+        assert counted(server, "muru_connections_closed_idle_total") >= 2
+
+        for sock in (busy.sock, slow):
+            sock.close()
+    finally:
+        server.stop()
+
+
 def test_counts_reach_the_metrics_and_a_trusted_proxy_waits_longer(tmp_path: Path) -> None:
     daemon = start_daemon(
         tmp_path,
@@ -192,10 +251,14 @@ def test_counts_reach_the_metrics_and_a_trusted_proxy_waits_longer(tmp_path: Pat
             "muru: release shop@r1 is ready and serving"
         )
         sock = connect(daemon.port)
+        multiplexed = http2.Connection(daemon.port)
         assert b"200 OK" in exchange(sock, "/catalog")
+        assert multiplexed.get("/catalog") == 200
         time.sleep(2.0)
         assert b"200 OK" in exchange(sock, "/catalog"), "a trusted proxy keeps its connection"
+        assert multiplexed.get("/catalog") == 200
         sock.close()
+        multiplexed.sock.close()
 
         text = daemon.muructl("metrics").stdout
         assert f'muru_connections_open{{listener="127.0.0.1:{daemon.port}"}} ' in text
@@ -440,14 +503,14 @@ def test_running_out_of_open_files_does_not_end_the_edge() -> None:
         finally:
             metrics.close()
 
-        counted = [
+        failures = [
             line
             for line in text.splitlines()
             if line.startswith("muru_accept_failures_total{")
             and f'listener="127.0.0.1:{server.port}"' in line
             and 'reason="resources"' in line
         ]
-        assert len(counted) == 1 and float(counted[0].rsplit(" ", 1)[1]) >= 2, text
+        assert len(failures) == 1 and float(failures[0].rsplit(" ", 1)[1]) >= 2, text
     finally:
         for sock in held:
             sock.close()

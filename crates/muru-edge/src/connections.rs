@@ -26,6 +26,7 @@ pub struct Connections {
     refused_client: AtomicU64,
     overloaded: AtomicU64,
     paused: AtomicU64,
+    closed_idle: AtomicU64,
 }
 
 /// What happens to a connection just accepted.
@@ -44,6 +45,13 @@ pub enum Admission {
 pub struct Guard {
     connections: std::sync::Arc<Connections>,
     client: IpAddr,
+}
+
+impl Guard {
+    /// The connection is being closed because it was idle for its timeout.
+    pub fn closed_idle(&self) {
+        self.connections.closed_idle.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Guard {
@@ -75,6 +83,7 @@ impl Connections {
             refused_client: AtomicU64::new(0),
             overloaded: AtomicU64::new(0),
             paused: AtomicU64::new(0),
+            closed_idle: AtomicU64::new(0),
         }
     }
 
@@ -164,6 +173,11 @@ impl Connections {
                 "muru_connections_refused_total",
                 &[("listener", listener), ("reason", "paused")],
                 self.paused.load(Ordering::Relaxed) as f64,
+            ),
+            Sample::new(
+                "muru_connections_closed_idle_total",
+                &[("listener", listener)],
+                self.closed_idle.load(Ordering::Relaxed) as f64,
             ),
         ]
     }
