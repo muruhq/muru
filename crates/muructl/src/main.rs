@@ -7182,9 +7182,7 @@ async fn run_with(
     });
 
     if let Some(watch) = &limits_watch {
-        for warning in watch.warnings() {
-            muru_common::muru_println!("warning: {warning}");
-        }
+        watch.compare();
     }
 
     let mut limits_tick = tokio::time::interval(

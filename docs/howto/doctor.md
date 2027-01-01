@@ -171,7 +171,7 @@ ok      cpu quota     the cgroup's quota of 2 CPUs stopped it in 0% of the last 
 Over 5% it is a warning, since requests then wait in every phase:
 
 ```
-warning cpu quota     the cgroup's quota of 2 CPUs stopped it in 32% of the last minute's periods, and while it is stopped no worker runs and the edge answers nothing, so requests wait in every phase: raise the CPU limit of the unit or container, or lower the work it is given; more workers under the same quota are stopped more
+warning cpu quota     the cgroup's quota of 2 CPUs stopped it in 32% of the last minute's periods, and while it is stopped no worker runs and the edge answers nothing, so requests wait in every phase: raise the CPU limit of the unit or container, or lower the work it is given; more workers under the same quota are stopped more, though below it they can shorten response times
 ```
 
 The check is absent without a quota, and until the daemon has read the

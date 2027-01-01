@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use muru_config::format_size_approx as size;
 
-use crate::cgroup::{GUIDE, Limits, Memory};
+use crate::cgroup::{CPUS_GUIDE, GUIDE, Limits, Memory};
 
 /// How long a replacement may take before the guard stops waiting for
 /// it: one that never becomes ready, as after repeated start failures,
@@ -626,24 +626,51 @@ pub struct Asked {
     pub host: Option<u64>,
 }
 
+impl Asked {
+    /// The workers as a line names them: `6 workers over 3 groups`.
+    fn workers_text(&self) -> String {
+        if self.groups > 1 {
+            format!("{} workers over {} groups", self.workers, self.groups)
+        } else {
+            format!("{} workers", self.workers)
+        }
+    }
+}
+
+/// What holds the CPUs back when it is the quota alone.
+const QUOTA: &str = "cpu.max";
+
+/// What is said of `asked` against `limits` that is no warning: more
+/// workers than the CPU quota comes to, which can run at once on the
+/// node's other CPUs until the quota of a period is used.
+pub fn note(limits: &Limits, asked: &Asked) -> Option<String> {
+    let (quota, period) = limits.cpu_max?;
+    let (cpus, from) = limits.cpus_allowed()?;
+
+    (from == QUOTA && asked.workers > cpus).then(|| {
+        format!(
+            "{} share the {} cpu.max allows: this shortens response times while the node has idle \
+             CPUs, and lowers the most requests a second it can answer; see {CPUS_GUIDE}",
+            asked.workers_text(),
+            crate::cgroup::cpus_text(quota as f64 / period.max(1) as f64)
+        )
+    })
+}
+
 /// The warnings `asked` gets against `limits`, each with a link to the
 /// guide. A warning changes nothing.
 pub fn warnings(limits: &Limits, asked: &Asked) -> Vec<String> {
     let mut warnings = Vec::new();
 
     if let Some((cpus, from)) = limits.cpus_allowed()
+        && from != QUOTA
         && asked.workers > cpus
     {
-        let over = if asked.groups > 1 {
-            format!(" over {} groups", asked.groups)
-        } else {
-            String::new()
-        };
         let noun = if cpus == 1 { "CPU" } else { "CPUs" };
 
         warnings.push(format!(
-            "{} workers{over} is more than the {cpus} {noun} {from} allows; see {GUIDE}",
-            asked.workers
+            "{} is more than the {cpus} {noun} {from} allows; see {GUIDE}",
+            asked.workers_text()
         ));
     }
 
@@ -1212,17 +1239,36 @@ mod tests {
     }
 
     #[test]
-    fn more_workers_than_cpus_is_a_warning() {
+    fn more_workers_than_cpus_is_a_note_under_a_quota_and_a_warning_when_there_are_no_more() {
         let asked = Asked {
             workers: 6,
             groups: 3,
             ..Asked::default()
         };
-        let warnings = warnings(&limits(Some((200_000, 100_000)), None), &asked);
+        let quota = limits(Some((150_000, 100_000)), None);
         assert_eq!(
-            warnings,
+            note(&quota, &asked),
+            Some(format!(
+                "6 workers over 3 groups share the 1.5 CPUs cpu.max allows: this shortens \
+                 response times while the node has idle CPUs, and lowers the most requests a \
+                 second it can answer; see {CPUS_GUIDE}"
+            ))
+        );
+        assert!(warnings(&quota, &asked).is_empty());
+
+        // The cgroup may run on no more CPUs than the quota: none to
+        // borrow.
+
+        let held = Limits {
+            cpus: Some(2),
+            ..quota.clone()
+        };
+        assert_eq!(note(&held, &asked), None);
+        assert_eq!(
+            warnings(&held, &asked),
             [format!(
-                "6 workers over 3 groups is more than the 2 CPUs cpu.max allows; see {GUIDE}"
+                "6 workers over 3 groups is more than the 2 CPUs cpuset.cpus.effective allows; \
+                 see {GUIDE}"
             )]
         );
 
@@ -1231,8 +1277,11 @@ mod tests {
             groups: 1,
             ..Asked::default()
         };
-        assert!(super::warnings(&limits(Some((200_000, 100_000)), None), &asked).is_empty());
-        assert!(super::warnings(&limits(None, None), &asked).is_empty());
+
+        for limits in [quota, held, limits(None, None)] {
+            assert_eq!(note(&limits, &asked), None);
+            assert!(warnings(&limits, &asked).is_empty());
+        }
     }
 
     #[test]

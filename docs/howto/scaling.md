@@ -720,7 +720,7 @@ in the next release:
 | Diagnosis | When | Suggested |
 | --- | --- | --- |
 | memory bound | a worker within 10% of its soft memory limit | fewer threads per worker, or a higher memory limit |
-| throttled by the cgroup's CPU quota | the CPU quota of the cgroup the workers run in stopped it in 5% or more of the last minute's periods, and the group has work | a higher [CPU quota](containers.md#a-cpu-quota-that-stops-the-container); more workers under the same quota are throttled more |
+| throttled by the cgroup's CPU quota | the CPU quota of the cgroup the workers run in stopped it in 5% or more of the last minute's periods, and the group has work | a higher [CPU quota](containers.md#a-cpu-quota-that-stops-the-container); more workers under the same quota are throttled more, though below the limit they can [shorten response times](containers.md#more-workers-than-cpus) |
 | paused by garbage collection of short-lived reference cycles | 10% or more of the workers' time spent collecting, with each young collection freeing 100 objects or more on average | break the cycles, or use `weakref` for the references back |
 | paused by garbage collection | 10% or more of the workers' time spent collecting, freeing fewer | fewer long-lived objects created after the fork, or `gc.freeze()` once the worker has warmed up (see [debugging](debugging.md)) |
 | CPU bound on the event loop, with requests waiting on it | loop wait p95 of 10 ms or more, queue wait p95 of 1 ms or less, and each worker using 80% of a core or more | more processes, or the requests that compute moved off the event loop, to WSGI or to a worker group of their own (see [requests waiting on the event loop](#requests-waiting-on-the-event-loop)) |

@@ -570,7 +570,9 @@ rate(muru_cgroup_cpu_throttled_periods_total[5m])
 
 Above a few percent, raise the
 [container's CPU limit](containers.md#a-cpu-quota-that-stops-the-container).
-More workers under the same quota use it up sooner.
+More workers under the same quota use it up sooner. For a container that is
+below its limit they can [shorten response
+times](containers.md#more-workers-than-cpus).
 
 ## How busy the workers are
 
