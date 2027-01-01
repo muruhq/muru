@@ -5,10 +5,10 @@ client, and how long and how much each one may be used:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `max_connections` | 65536 | open connections per listener; a client beyond it gets a fast `503` with `Retry-After` while the overload reserve (one percent of the limit, at least one) lasts, and is closed beyond that |
-| `max_connections_per_client` | 256 | open connections per client address (IPv6 grouped by /64), applied first, so one client cannot crowd others out; a connection over the share is closed at once; `0` disables it; trusted proxies are exempt |
-| `keep_alive_timeout` | 20s | how long a connection may have no request in progress before it is closed, over HTTP/1.1 and HTTP/2 alike |
-| `keep_alive_timeout_proxy` | 75s | the same for peers in `[proxy] trusted`, so it exceeds the idle timeouts of common load balancers |
+| `max_connections` | 65536 | open connections per listener, the idle ones included; at the limit a new connection takes the place of an idle one, and is refused only when none is idle (see [when connections run short](#when-connections-run-short)) |
+| `max_connections_per_client` | 256 | open connections per client address (IPv6 grouped by /64), applied first, so a client over its share closes nobody else's; a connection over the share is closed at once; `0` disables it; trusted proxies are exempt |
+| `keep_alive_timeout` | 20s | how long a connection may have no request in progress before it is closed, over HTTP/1.1 and HTTP/2 alike; shorter when [connections run short](#when-connections-run-short) |
+| `keep_alive_timeout_proxy` | 75s | the same for peers in `[proxy] trusted`, so it exceeds the idle timeouts of common load balancers; never shortened |
 | `max_requests_per_connection` | 0 | requests served on one HTTP/1.1 connection before it is closed with `Connection: close`; `0` leaves it open |
 | `http2.max_concurrent_streams` | 128 | concurrent streams per HTTP/2 connection |
 
@@ -41,6 +41,45 @@ a listener's. An open connection with no request on it costs little, so to
 bound memory in an overload lower `max_queued_requests` and not
 `max_connections`: an HTTP/2 connection can carry many requests, and most
 of the open connections may be idle.
+
+## When connections run short
+
+Browsers keep their connections open for a while after a page has
+loaded, so on a busy site most of the open connections may be idle.
+Idle connections do not keep new clients out:
+
+- Above 80% of `max_connections`, idle connections are closed sooner than
+  `keep_alive_timeout`. The time falls evenly from the configured value at
+  80% to 2 seconds at the limit, and applies to the connections that are
+  idle already. A trusted proxy's keep the whole of
+  `keep_alive_timeout_proxy`.
+- At `max_connections`, a new connection takes the place of the one that
+  has been idle the longest, which is closed. A trusted proxy's is taken
+  only when no other is idle. A client that has connected and sent nothing
+  has 2 seconds to begin before its connection can go this way.
+- When no connection is idle, the new one is refused. It gets a fast `503`
+  with `Retry-After` while the overload reserve lasts, which is one percent
+  of the limit and at least one connection, and is closed beyond that. An
+  HTTPS listener closes it without an answer. A `503` with the reason
+  `edge_overloaded` means that every connection is in use.
+
+A connection is in use while it has a request in progress, a response still
+being sent, an open WebSocket, a request head arriving or a TLS handshake
+under way.
+
+To keep idle connections for as long as `keep_alive_timeout` says, leave
+room for them. A site's connections are about the new ones a second
+multiplied by the seconds each one stays open: 200 new visitors a second,
+each with one connection that is kept idle for 20 seconds after a page that
+took 5, come to 200 × 25, or 5000 connections. Set `max_connections` so
+that this is under 80% of it, or lower `keep_alive_timeout`.
+
+A listener that closes idle connections to make room logs a warning, at
+most once a minute:
+
+```text
+muru: warning: all 10000 connections that max_connections allows are taken: idle ones are closed to make room for new ones (74 since this was last said), and a new one is refused when none is idle (listener=0.0.0.0:443)
+```
 
 ## A listener's own limits
 
@@ -109,9 +148,13 @@ listener.
 Each listener's open connections and what it refused are served on
 `/metrics` as `muru_connections_open` and
 `muru_connections_refused_total` by reason: `client_limit`, `overloaded`
-(answered `503`) and `paused` (closed beyond the reserve), and those it
-closed for being idle as `muru_connections_closed_idle_total`; the
-[metrics guide](metrics.md) lists them.
+(answered `503`) and `paused` (closed beyond the reserve). Those it closed
+after their keep-alive timeout, shortened or not, are
+`muru_connections_closed_idle_total`, and those it closed to make room for
+a new one `muru_connections_evicted_total`. Evictions that go on say that
+`max_connections` is too low for the site's idle connections, and
+`overloaded` that it is too low for its connections in use. The
+[metrics guide](metrics.md) lists them all.
 
 ## The backlog
 
