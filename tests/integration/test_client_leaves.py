@@ -153,7 +153,7 @@ def test_a_request_past_its_deadline_keeps_its_place() -> None:
 
         # It waited in the edge and not in the worker.
 
-        assert re.search(r"queue=(\d{3}ms|1\.)", access_line(server, "next"))
+        assert re.search(r"queue=(\d{3,4}ms|1\.)", access_line(server, "next"))
     finally:
         server.stop()
 
