@@ -27,9 +27,11 @@ Granian where the comparison applies:
     pool     a handler that blocks, run on a pool of 8 threads in each
              process, at 50, 75 and 90 percent of capacity, as visits
     accept   the pool loads on gunicorn and uvicorn again, as they come and
-             with their connections spread: gunicorn with a limit on the
-             connections a process holds, uvicorn with a listening socket
-             for each process (uvicorn_sockets.py); after pool
+             with their connections spread: gunicorn with limits on the
+             connections a process holds, from its number of threads to four
+             times that, and uvicorn with a listening socket for each process
+             (uvicorn_sockets.py); gunicorn behind nginx with the limits as
+             well; after pool
     proxy    hello again, each server behind nginx, over TCP and over a Unix
              socket, with and without a pool of upstream connections that
              nginx keeps open
@@ -1742,43 +1744,61 @@ def pool(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+# gunicorn's --worker-connections, on 8 threads: the same, one more, twice and
+# four times. It keeps as many idle connections open as that is more than the
+# threads, so with the same it closes each after its response.
+
+ACCEPT_LIMITS = (8, 9, 16, 32)
+
+
 def accept(logs: Path) -> list[dict[str, Any]]:
     """The pool loads on gunicorn and uvicorn, as they come and with connections spread.
 
     Their processes share one listening socket, and with a handler that
     waits one process accepts nearly every connection. gunicorn is run
-    again with a limit on the connections a process holds, and uvicorn with
-    a listening socket for each process. The rates are those the pool
-    scenario measured, so its results must be in the same directory.
+    again with limits on the connections a process holds, from the number of
+    its threads to four times that, and uvicorn with a listening socket for
+    each process. Behind nginx, whose connections count toward the limit
+    too, gunicorn is run at three quarters load alone. The rates are those
+    the pool scenario measured.
     """
 
     capacity = next(c["rps"] for c in results_of(logs, "pool") if c["utilization"] == 1.0)
     plain = {variant.key: variant for variant in variants(8)}
     gunicorn, uvicorn = plain["gunicorn"], plain["uvicorn"]
-    tested = [gunicorn]
+    limited = {0: gunicorn}
 
-    for limit in (16, 32):
-        tested.append(
-            replace(
-                gunicorn,
-                key=f"gunicorn-wc{limit}",
-                label=f"gunicorn, --worker-connections {limit}",
-                worker_connections=limit,
-            )
+    for limit in ACCEPT_LIMITS:
+        limited[limit] = replace(
+            gunicorn,
+            key=f"gunicorn-wc{limit}",
+            label=f"gunicorn, --worker-connections {limit}",
+            worker_connections=limit,
         )
 
-    tested += [
+    tested = [
+        *limited.values(),
         uvicorn,
         replace(
             uvicorn, key="uvicorn-sockets", label="uvicorn, a socket a process", own_sockets=True
         ),
     ]
+    placed = [(variant, (0.5, 0.75, 0.9)) for variant in tested]
+    placed += [
+        (behind(limited[limit], front), (0.75,))
+        for front in ("nginx-unix-close", "nginx-unix-keepalive")
+        for limit in (0, *ACCEPT_LIMITS[:3])
+    ]
+    asked = {variant.server for variant in chosen(tested)}
     results = []
 
-    for variant in tested:
+    for variant, loads in placed:
+        if variant.server not in asked:
+            continue
+
         with Running(variant, logs) as server:
             for mix, path in POOL_MIXES.items():
-                for utilization in (0.5, 0.75, 0.9):
+                for utilization in loads:
                     rate = capacity * utilization
                     results.append(
                         cell(
@@ -2129,6 +2149,7 @@ def visits_run(report: dict[str, Any]) -> dict[str, Any]:
         "errors": report["errors"],
         "visits": report["visits"],
         "resumed": report["resumed"],
+        "reconnected": report["reconnected"],
         "first": report["first"],
         "rest": report["rest"],
         "connect": report["connect"],
@@ -2736,7 +2757,7 @@ def main() -> int:
     parser.add_argument(
         "--servers",
         default=OPTIONS["servers"],
-        help="the servers that idle, mixed, overload and burst measure",
+        help="the servers that accept, idle, mixed, overload and burst measure",
     )
     parser.add_argument(
         "--earlier",

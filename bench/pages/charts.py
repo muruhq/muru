@@ -846,6 +846,15 @@ def pool(cells: Cells, out: Path) -> None:
     (out / "sync-pool-p90.svg").write_text(document(960, 580, title, subtitle, body, LOWER))
 
 
+def reconnected(cell: dict[str, Any]) -> str:
+    """The share of a load's requests that needed a new connection, the server having closed it."""
+
+    again = sum(run.get("reconnected", 0) for run in cell["runs"])
+    return (
+        f" new connection for {again / sum(run['ok'] for run in cell['runs']):.0%}" if again else ""
+    )
+
+
 def accept(cells: Cells) -> None:
     """gunicorn and uvicorn on the pool loads, as they come and with connections spread."""
 
@@ -854,7 +863,11 @@ def accept(cells: Cells) -> None:
     for mix in ("even", "uneven"):
         for load in (0.5, 0.75, 0.9):
             row = [c for c in cells if c["mix"] == mix and c["utilization"] == load]
-            shown = [f"{c['label']} {c['p90_ms']:.0f} {c['connections_per_process']}" for c in row]
+            shown = [
+                f"{c['label']}{' behind ' + c['front'] if c['front'] else ''} {c['p90_ms']:.0f}"
+                f" {c.get('connections_per_process', '')}{reconnected(c)}"
+                for c in row
+            ]
             print(mix, load, " | ".join(shown))
 
 

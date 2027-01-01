@@ -19,7 +19,10 @@
 //!
 //! The first request of a visit is timed from when the visit was due, so
 //! its time holds the connection, the handshake and any delay in starting
-//! it; later ones from when each was sent. With `--no-resume` every
+//! it; later ones from when each was sent. Where the server closes the
+//! connection with a response, as it says in a `connection` header, the
+//! visit's next request goes over a new connection, which its time holds
+//! too. With `--no-resume` every
 //! handshake is a full one; otherwise a visit resumes the TLS session of an
 //! earlier one where the server allows it, as a returning browser does.
 //! The certificate is not verified, as a self-signed one cannot be.
@@ -35,7 +38,8 @@
 //!
 //! The output is one line of JSON: visits and requests, those answered by
 //! status, the errors, the requests answered 200 a second, the handshakes
-//! that resumed, and the percentiles of every request answered 200, of the
+//! that resumed, the connections opened because the server had closed the
+//! visit's last one, and the percentiles of every request answered 200, of the
 //! first of each visit, of the rest, of the connection and handshake alone,
 //! and of how late the client itself started each visit, in milliseconds.
 //!
@@ -128,12 +132,15 @@ struct Record {
 struct Answer {
     status: String,
     said: String,
+    /// Whether the server closes the connection after it.
+    closes: bool,
 }
 
 #[derive(Default)]
 struct Tally {
     visits: usize,
     resumed: usize,
+    reconnected: usize,
     first: Vec<f64>,
     rest: Vec<f64>,
     connect: Vec<f64>,
@@ -281,6 +288,7 @@ async fn response<S: AsyncRead + Unpin>(reader: &mut BufReader<S>) -> Result<Ans
 
     let mut length = 0usize;
     let mut chunked = false;
+    let mut closes = false;
     let mut line = String::new();
 
     loop {
@@ -309,6 +317,8 @@ async fn response<S: AsyncRead + Unpin>(reader: &mut BufReader<S>) -> Result<Ans
                     .map_err(|_| "a bad content-length".to_string())?;
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = value.to_ascii_lowercase().contains("chunked");
+            } else if name.eq_ignore_ascii_case("connection") {
+                closes = value.to_ascii_lowercase().contains("close");
             } else if name.eq_ignore_ascii_case("x-bench") {
                 said = value.trim().to_string();
             }
@@ -345,6 +355,7 @@ async fn response<S: AsyncRead + Unpin>(reader: &mut BufReader<S>) -> Result<Ans
     Ok(Answer {
         status: status.trim().to_string(),
         said,
+        closes,
     })
 }
 
@@ -365,23 +376,35 @@ struct Shared {
     tally: Mutex<Tally>,
 }
 
-/// A visit's requests over a connection already made, each timed into the
-/// tally: the first from when the visit was due, the rest from when each
-/// was sent.
+impl Shared {
+    /// Count a connection that is ready for requests, `since` being when it was wanted.
+    fn connected(&self, since: Instant, resumed: bool) {
+        let mut tally = self.tally.lock().expect("the tally is never poisoned");
+        tally.connect.push(since.elapsed().as_secs_f64() * 1000.0);
+        tally.resumed += usize::from(resumed);
+    }
+}
+
+/// A visit's requests from `first` on over a connection already made, each
+/// timed into the tally: the first from `since`, when it was due, the rest
+/// from when each was sent. Returns the place of the request to send next,
+/// over another connection, where the server closes this one before the last.
 async fn requests<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     arrival: Arrival,
+    first: usize,
+    since: (Instant, u128),
     shared: &Shared,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let options = &shared.options;
     let mut reader = BufReader::new(stream);
 
-    for index in 0..options.per_visit {
+    for index in first..options.per_visit {
         let slow = options.slow(arrival.visit, index);
         let sent_unix = now();
 
-        let (from, due_unix) = if index == 0 {
-            (arrival.due, arrival.due_unix)
+        let (from, due_unix) = if index == first {
+            since
         } else {
             (Instant::now(), sent_unix)
         };
@@ -423,6 +446,10 @@ async fn requests<S: AsyncRead + AsyncWrite + Unpin>(
         }
 
         *tally.statuses.entry(answer.status).or_default() += 1;
+
+        if answer.closes {
+            return Ok(index + 1);
+        }
     }
 
     // Left open as a browser leaves it: what arrives now is the server
@@ -434,64 +461,63 @@ async fn requests<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = tokio::time::timeout(idle, reader.read(&mut byte)).await;
     }
 
-    Ok(())
+    Ok(options.per_visit)
 }
 
-/// One visit: connect, shake hands if over TLS, send the requests, close.
-async fn visit(arrival: Arrival, shared: Arc<Shared>) {
-    let late = arrival.due.elapsed().as_secs_f64() * 1000.0;
+/// Connect, shake hands if over TLS, and send a visit's requests from
+/// `first` on. Returns what `requests` does.
+async fn connection(
+    arrival: Arrival,
+    first: usize,
+    since: (Instant, u128),
+    shared: &Shared,
+) -> Result<usize, String> {
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, shared.options.port));
+    let refused = |error: std::io::Error| format!("connect: {:?}", error.kind());
+    let stream = TcpStream::connect(target).await.map_err(refused)?;
+    stream.set_nodelay(true).map_err(refused)?;
 
-    let connected = async {
-        let stream = TcpStream::connect(target).await?;
-        stream.set_nodelay(true)?;
-        Ok::<_, std::io::Error>(stream)
+    let Some(connector) = &shared.tls else {
+        shared.connected(since.0, false);
+        return requests(stream, arrival, first, since, shared).await;
     };
 
-    let outcome = match connected.await {
-        Err(error) => Err(format!("connect: {:?}", error.kind())),
-        Ok(stream) => match &shared.tls {
-            None => {
-                shared
-                    .tally
-                    .lock()
-                    .expect("the tally is never poisoned")
-                    .connect
-                    .push(arrival.due.elapsed().as_secs_f64() * 1000.0);
-                requests(stream, arrival, &shared).await
+    let name = ServerName::try_from("localhost").expect("localhost is a name");
+    let secured = connector
+        .connect(name, stream)
+        .await
+        .map_err(|error| format!("handshake: {:?}", error.kind()))?;
+    let resumed = secured.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+    shared.connected(since.0, resumed);
+    requests(secured, arrival, first, since, shared).await
+}
+
+/// One visit: its requests over a connection, and over another each time
+/// the server closes the last one before they are all sent.
+async fn visit(arrival: Arrival, shared: Arc<Shared>) {
+    let late = arrival.due.elapsed().as_secs_f64() * 1000.0;
+    let mut since = (arrival.due, arrival.due_unix);
+    let mut next = 0;
+    let mut reconnected = 0;
+
+    let failed = loop {
+        match connection(arrival, next, since, &shared).await {
+            Err(error) => break Some(error),
+            Ok(sent) if sent >= shared.options.per_visit => break None,
+            Ok(sent) => {
+                next = sent;
+                since = (Instant::now(), now());
+                reconnected += 1;
             }
-            Some(connector) => {
-                let name = ServerName::try_from("localhost").expect("localhost is a name");
-
-                match connector.connect(name, stream).await {
-                    Err(error) => Err(format!("handshake: {:?}", error.kind())),
-                    Ok(secured) => {
-                        {
-                            let mut tally =
-                                shared.tally.lock().expect("the tally is never poisoned");
-                            tally
-                                .connect
-                                .push(arrival.due.elapsed().as_secs_f64() * 1000.0);
-
-                            if secured.get_ref().1.handshake_kind()
-                                == Some(rustls::HandshakeKind::Resumed)
-                            {
-                                tally.resumed += 1;
-                            }
-                        }
-
-                        requests(secured, arrival, &shared).await
-                    }
-                }
-            }
-        },
+        }
     };
 
     let mut tally = shared.tally.lock().expect("the tally is never poisoned");
     tally.visits += 1;
+    tally.reconnected += reconnected;
     tally.late.push(late);
 
-    if let Err(error) = outcome {
+    if let Some(error) = failed {
         *tally.errors.entry(error).or_default() += 1;
     }
 }
@@ -630,10 +656,11 @@ async fn main() {
     }
 
     println!(
-        "{{\"visits\": {}, \"requests\": {answered}, \"rps\": {:.2}, \"resumed\": {}, \"statuses\": {{{}}}, \"errors\": {{{}}}, \"all\": {}, \"first\": {}, \"rest\": {}, \"connect\": {}, \"late\": {}}}",
+        "{{\"visits\": {}, \"requests\": {answered}, \"rps\": {:.2}, \"resumed\": {}, \"reconnected\": {}, \"statuses\": {{{}}}, \"errors\": {{{}}}, \"all\": {}, \"first\": {}, \"rest\": {}, \"connect\": {}, \"late\": {}}}",
         tally.visits,
         every.len() as f64 / options.seconds,
         tally.resumed,
+        tally.reconnected,
         counts(&tally.statuses),
         counts(&tally.errors),
         percentiles(&mut every),
