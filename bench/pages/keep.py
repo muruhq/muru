@@ -83,7 +83,11 @@ def trimmed(found: Any) -> Any:
 def identity(cell: dict[str, Any]) -> str:
     """What a cell measured, the same for a later measurement of the same load."""
 
-    axes = {name: cell.get(name) for name in AXES}
+    # Results from before these were recorded do not say that TLS sessions
+    # were resumed, and with a P-256 key.
+
+    before = {"resume": True, "certificate": "P-256" if cell.get("tls") else None}
+    axes = {name: cell.get(name, before.get(name)) for name in AXES}
 
     # Muru's rate at its peak differs from run to run, and so do the loads
     # that are shares of it: the share says which load it is.
