@@ -619,7 +619,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "muru_connections_open",
         kind: Kind::Gauge,
-        help: "Connections open on a listener.",
+        help: "Connections open on a listener, those not among them that are closing to make room for others.",
         modes: Modes::All,
     },
     Family {
@@ -632,6 +632,12 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_connections_closed_idle_total",
         kind: Kind::Counter,
         help: "Connections a listener closed because they had no request in progress for their keep-alive timeout.",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_connections_evicted_total",
+        kind: Kind::Counter,
+        help: "Idle connections a listener closed to make room for new ones, with max_connections open.",
         modes: Modes::All,
     },
     Family {

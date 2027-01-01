@@ -563,18 +563,30 @@ level = 'default'                          # fast, default or best
 
 - The connections closed so are counted in muru_connections_closed_idle_total by listener.
 
-**Connection pressure.** Idle keep-alive connections must never lock out new clients, and one client must never crowd out others. The edge responds to rising connection counts in stages:
+**Connection pressure** (issue 154, ADR 0161). Idle connections must never lock out new clients, and one client must never crowd out others. The edge responds to rising connection counts in stages:
 
 | Stage | Trigger | Behavior |
 | --- | --- | --- |
-| Normal | below the high-water mark | Idle timeouts as configured |
-| Pressure | above high_water (default 80% of max_connections) | Idle timeouts shrink in proportion to how close the count is to the limit, down to min_idle_timeout (default 2 s), so idle connections age out faster |
-| At the limit | max_connections reached | Each new connection evicts the longest-idle connection that has no request in progress. HTTP/1.1 idle connections are closed (clients retry on a fresh connection, which standard HTTP clients and browsers do when a reused idle connection turns out to be closed); HTTP/2 connections get GOAWAY, finishing in-flight streams. Trusted proxy connections are evicted last |
-| Overloaded | every connection has active work | New connections are still accepted up to overload_reserve (default 1% of max_connections) and answered immediately with 503, reason edge_overloaded, Retry-After and Connection: close, so clients get a fast, explicit refusal instead of hanging in the kernel backlog. Beyond the reserve, accepting pauses |
+| Normal | up to 80% of max_connections | Idle timeouts as configured |
+| Pressure | above 80% of max_connections | Idle timeouts shrink in a straight line from the configured value to 2 s at the limit, for the connections that are idle already too, so idle connections age out faster. Those of trusted proxies keep theirs |
+| At the limit | max_connections reached | Each new connection takes the place of the longest-idle connection. HTTP/1.1 idle connections are closed (clients retry on a fresh connection, which standard HTTP clients and browsers do when a reused idle connection turns out to be closed); HTTP/2 connections get GOAWAY, finishing in-flight streams. Trusted proxy connections are evicted last |
+| Overloaded | every connection has active work | New connections are still accepted up to the overload reserve (1% of max_connections, at least one) and answered immediately with 503, reason edge_overloaded, Retry-After and Connection: close, so clients get a fast, explicit refusal instead of hanging in the kernel backlog. Beyond the reserve they are closed, and accepting pauses for a moment |
 
-What counts as active: a connection with a request in progress, a streaming response, or an open WebSocket (WebSockets have their own idle rules). Evictions, shrunken timeouts, overload responses and paused accepting are counted in metrics (muru_connections_evicted_total, muru_edge_overload_total) and raise a warning event when they persist, so operators can raise limits or add capacity.
+The three values, 80%, 2 s and 1%, are fixed. An operator who wants a different result changes max_connections or keep_alive_timeout.
 
-Per-client limits apply first, so a single client opening many connections hits its own limit (new connections from it get 429 or are closed) long before it can trigger eviction for everyone else. Slow requests that hold a connection active without progress are bounded by header_read_timeout and body_idle_timeout (section 4.6), so they cannot pin connections indefinitely.
+- **What counts as active** is what it is for the idle timeout (above). A connection in the middle of its TLS handshake or of a request head is active too, and header_read_timeout bounds both. So is one with the end of a response still to be taken by its client, for eviction and for the shortened timeout.
+
+- **A connection that has sent nothing yet** can be evicted once it is 2 s old. A client has that long to begin, and nobody can fill a listener with silent connections.
+
+- **The client's share comes first.** A client over max_connections_per_client has its new connection closed before anything is evicted for it, so it cannot have the connections of others closed.
+
+- **The place is handed over at once** and the evicted connection closes behind the new one, which for HTTP/2 takes a round trip to the client at least. For that moment the edge holds more than max_connections. As many as the overload reserve has room for may be closing so at once. When another is to be evicted, the first of them that is idle is dropped. Where each of them still has a request, which arrived as its place was given away, nothing is evicted and the new connection is refused.
+
+- **What it costs.** A request writes when it ended, as for the idle timeout, and no list is kept in order. At the limit the edge looks through its connections, takes the longest-idle 1 in 32 of them, or 16, and uses them up, each after a check that it has been idle since, before it looks again. It does not look again for ten times as long as the last look took, so that a listener with nothing idle does not spend itself on looking. The idle timeouts are shortened by a pass once a second, which does nothing below 80%.
+
+- **What is seen of it.** muru_connections_evicted_total counts the evictions by listener, beside muru_connections_closed_idle_total for timeouts, shortened or not, and muru_connections_refused_total for the overload (`overloaded` and `paused`). The log has a warning at most once a minute for each listener while it evicts, and a line once it has not for 10 seconds.
+
+Slow requests that hold a connection active without progress are bounded by header_read_timeout and body_idle_timeout (section 4.6), so they cannot pin connections indefinitely. WebSockets have idle rules of their own.
 
 **Requests that wait for a worker** (issue 1509, ADR 0159). What waits in the edge takes its memory, about 44 KB a request and 57 KB over TLS, and neither the queue timeout nor max_connections bounds how many there are. max_queued_requests does, under one name at three levels: for the whole edge (the daemon's `[limits]`, the serve tables, `--max-queued-requests` of run and serve), for an application over all its groups (`[app.NAME.limits]`, `muructl app set --limit`), and for each worker group (the release's table, or the group's own over it).
 

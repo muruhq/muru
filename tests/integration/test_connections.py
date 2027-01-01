@@ -1,6 +1,7 @@
 """Connection limits (design specification section 4.18): a client over
-its share of connections is closed, a full listener answers 503 while its
-reserve lasts, a connection closes after its share of requests, an idle
+its share of connections is closed, a full listener gives a new one the
+place of an idle one and answers 503 when there is none, while its reserve
+lasts, a connection closes after its share of requests, an idle
 connection of either protocol is closed after the keep-alive timeout
 (longer for a trusted proxy), and the counts reach the metrics."""
 
@@ -118,8 +119,14 @@ def test_a_full_listener_answers_503_edge_overloaded() -> None:
     )
 
     try:
+        # A connection with a request in progress gives way to no other.
+
         held = [connect(server.port), connect(server.port)]
-        assert all(b"200 OK" in exchange(sock) for sock in held)
+
+        for sock in held:
+            sock.sendall(b"GET /sleep?seconds=2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+        time.sleep(0.3)
         extra = connect(server.port)
         extra.settimeout(5)
         extra.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -137,13 +144,52 @@ def test_a_full_listener_answers_503_edge_overloaded() -> None:
         assert b"reason: edge_overloaded" in answer and b"Retry-After: 1" in answer
         assert b"Connection: close" in answer
 
-        for sock in held:
-            sock.close()
+        # Once they are idle, a new one takes the place of the first.
 
-        time.sleep(0.2)
+        assert all(b"200 OK" in sock.recv(65536) for sock in held)
+        assert counted(server, "muru_connections_evicted_total") == 0
         again = connect(server.port)
         assert b"200 OK" in exchange(again)
+        assert counted(server, "muru_connections_evicted_total") == 1
+        assert counted(server, "muru_connections_open") == 2
+        assert sorted(closed(sock) for sock in held) == [False, True]
+        assert server.wait_for_log("idle ones are closed to make room for new ones (1 since")
         again.close()
+    finally:
+        server.stop()
+
+
+def test_an_http2_connection_that_gives_way_finishes_what_it_has() -> None:
+    """Issue 154: one is told with GOAWAY that its place is gone, and one
+    that is silent has two seconds to begin before it can lose its own."""
+
+    server = settled(
+        support.start(
+            "plain_wsgi:application",
+            workers=1,
+            threads=2,
+            args=["--max-connections", "2", "--max-connections-per-client", "0"],
+        )
+    )
+
+    try:
+        multiplexed, silent = http2.Connection(server.port), connect(server.port)
+        assert multiplexed.get("/") == 200
+        first = connect(server.port)
+        assert b"200 OK" in exchange(first), "the silent one is too new to lose its place"
+        multiplexed.until_closed()
+        assert multiplexed.going_away
+
+        # The one with a request is not idle, and the silent one is by now.
+
+        first.sendall(b"GET /sleep?seconds=3 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        time.sleep(2)
+        second = connect(server.port)
+        assert b"200 OK" in exchange(second)
+        assert closed(silent)
+        assert b"200 OK" in first.recv(65536)
+        first.close()
+        second.close()
     finally:
         server.stop()
 

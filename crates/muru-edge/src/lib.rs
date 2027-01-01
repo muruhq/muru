@@ -787,6 +787,16 @@ struct Tuning {
 }
 
 impl Tuning {
+    /// How long a connection may be idle (section 4.18): longer for a
+    /// trusted proxy, so that it is the proxy that closes it.
+    fn idle(&self, trusted: bool) -> Duration {
+        if trusted {
+            self.limits.keep_alive_timeout_proxy
+        } else {
+            self.limits.keep_alive_timeout
+        }
+    }
+
     fn new(limits: Limits) -> Self {
         let mut protocols = auto::Builder::new(TokioExecutor::new());
         protocols
@@ -1589,6 +1599,22 @@ impl Edge {
             }
         });
 
+        // Section 4.18: idle connections close sooner on a listener that is
+        // nearly full.
+
+        let admission = self.shared.admission.clone();
+        let relief = tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(1));
+
+            loop {
+                every.tick().await;
+
+                for connections in &admission {
+                    connections.tick();
+                }
+            }
+        });
+
         // Issue 1292: the edge's own heartbeat, on the runtime that runs
         // the requests.
 
@@ -1620,6 +1646,7 @@ impl Edge {
 
         let served = futures::future::try_join_all(accepting).await.map(|_| ());
         sampler.abort();
+        relief.abort();
         heartbeat.abort();
         served
     }
@@ -1695,15 +1722,20 @@ async fn accept(
         let on = Arc::clone(&on);
 
         // Section 4.18: a client over its share is closed at once; a full
-        // listener answers 503 while the reserve lasts and closes beyond
-        // it, pausing a moment before the next accept.
+        // listener gives the new connection the place of an idle one, and
+        // with none idle answers 503 while the reserve lasts and closes
+        // beyond it, pausing a moment before the next accept. The limits
+        // current now are the connection's for its life.
 
         let trusted = match shared.tunnel_on(&on.listener) {
             Some(tunnel) => tunnel.trust.trusts(&peer),
             None => shared.pools.current().trust_on(&on.listener).trusts(&peer),
         };
 
-        let guard = match admission.admit(peer.address().ip(), trusted) {
+        let tuning = shared.tuning(index);
+        let idle = tuning.idle(trusted);
+
+        let guard = match admission.admit(peer.address().ip(), trusted, idle) {
             connections::Admission::Accept(guard) => guard,
             connections::Admission::ClientLimit => {
                 tracing::debug!(%peer, "connection closed: the client holds its share");
@@ -1726,11 +1758,9 @@ async fn accept(
         };
 
         // Counted here, before the task starts, so a drain that begins
-        // between the two still waits for this connection. The limits
-        // current now are the connection's for its life.
+        // between the two still waits for this connection.
 
         let token = Arc::clone(&shared.connections);
-        let tuning = shared.tuning(index);
 
         match acceptor.clone() {
             None => {
@@ -1738,11 +1768,14 @@ async fn accept(
                     // Section 6.13: a listener may keep cleartext HTTP/2
                     // to some clients.
 
-                    if !shared.pools.current().allows_h2c(&on.listener, &peer)
-                        && opens_http2(&stream, tuning.limits.header_read_timeout).await
-                    {
-                        refuse_http2(stream).await;
-                        return;
+                    if !shared.pools.current().allows_h2c(&on.listener, &peer) {
+                        let opens = opens_http2(&stream, tuning.limits.header_read_timeout);
+
+                        match unless_told(&guard, opens).await {
+                            Some(false) => {}
+                            Some(true) => return refuse_http2(stream).await,
+                            None => return,
+                        }
                     }
 
                     // Section 11.7: the connection's ID, from the request ID
@@ -1764,7 +1797,10 @@ async fn accept(
                     // A client that never finishes its handshake is cut off
                     // as one that never finishes its request head would be.
 
+                    // Until then its place is not given away.
+
                     let head_timeout = tuning.limits.header_read_timeout;
+                    let held = guard.activity().hold();
                     let handshake = tokio::time::timeout(head_timeout, async {
                         // Section 4.14: the ClientHello's fingerprint, read
                         // before the handshake takes it.
@@ -1775,6 +1811,8 @@ async fn accept(
                             .map(|stream| (stream, ja4))
                     })
                     .await;
+
+                    drop(held);
 
                     // Section 11.1: every handshake is counted by its result.
 
@@ -1959,7 +1997,9 @@ async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyh
         let shared = Arc::clone(&shared);
         let on = Arc::clone(&on);
 
-        let guard = match admission.admit(UNIX_ADDRESS.ip(), true) {
+        let tuning = shared.tuning(index);
+
+        let guard = match admission.admit(UNIX_ADDRESS.ip(), true, tuning.idle(true)) {
             connections::Admission::Accept(guard) => guard,
             connections::Admission::Overloaded => {
                 tokio::spawn(overloaded(stream, Arc::clone(&admission), true));
@@ -1973,7 +2013,6 @@ async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyh
         };
 
         let token = Arc::clone(&shared.connections);
-        let tuning = shared.tuning(index);
 
         tokio::spawn(async move {
             // Section 6.13: a listener may keep cleartext HTTP/2 to some
@@ -1983,11 +2022,14 @@ async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyh
 
             let mut stream = Prefixed::new(stream);
 
-            if !shared.pools.current().allows_h2c(&on.listener, &Peer::Unix)
-                && stream.opens_http2(tuning.limits.header_read_timeout).await
-            {
-                refuse_http2(stream).await;
-                return;
+            if !shared.pools.current().allows_h2c(&on.listener, &Peer::Unix) {
+                let opens = stream.opens_http2(tuning.limits.header_read_timeout);
+
+                match unless_told(&guard, opens).await {
+                    Some(false) => {}
+                    Some(true) => return refuse_http2(stream).await,
+                    None => return,
+                }
             }
 
             let connection = Arc::new(development::Connection::new(
@@ -2155,6 +2197,16 @@ async fn opens_http2(stream: &tokio::net::TcpStream, timeout: Duration) -> bool 
     .unwrap_or(false)
 }
 
+/// What `looking` at a connection that is not served yet comes to, or
+/// nothing when the connection is told to close first (section 4.18).
+async fn unless_told<F: Future>(guard: &connections::Guard, looking: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        found = looking => Some(found),
+        _ = guard.activity().told() => None,
+    }
+}
+
 /// Answer a client that may not speak HTTP/2 in cleartext with 505, in
 /// HTTP/1.1, and close.
 async fn refuse_http2<S: AsyncWrite + Unpin>(mut stream: S) {
@@ -2195,14 +2247,10 @@ async fn serve<I>(
     let limits = Arc::clone(&tuning.limits);
 
     // Section 4.18: an idle connection waits this long for its next
-    // request, whatever its protocol; a trusted proxy gets the longer
-    // wait. A request head that is arriving has a time of its own.
+    // request, whatever its protocol. A request head that is arriving has
+    // a time of its own.
 
-    let keep_alive = if trusted {
-        limits.keep_alive_timeout_proxy
-    } else {
-        limits.keep_alive_timeout
-    };
+    let keep_alive = tuning.idle(trusted);
     let max_requests = limits.max_requests_per_connection;
     let head_timeout = limits.header_read_timeout;
     let served = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2215,7 +2263,8 @@ async fn serve<I>(
     // Section 11.1: when each request's first byte arrived, which hyper
     // does not say, noted as the connection is read.
 
-    let activity = activity::Activity::new();
+    let activity = Arc::clone(guard.activity());
+    let hears = Arc::clone(&activity);
     let mark = Arc::clone(activity.mark());
     let io = reading::Marked::new(io, Arc::clone(&mark));
     let mut watch = activity::Watch::new(Arc::clone(&activity), keep_alive, head_timeout);
@@ -3684,9 +3733,11 @@ async fn serve<I>(
     // Section 4.18: one that has been idle for its timeout is told to
     // finish in the same way. hyper waits for the client to answer a
     // GOAWAY, which one that has gone never does, so a connection that
-    // was told to finish and does nothing more is dropped.
+    // was told to finish and does nothing more is dropped. One may be
+    // told from outside as well, to make room for others.
 
     let mut drained = false;
+    let mut evicted = false;
     let now = Instant::now();
 
     let first = match watch.due(now) {
@@ -3705,13 +3756,25 @@ async fn serve<I>(
                 connection.as_mut().graceful_shutdown();
                 timer.as_mut().reset(watch.close(Instant::now()).into());
             }
+            told = hears.told() => match told {
+                activity::Told::Idle if hears.idle_since().is_none() => {}
+                activity::Told::Dropped => break Err("its place was needed".to_owned()),
+                told => {
+                    evicted |= told == activity::Told::Evicted;
+                    watch.ask();
+                    timer.as_mut().reset(tokio::time::Instant::now());
+                }
+            },
             () = &mut timer => {
                 let now = Instant::now();
 
                 let next = match watch.due(now) {
                     activity::Due::At(when) => when,
                     activity::Due::Close => {
-                        guard.closed_idle();
+                        if !evicted {
+                            guard.closed_idle();
+                        }
+
                         connection.as_mut().graceful_shutdown();
                         watch.close(now)
                     }

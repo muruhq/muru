@@ -10,11 +10,12 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
+use futures::task::AtomicWaker;
 use http_body::{Body, Frame, SizeHint};
 
 use crate::connections::Guard;
@@ -45,8 +46,28 @@ pub struct Activity {
     /// Nanoseconds from the epoch to when the last request ended, or
     /// `IN_USE`. A request writes it twice, and nothing else does.
     idle_since: AtomicU64,
+    /// A request has arrived on it since it was accepted.
+    asked: AtomicBool,
     /// What is known from reading and writing the connection.
     mark: Arc<reading::Mark>,
+    /// What the connection has been told from outside, as a `Told`, and
+    /// the task that serves it.
+    told: AtomicU8,
+    server: AtomicWaker,
+}
+
+/// What a connection is told by whoever looks after them all. The higher
+/// takes the place of the lower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// It has been idle for longer than it may be while the listener is
+    /// nearly full. It closes if it still is.
+    Idle = 1,
+    /// Its place has been given to another: it finishes what there is and
+    /// closes.
+    Evicted = 2,
+    /// It has taken too long over closing: it is dropped.
+    Dropped = 3,
 }
 
 impl Activity {
@@ -58,7 +79,10 @@ impl Activity {
             requests: AtomicUsize::new(0),
             unsent: AtomicUsize::new(0),
             idle_since: AtomicU64::new(0),
+            asked: AtomicBool::new(false),
             mark: Arc::new(reading::Mark::new()),
+            told: AtomicU8::new(0),
+            server: AtomicWaker::new(),
         })
     }
 
@@ -70,6 +94,16 @@ impl Activity {
     /// A request has arrived: it is in progress until what this returns,
     /// and every clone of it, is dropped.
     pub fn begin(self: &Arc<Self>) -> Busy {
+        if !self.asked.load(Ordering::Relaxed) {
+            self.asked.store(true, Ordering::Relaxed);
+        }
+
+        self.hold()
+    }
+
+    /// Keep the connection in use without a request, as while it makes
+    /// its TLS handshake.
+    pub fn hold(self: &Arc<Self>) -> Busy {
         if self.requests.fetch_add(1, Ordering::AcqRel) == 0 {
             self.idle_since.store(IN_USE, Ordering::Release);
         }
@@ -82,6 +116,47 @@ impl Activity {
     /// Whether a request is in progress.
     fn in_use(&self) -> bool {
         self.requests.load(Ordering::Acquire) > 0
+    }
+
+    /// Since when the connection has been idle with nothing left to send,
+    /// so that it can be closed without cutting anything off. Nothing
+    /// while it is active.
+    pub fn idle_since(&self) -> Option<Instant> {
+        let sending = self.unsent.load(Ordering::Acquire) > 0 || self.mark.blocked();
+
+        if sending || self.mark.arriving().is_some() {
+            return None;
+        }
+
+        self.unused_since()
+    }
+
+    /// Whether a request has ever arrived on the connection.
+    pub fn asked(&self) -> bool {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    /// Tell the connection something.
+    pub fn tell(&self, told: Told) {
+        self.told.fetch_max(told as u8, Ordering::AcqRel);
+        self.server.wake();
+    }
+
+    /// What the connection is told next. One task waits for it at a time.
+    pub async fn told(&self) -> Told {
+        std::future::poll_fn(|context| {
+            if self.told.load(Ordering::Acquire) == 0 {
+                self.server.register(context.waker());
+            }
+
+            match self.told.swap(0, Ordering::AcqRel) {
+                0 => Poll::Pending,
+                1 => Poll::Ready(Told::Idle),
+                2 => Poll::Ready(Told::Evicted),
+                _ => Poll::Ready(Told::Dropped),
+            }
+        })
+        .await
     }
 
     /// Since when the connection has had no request in progress, or
@@ -109,7 +184,7 @@ pub struct Busy {
 
 impl Clone for Busy {
     fn clone(&self) -> Self {
-        self.activity.begin()
+        self.activity.hold()
     }
 }
 
@@ -194,6 +269,9 @@ pub struct Watch {
 enum Closing {
     /// It has not been told to close.
     No,
+    /// It is to close whatever comes, once a head that is arriving is
+    /// there.
+    Asked,
     /// It has just been told, and what tells the client, a GOAWAY, is
     /// still to be written.
     Told,
@@ -220,6 +298,14 @@ impl Watch {
         now + SOONEST
     }
 
+    /// The connection is to close however long it has been idle, unless it
+    /// is closing already.
+    pub fn ask(&mut self) {
+        if self.closing == Closing::No {
+            self.closing = Closing::Asked;
+        }
+    }
+
     /// Whether anything was written since this was last asked.
     fn wrote(&mut self) -> bool {
         let writes = self.activity.mark.writes();
@@ -233,7 +319,7 @@ impl Watch {
         // first look only takes note of what was written by then, the
         // GOAWAY itself among it.
 
-        if self.closing != Closing::No {
+        if matches!(self.closing, Closing::Told | Closing::Waiting) {
             let first = std::mem::replace(&mut self.closing, Closing::Waiting) == Closing::Told;
 
             return if self.wrote() || first || self.activity.in_use() {
@@ -251,9 +337,15 @@ impl Watch {
             let end = began + self.head;
             return if end <= now {
                 Due::Cut
+            } else if self.closing == Closing::Asked {
+                Due::At(now + SOONEST)
             } else {
                 Due::At(next.min(end))
             };
+        }
+
+        if self.closing == Closing::Asked {
+            return Due::Close;
         }
 
         let Some(since) = self.activity.unused_since() else {
@@ -408,6 +500,31 @@ mod tests {
         activity.mark.speaks_http2();
         assert!(activity.unused_since().is_some());
         assert_eq!(activity.mark.arriving(), None);
+    }
+
+    #[test]
+    fn a_connection_asked_to_close_waits_for_the_head_that_is_arriving() {
+        let (activity, mut watch, start) = watched();
+        activity.mark.read();
+        watch.ask();
+        assert_eq!(watch.due(start), Due::At(start + SOONEST));
+        activity.mark.take();
+        let _request = activity.begin();
+        assert_eq!(watch.due(start), Due::Close);
+    }
+
+    #[tokio::test]
+    async fn the_strongest_thing_a_connection_is_told_is_what_it_hears() {
+        let activity = Activity::new();
+        activity.tell(Told::Evicted);
+        activity.tell(Told::Idle);
+        assert_eq!(activity.told().await, Told::Evicted);
+
+        let waiting = Arc::clone(&activity);
+        let heard = tokio::spawn(async move { waiting.told().await });
+        tokio::task::yield_now().await;
+        activity.tell(Told::Dropped);
+        assert_eq!(heard.await.unwrap(), Told::Dropped);
     }
 
     #[test]
