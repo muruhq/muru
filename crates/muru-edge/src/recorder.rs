@@ -951,6 +951,7 @@ pub(crate) mod tests {
             received: 0,
             worker: Some(0),
             worker_pid: Some(4321),
+            upstream: false,
             thread: None,
             retried: false,
             queue: Duration::from_micros(200),

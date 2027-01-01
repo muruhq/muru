@@ -169,7 +169,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "muru_request_duration_seconds",
         kind: Kind::Histogram,
-        help: "Time a request spent waiting for a worker (queue), in the application, and in total.",
+        help: "Time a request spent waiting for a worker (queue), in the application, in all for a request a worker or an upstream took (served), and in all for every request (total).",
         modes: Modes::All,
     },
     Family {
@@ -1136,11 +1136,14 @@ impl SocketKey {
     }
 }
 
-/// A group's three request histograms.
+/// A group's request histograms, a phase each.
 #[derive(Debug, Default, Clone)]
 struct Durations {
     queue: Histogram,
     application: Histogram,
+    /// The total time of the requests a worker or an upstream took.
+    served: Histogram,
+    /// The total time of every request.
     total: Histogram,
 }
 
@@ -1344,7 +1347,8 @@ impl Metrics {
     }
 
     /// Count a completed request and observe its timings. The queue and
-    /// application times are observed only when a worker served it.
+    /// application times are observed only when a worker served it, and
+    /// the time as `served` when a worker or an upstream did.
     pub fn observe(&self, record: &Record) {
         let status = match record.status / 100 {
             1 => "1xx",
@@ -1431,6 +1435,10 @@ impl Metrics {
         }
 
         group.durations.total.observe(record.total);
+
+        if record.worker.is_some() || record.upstream {
+            group.durations.served.observe(record.total);
+        }
 
         if record.worker.is_some() {
             let waited = group.waited.get_or_insert_default();
@@ -1549,6 +1557,7 @@ impl Metrics {
             for (phase, histogram) in [
                 ("queue", &durations.queue),
                 ("application", &durations.application),
+                ("served", &durations.served),
                 ("total", &durations.total),
             ] {
                 let mut labels = key.labels();
@@ -2933,6 +2942,7 @@ mod tests {
             received: 0,
             worker,
             worker_pid: None,
+            upstream: false,
             thread: None,
             retried: false,
             queue: Duration::from_millis(1),
@@ -3411,6 +3421,17 @@ mod tests {
         );
         assert!(
             text.contains(&format!("{} 3\n", line("total", "+Inf"))),
+            "{text}"
+        );
+
+        // A refusal is no part of the time of the requests served.
+
+        assert!(
+            text.contains(&format!("{} 1\n", line("served", "0.005"))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{} 2\n", line("served", "+Inf"))),
             "{text}"
         );
         assert!(

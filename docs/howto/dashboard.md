@@ -114,7 +114,8 @@ for five minutes. `--print` prints it instead of opening it.
 - the node: the daemon's pid and version, its uptime, the listeners, the
   edge process and the routing snapshot in force;
 - the last minute: requests per second, median and 95th percentile
-  total time, 5xx responses, requests in flight and WebSockets open,
+  total time of the [requests
+  served](metrics.md#the-time-of-the-requests-that-were-served), 5xx responses, requests in flight and WebSockets open,
   and [what Muru added and what was spent waiting](#where-the-time-went);
 - every application's releases with their state, whether traffic goes to
   them, the workers listening, the busy slots of the slots on their
@@ -154,7 +155,9 @@ for five minutes. `--print` prints it instead of opening it.
 
 The tiles and charts here are drawn from the
 [phases of a request](metrics.md#where-a-requests-time-goes) and are
-on the run's dashboard and the node's alike.
+on the run's dashboard and the node's alike. The means and percentiles
+are of the requests a worker or an upstream took: one that Muru refused
+or answered itself is in the requests and errors per second alone.
 
 Two tiles of the last minute:
 
@@ -225,8 +228,9 @@ are amber to red, so the two are told apart at a glance.
 The node's page has a table of the last minute's requests, a row for
 each application, release and worker group that completed any:
 
-- requests per second and the 95th percentile total time;
-- the mean time per request in the `edge`, `queue`, `pickup`, `gil`,
+- requests per second, and the 95th percentile total time of those that
+  were served, which is `-` when none was;
+- the mean time per request served in the `edge`, `queue`, `pickup`, `gil`,
   `loop` and `handler` phases;
 - **Muru**, the share of the mean total that Muru itself added, as the
   tile gives it for every request together.

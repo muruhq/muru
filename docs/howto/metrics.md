@@ -41,7 +41,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | Metric | Kind | Labels | Holds |
 | --- | --- | --- | --- |
 | `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, or the client left before the response began, which is `4xx` with the reason [`client_gone`](logging.md#clients-that-leave-before-the-response), and `client_class` is the request's [class](client-classes.md) |
-| `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served, in buckets from 1 ms to 300 s |
+| `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot) and in the `application` (until the response head arrived), both for requests a worker took; the whole time of a request a worker or an [upstream](upstreams.md) took, as [`served`](#the-time-of-the-requests-that-were-served), and of every request, as `total`; in buckets from 1 ms to 300 s |
 | `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 300 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
 | `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) as its worker first handed it to Python: a sign of contention, not the time lost to it; in buckets from 1 µs to 10 s; absent for workers without a GIL |
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in buckets from 1 µs to 10 s |
@@ -178,6 +178,39 @@ replaced under [recycling](recycling.md) starts its counters and
 histograms again, as `rate()` and `increase()` expect of a restarted
 target.
 
+## The time of the requests that were served
+
+`muru_request_duration_seconds` has the whole time of a request twice:
+
+- `served` is observed for each request a worker or an upstream took,
+  whatever came of it. A request whose client left while it was running
+  is in it.
+- `total` is observed for every request. That includes those Muru
+  answered itself, such as static files, redirects and the `503` of a
+  request refused a place in the queue, and a request whose client left
+  while it waited for a worker.
+
+Read `served` for how long the application's users wait. In an overload
+most requests may be refused within a millisecond, which pulls the
+percentiles of `total` down while the requests that are served take
+longer. The 95th percentile of an application:
+
+```
+histogram_quantile(0.95, sum by (le) (rate(muru_request_duration_seconds_bucket{app="shop",phase="served"}[5m])))
+```
+
+Read it beside the share of requests refused a wait for a worker, which
+it leaves out:
+
+```
+sum(rate(muru_requests_total{app="shop",reason=~"queue_.*"}[5m]))
+  / sum(rate(muru_requests_total{app="shop"}[5m]))
+```
+
+The dashboard, `muructl status --processes`, the `latency` of a
+[condition](conditions.md) and the gates of a [rollout](rollouts.md) read
+`served`.
+
 ## Where a request's time goes
 
 `muru_request_duration_seconds` says how long requests took.
@@ -261,14 +294,14 @@ How the two families fit together:
   waits inside the worker as well as the application's own time.
 
 - `edge`, `queue`, `application` and `body` cover a request from its
-  arrival to its end, which is what `total` measures.
+  arrival to its end, which is what `served` and `total` measure.
 
 - The edge and the worker each time their own phases, on readings of
-  the clock that are not the ones `application` and `total` are taken
+  the clock that are not the ones `application` and `served` are taken
   from. The phases' sums are therefore a little over the times they
   make up: `transit` to `return`
   come to between 0.3% and 2.3% more than `application`, and all the
-  phases to at most 2% more than `total`, most for requests of a
+  phases to at most 2% more than `served`, most for requests of a
   fraction of a millisecond and least for long ones. `connect` is
   inside `queue`, so a sum over every phase counts it twice.
 
@@ -278,7 +311,7 @@ How the two families fit together:
   `http.response.start` message. What the application does to produce
   the body after that is in `body`.
 
-- `total`, and so `body`, ends when the edge has read the last of the
+- `served`, and so `body`, ends when the edge has read the last of the
   response from the worker, which for a client slower than the worker
   is before the client has the last byte.
 
@@ -356,7 +389,7 @@ started. These say which requests paid, and how much each.
 
 `muru_request_wait_seconds` is one figure for each request a worker
 served: everything it waited that Muru measures, added up. Its mean
-against the mean of `total` is the share of the requests' time spent
+against the mean of `served` is the share of the requests' time spent
 waiting, and its percentiles say how the waiting is spread over them.
 
 | Part | Is |
@@ -634,9 +667,9 @@ KEDA ScaledObject's Prometheus trigger can scale on either.
 # TYPE muru_requests_total counter
 muru_requests_total{app="shop",release="r1",group="default",mount="default",status="2xx",client_class="default"} 1284
 muru_requests_total{app="shop",release="r1",group="default",mount="default",status="5xx",reason="app_error",client_class="default"} 3
-# HELP muru_request_duration_seconds Time a request spent waiting for a worker (queue), in the application, and in total.
+# HELP muru_request_duration_seconds Time a request spent waiting for a worker (queue), in the application, in all for a request a worker or an upstream took (served), and in all for every request (total).
 # TYPE muru_request_duration_seconds histogram
-muru_request_duration_seconds_bucket{app="shop",release="r1",phase="total",le="0.005"} 1180
+muru_request_duration_seconds_bucket{app="shop",release="r1",phase="served",le="0.005"} 1180
 ```
 
 A WebSocket is a request until the application accepts it: it is

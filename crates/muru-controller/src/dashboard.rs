@@ -265,10 +265,10 @@ pub fn reading(samples: &[muru_edge::metrics::Sample], workers: u64) -> Reading 
             }
 
             // The queue is a phase of the older family alone, and the
-            // total is the sum the phases are set beside.
+            // served requests' time is the sum the phases are set beside.
             "muru_request_duration_seconds_sum" => {
                 match label(sample, "phase").as_deref() {
-                    Some("total") => reading.total_sum += sample.value,
+                    Some("served") => reading.total_sum += sample.value,
                     Some("queue") => {
                         phase_sum(&mut reading, Some("queue".to_owned()), sample.value)
                     }
@@ -290,7 +290,7 @@ pub fn reading(samples: &[muru_edge::metrics::Sample], workers: u64) -> Reading 
                 continue;
             }
             "muru_request_duration_seconds_bucket"
-                if label(sample, "phase").as_deref() == Some("total") =>
+                if label(sample, "phase").as_deref() == Some("served") =>
             {
                 &mut buckets
             }
@@ -334,11 +334,13 @@ const LATENCY_PHASES: [&str; 8] = [
 const LATENCY_WINDOW: Duration = Duration::from_secs(60);
 
 /// What the edge's counters said of one worker group's requests at a
-/// reading: how many had completed, their total time and its histogram,
-/// and the time in each of `LATENCY_PHASES`.
+/// reading: how many had completed, how many of them a worker or an
+/// upstream took, those ones' total time and its histogram, and their
+/// time in each of `LATENCY_PHASES`.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct GroupCounters {
     requests: f64,
+    served: f64,
     total_sum: f64,
     buckets: Vec<(f64, f64)>,
     phase_sums: [f64; LATENCY_PHASES.len()],
@@ -391,10 +393,13 @@ impl GroupLatency {
                 ("muru_request_duration_seconds_count", Some("total")) => {
                     groups.entry(key).or_default().requests += sample.value;
                 }
-                ("muru_request_duration_seconds_sum", Some("total")) => {
+                ("muru_request_duration_seconds_count", Some("served")) => {
+                    groups.entry(key).or_default().served += sample.value;
+                }
+                ("muru_request_duration_seconds_sum", Some("served")) => {
                     groups.entry(key).or_default().total_sum += sample.value;
                 }
-                ("muru_request_duration_seconds_bucket", Some("total")) => {
+                ("muru_request_duration_seconds_bucket", Some("served")) => {
                     let bound = match label("le") {
                         Some("+Inf") | None => f64::INFINITY,
                         Some(text) => text.parse().unwrap_or(f64::INFINITY),
@@ -487,10 +492,28 @@ impl GroupLatency {
                         (*le, (count - was).max(0.0))
                     })
                     .collect();
-                let mean = |index: usize| {
-                    (now.phase_sums[index] - before.phase_sums[index]).max(0.0) / requests
+
+                // The times are of the requests that were served: one the
+                // edge refused or answered itself took none of them. A
+                // group that served none has no time to show.
+
+                let served = now.served - before.served;
+                let each = |now: f64, before: f64| {
+                    if served > 0.0 {
+                        (now - before).max(0.0) / served
+                    } else {
+                        0.0
+                    }
                 };
-                let total = (now.total_sum - before.total_sum).max(0.0) / requests;
+                let time = |seconds: f64| {
+                    if served > 0.0 {
+                        ms(seconds)
+                    } else {
+                        "-".to_owned()
+                    }
+                };
+                let mean = |index: usize| each(now.phase_sums[index], before.phase_sums[index]);
+                let total = each(now.total_sum, before.total_sum);
                 let muru = mean(0) + mean(6) + mean(7);
                 let rate = requests / seconds;
 
@@ -502,13 +525,13 @@ impl GroupLatency {
                     } else {
                         format!("{rate:.1}")
                     },
-                    p95: ms(muru_dashboard::history::quantile(&buckets, 0.95)),
-                    edge: ms(mean(0)),
-                    queue: ms(mean(1)),
-                    pickup: ms(mean(2)),
-                    gil: ms(mean(3)),
-                    event_loop: ms(mean(4)),
-                    handler: ms(mean(5)),
+                    p95: time(muru_dashboard::history::quantile(&buckets, 0.95)),
+                    edge: time(mean(0)),
+                    queue: time(mean(1)),
+                    pickup: time(mean(2)),
+                    gil: time(mean(3)),
+                    event_loop: time(mean(4)),
+                    handler: time(mean(5)),
                     muru_share: if total > 0.0 {
                         format!("{:.1}%", (muru / total * 100.0).min(100.0))
                     } else {
@@ -548,6 +571,7 @@ mod latency_tests {
         }
     }
 
+    /// A reading of `requests` served and as many refused.
     fn reading(group: &str, requests: f64) -> Vec<muru_edge::metrics::Sample> {
         let duration = "muru_request_duration_seconds";
         let phase = "muru_request_phase_seconds_sum";
@@ -557,12 +581,18 @@ mod latency_tests {
                 &format!("{duration}_count"),
                 group,
                 &[("phase", "total")],
+                requests * 2.0,
+            ),
+            sample(
+                &format!("{duration}_count"),
+                group,
+                &[("phase", "served")],
                 requests,
             ),
             sample(
                 &format!("{duration}_sum"),
                 group,
-                &[("phase", "total")],
+                &[("phase", "served")],
                 requests * 0.010,
             ),
             sample(
@@ -574,19 +604,19 @@ mod latency_tests {
             sample(
                 &format!("{duration}_bucket"),
                 group,
-                &[("phase", "total"), ("le", "0.005")],
+                &[("phase", "served"), ("le", "0.005")],
                 0.0,
             ),
             sample(
                 &format!("{duration}_bucket"),
                 group,
-                &[("phase", "total"), ("le", "0.025")],
+                &[("phase", "served"), ("le", "0.025")],
                 requests,
             ),
             sample(
                 &format!("{duration}_bucket"),
                 group,
-                &[("phase", "total"), ("le", "+Inf")],
+                &[("phase", "served"), ("le", "+Inf")],
                 requests,
             ),
             sample(phase, group, &[("phase", "queue")], requests * 0.002),
@@ -622,7 +652,7 @@ mod latency_tests {
             (row.release.as_str(), row.group.as_str()),
             ("shop@r1", "api")
         );
-        assert_eq!(row.rate, "20");
+        assert_eq!(row.rate, "40");
         assert_eq!(row.edge, "500 µs");
         assert_eq!(row.queue, "2.0 ms");
         assert_eq!(row.pickup, "0 µs");
@@ -636,5 +666,20 @@ mod latency_tests {
         let rows = latency.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].group, "default");
+
+        // A group that only refused has its rate and no times.
+
+        let mut refused = both(300.0, 80.0);
+        refused.push(sample(
+            "muru_request_duration_seconds_count",
+            "api",
+            &[("phase", "total")],
+            600.0,
+        ));
+        latency.observe(start + Duration::from_secs(66), &refused);
+        let rows = latency.rows();
+        assert_eq!(rows[0].group, "api");
+        assert_eq!((rows[0].p95.as_str(), rows[0].queue.as_str()), ("-", "-"));
+        assert_eq!(rows[0].muru_share, "");
     }
 }

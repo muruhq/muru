@@ -84,6 +84,7 @@ def test_requests_are_counted_and_served_to_a_scraper(scraped: tuple[Daemon, int
         f'muru_request_duration_seconds_bucket{{{labels},phase="total",le="+Inf"}} 2\n' in text
     ), text
     assert f'muru_request_duration_seconds_count{{{labels},phase="queue"}} 2\n' in text
+    assert f'muru_request_duration_seconds_count{{{labels},phase="served"}} 2\n' in text
 
     # Where the two requests' time went, phase by phase, in buckets from
     # a microsecond, with their wait for a worker as a phase too.

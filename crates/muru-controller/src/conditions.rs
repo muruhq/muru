@@ -365,7 +365,7 @@ fn read(term: &Comparison, samples: &[Sample], figures: &Figures) -> Reading {
             }
         }
         Kind::Latency => {
-            let phase = term.label("phase").unwrap_or("total");
+            let phase = term.label("phase").unwrap_or("served");
             let in_scope = |sample: &&Sample, suffix: &str| {
                 sample.name == format!("muru_request_duration_seconds{suffix}")
                     && !sample.of_a_detour()
@@ -963,7 +963,7 @@ mod tests {
                     ("app".to_owned(), "shop".to_owned()),
                     ("release".to_owned(), "r1".to_owned()),
                     ("group".to_owned(), "default".to_owned()),
-                    ("phase".to_owned(), "total".to_owned()),
+                    ("phase".to_owned(), "served".to_owned()),
                     ("le".to_owned(), le.to_owned()),
                 ]
             };

@@ -2768,6 +2768,7 @@ impl Recording {
             received: 0,
             worker: None,
             worker_pid: None,
+            upstream: false,
             thread: None,
             retried: false,
             queue: Duration::ZERO,
@@ -4674,6 +4675,13 @@ impl Failing<'_> {
 
         if let Some(recording) = self.recording.lock().expect("recording poisoned").as_mut() {
             recording.sent(dispatched);
+        }
+    }
+
+    /// An address of the upstream has the request, or does not after all.
+    pub(crate) fn taken(&self, taken: bool) {
+        if let Some(recording) = self.recording.lock().expect("recording poisoned").as_mut() {
+            recording.record.upstream = taken;
         }
     }
 
