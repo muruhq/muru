@@ -57,7 +57,8 @@ Granian where the comparison applies:
              open for 5 seconds after its last request; after uneven
     slowest  requests of 1 ms of Python to one worker that always has a
              slow one of 50 to 500 ms to run beside them, on the event loop
-             and through asyncio.to_thread under ASGI, and under WSGI
+             and through asyncio.to_thread under ASGI, and under WSGI, each on
+             a new connection and beside the longest over open ones too
     groups   Muru with the slow requests of the uneven mix on a path of
              their own, run by the workers that run the quick ones or by a
              worker group of their own, and with fewer but longer slow
@@ -123,6 +124,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import itertools
 import json
 import os
 import platform
@@ -209,6 +211,7 @@ OPTIONS: dict[str, str] = {
     "fronts": ",".join(FRONTS),
     "mixed_parts": "load,limit,concurrency,capacity",
     "tls_parts": "alone-new,alone-rest,behind-new,behind-rest",
+    "slowest_parts": "new,kept",
     "records": "",
     "servers": "muru,gunicorn,uvicorn,granian",
     "earlier": "",
@@ -2060,16 +2063,19 @@ def idle(logs: Path) -> list[dict[str, Any]]:
 
 
 class Beside:
-    """One request after another for a path, for as long as another load is measured beside them."""
+    """One request after another for a path, until another load has been measured beside them."""
 
-    def __init__(self, variant: Variant, path: str, seconds: int) -> None:
+    def __init__(self, variant: Variant, path: str) -> None:
         self.process = subprocess.Popen(
-            oha_command(variant, path, 1, 0, seconds), stdout=subprocess.PIPE, text=True
+            oha_command(variant, path, 1, 0, 3600), stdout=subprocess.PIPE, text=True
         )
 
     def finish(self) -> dict[str, Any]:
-        """Wait for the last of them, and say how many there were and how long they took."""
+        """Stop sending them, and say how many there were and how long they took."""
 
+        # oha reports what it has seen when it is interrupted.
+
+        self.process.send_signal(signal.SIGINT)
         report = json.loads(self.process.communicate()[0])
         middle = report["latencyPercentilesSuccessful"]["p50"]
         return {
@@ -2077,6 +2083,11 @@ class Beside:
             "p50_ms": middle and middle * 1000,
         }
 
+
+# How the quick requests of slowest arrive, which can be run by themselves:
+# each on a new connection, or over connections kept open.
+
+SLOWEST_PARTS = ("new", "kept")
 
 # How long the slow request that others run beside computes, in ms. At 500 a
 # thread helps and at 50 it may not: the two between them show where it turns.
@@ -2094,8 +2105,13 @@ def slowest(logs: Path) -> list[dict[str, Any]]:
     request has a thread. The other servers are measured beside a request of
     500 ms, and Muru beside shorter ones too, and with a shorter switch
     interval beside the shortest and the longest.
+
+    A server that accepts connections in Python pays for that as well, so
+    beside the request of 500 ms every server is measured again with the
+    quick ones over connections kept open, 20 a second evenly spaced.
     """
 
+    parts = OPTIONS["slowest_parts"].split(",")
     alone = [replace(variant, processes=1) for variant in chosen(deployed(variants(4)))]
     tested = [(variant, LENGTHS if variant.server == "muru" else LENGTHS[-1:]) for variant in alone]
     tested += [
@@ -2111,33 +2127,40 @@ def slowest(logs: Path) -> list[dict[str, Any]]:
         for variant in alone
         if variant.server == "muru"
     ]
-    seconds, repeats = (3, 1) if OPTIONS["quick"] else (30, 3)
     results = []
 
     for variant, lengths in tested:
         ways = [("/cpu", "/cpu"), ("/thread", "/thread"), ("/cpu", "/thread")]
+        ways = ways if variant.interface == "asgi" else ways[:1]
+        kept = not variant.switch_interval
 
-        with Running(variant, logs) as server:
-            for length in lengths:
-                for quick, slow in ways if variant.interface == "asgi" else ways[:1]:
-                    path = f"{slow}?ms={length}"
-                    beside = Beside(variant, path, repeats * (seconds + 1) + 5)
-                    time.sleep(2)
-                    measured = cell(
-                        server,
-                        f"{quick}?ms=1",
-                        0,
-                        20,
-                        seconds,
-                        repeats,
-                        visit=1,
-                        random=True,
-                        beside=path,
-                        slow_ms=length,
-                        switch_interval=variant.switch_interval,
-                    )
-                    measured["slow_requests"] = beside.finish()
-                    results.append(measured)
+        for length, (quick, slow), part in itertools.product(lengths, ways, parts):
+            if part == "kept" and (length != LENGTHS[-1] or not kept):
+                continue
+
+            path = f"{slow}?ms={length}"
+            arriving: dict[str, Any] = {"visit": 1, "random": True} if part == "new" else {}
+
+            # A start for each, as what one leaves waiting would be in the
+            # way of the next.
+
+            with Running(variant, logs) as server:
+                beside = Beside(variant, path)
+                time.sleep(2)
+                measured = cell(
+                    server,
+                    f"{quick}?ms=1",
+                    0 if part == "new" else 32,
+                    20,
+                    30,
+                    3,
+                    beside=path,
+                    slow_ms=length,
+                    switch_interval=variant.switch_interval,
+                    **arriving,
+                )
+                measured["slow_requests"] = beside.finish()
+                results.append(measured)
 
     return results
 
@@ -2926,6 +2949,11 @@ def main() -> int:
         help=f"the parts of tls to run: {', '.join(TLS_PARTS)}",
     )
     parser.add_argument(
+        "--slowest-parts",
+        default=OPTIONS["slowest_parts"],
+        help="how the quick requests of slowest arrive: new connections, kept ones, or both",
+    )
+    parser.add_argument(
         "--records",
         default="",
         help="a directory to keep a record of every request sent as a visit in",
@@ -2948,7 +2976,7 @@ def main() -> int:
     OPTIONS["quick"] = "yes" if args.quick else ""
     OPTIONS["proxy_muru"], OPTIONS["fronts"] = args.proxy_muru, args.fronts
     OPTIONS["mixed_parts"], OPTIONS["records"] = args.mixed_parts, args.records
-    OPTIONS["tls_parts"] = args.tls_parts
+    OPTIONS["tls_parts"], OPTIONS["slowest_parts"] = args.tls_parts, args.slowest_parts
     OPTIONS["servers"], OPTIONS["earlier"] = args.servers, args.earlier
 
     # Servers holding thousands of connections need more descriptors than
@@ -2961,6 +2989,7 @@ def main() -> int:
     unknown = [name for name in args.scenarios if name not in SCENARIOS]
     unknown += [front for front in args.fronts.split(",") if front not in FRONTS]
     unknown += [part for part in args.tls_parts.split(",") if part not in TLS_PARTS]
+    unknown += [part for part in args.slowest_parts.split(",") if part not in SLOWEST_PARTS]
     servers = {variant.server for variant in variants(4)}
     unknown += [name for name in args.servers.split(",") if name not in servers]
 

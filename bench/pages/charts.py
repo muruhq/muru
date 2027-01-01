@@ -1240,10 +1240,15 @@ def slowest(cells: Cells) -> None:
     print("SLOWEST ms of the slow one, server | quick p50 / p90 / p99 ms, runs' p50 | slow ones")
 
     for cell in sorted(cells, key=lambda cell: -cell["slow_ms"]):
-        runs = ", ".join(f"{run['p50_ms']:.1f}" for run in cell["runs"])
+        runs = ", ".join(
+            f"{run['p50_ms']:.1f}"
+            + (f" and {sum(run['errors'].values())} failed" if run["errors"] else "")
+            for run in cell["runs"]
+        )
         ran = cell["slow_requests"]
+        how = "new connections" if cell["visit"] else "kept open"
         print(
-            f"{cell['slow_ms']} {way(cell, cell['beside'])} |"
+            f"{cell['slow_ms']}, {how}, {way(cell, cell['beside'])} |"
             f" {cell['p50_ms']:.1f} / {cell['p90_ms']:.1f} / {cell['p99_ms']:.1f} ({runs})"
             f" | {ran['answered']}, p50 {ran['p50_ms']:.0f} ms"
         )
