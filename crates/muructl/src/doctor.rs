@@ -2326,7 +2326,7 @@ fn cpu_quota_finding(limits: &muru_proto::admin::v1::CgroupLimits) -> Option<(bo
              minute's periods, and while it is stopped no worker runs and the edge answers \
              nothing, so requests wait in every phase: raise the CPU limit of the unit or \
              container, or lower the work it is given; more workers under the same quota are \
-             stopped more"
+             stopped more, though below it they can shorten response times"
         ),
     ))
 }

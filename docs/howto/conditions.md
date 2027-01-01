@@ -81,7 +81,7 @@ counted.
 | `request_rate` | `app`, `release`, `group`, `status`, `reason`, `client_class` | requests a second over the window |
 | `request_share` | `app`, `release`, `group`, `status`, `reason`, `client_class` | the requests picked out over all the requests counted, 0 to 1 |
 | `error_rate` | `app`, `release`, `group`, `reason` | 5xx responses, or those with `reason`, over all the requests counted, 0 to 1 |
-| `latency` | `app`, `release`, `group`, `quantile` (`'0.99'` by default), `phase` (`'total'` by default, `'queue'` or `'application'`) | seconds; the wait for a worker is `latency{phase='queue'}` |
+| `latency` | `app`, `release`, `group`, `quantile` (`'0.99'` by default), `phase` (`'served'` by default, `'total'`, `'queue'` or `'application'`) | seconds; the whole time of the requests a worker or an upstream took, or with `phase='total'` of every request, those Muru refused or answered itself among them; the wait for a worker is `latency{phase='queue'}` |
 | `queue_depth` | `app`, `release`, `group` | requests waiting for a worker, summed over the groups counted |
 | `capacity_utilization` | `app`, `release`, `group` | how full the workers of the busiest group counted are, from 0: busy slots over slots, or for workers with an event loop the share of a core each uses when that is larger; itself a 30-second average |
 | `scaling_at_max` | `app`, `group` | 1 while a group is at its most workers and its signals ask for more, else 0 |
@@ -122,7 +122,12 @@ expression:
   only while the daemon runs.
 
 A quiet application lowers `min_requests` on its conditions, so a
-handful of requests can be a figure.
+handful of requests can be a figure. For a latency the requests counted
+are those its `phase` measures, so by default the ones that were served.
+
+A latency says nothing of the requests that were refused. To be told of
+an overload, put it beside the share of requests that failed, as in
+`latency{app='shop'} > 2 or error_rate{app='shop'} > 0.05`.
 
 ## Watching conditions
 

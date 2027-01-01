@@ -10646,11 +10646,10 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub factory: Option<bool>,
-    /// Worker processes, or `auto` for the container's CPU limit, else the
-    /// CPU count.
+    /// Worker processes in the default group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "auto"))]
-    pub processes: Option<Count>,
+    #[schemars(extend("default" = 1))]
+    pub processes: Option<u32>,
     /// Threads per WSGI worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 4))]
@@ -10875,25 +10874,6 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`all`: those that start automatically"))]
     pub services: Option<Vec<String>>,
-}
-
-/// A count given as a number or as a word such as `auto`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum Count {
-    /// A number.
-    Number(u64),
-    /// A word.
-    Named(String),
-}
-
-impl std::fmt::Display for Count {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Number(number) => write!(formatter, "{number}"),
-            Self::Named(name) => formatter.write_str(name),
-        }
-    }
 }
 
 /// The `[tool.muru.pack]` table of a pyproject.toml, or `[pack]` in a
@@ -14453,7 +14433,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         )
         .expect("valid");
 
-        assert_eq!(file.serve.processes, Some(Count::Number(3)));
+        assert_eq!(file.serve.processes, Some(3));
         assert_eq!(file.serve.timeout, Some(vec!["hard=30s".to_owned()]));
         assert_eq!(
             file.places["reports"],
@@ -14467,6 +14447,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert_eq!(file.lazy_imports, Some(false));
         assert_eq!(file.import_report, Some(true));
         assert_eq!(parse_serve_file("").unwrap(), ServeFile::default());
+        assert!(parse_serve_file("[serve]\nprocesses = 'auto'\n").is_err());
 
         // Each key refused says where what it would set belongs.
 

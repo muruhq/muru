@@ -26,8 +26,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub type Buckets = BTreeMap<u64, (f64, f64)>;
 
 /// A release's request counters: how many requests it answered, how many
-/// with a 5xx status, and the cumulative histograms of total request time
-/// and of the wait for a worker thread, with its workers' crashes and
+/// with a 5xx status, and the cumulative histograms of the total time of
+/// those a worker or an upstream took and of the wait for a worker thread, with its workers' crashes and
 /// timeout kills and its failed probes, which the daemon counts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Counters {
@@ -35,7 +35,7 @@ pub struct Counters {
     pub total: f64,
     /// Requests answered with a 5xx status.
     pub errors: f64,
-    /// Total request time.
+    /// The total time of the requests served.
     pub buckets: Buckets,
     /// The wait for a worker thread.
     pub queue_buckets: Buckets,
@@ -79,7 +79,7 @@ impl Counters {
                 }
                 "muru_request_duration_seconds_bucket" => {
                     let buckets = match label(sample, "phase").as_deref() {
-                        Some("total") => &mut counters.buckets,
+                        Some("served") => &mut counters.buckets,
                         Some("queue") => &mut counters.queue_buckets,
                         _ => continue,
                     };
@@ -132,8 +132,8 @@ impl Counters {
         }
     }
 
-    /// The 95th percentile of total request time in milliseconds, or
-    /// none without requests.
+    /// The 95th percentile of the served requests' total time in
+    /// milliseconds, or none without one.
     pub fn p95_ms(&self) -> Option<f64> {
         percentile_ms(&self.buckets, 0.95)
     }
@@ -435,7 +435,7 @@ mod tests {
                 &[
                     ("app", "shop"),
                     ("release", "r2"),
-                    ("phase", "total"),
+                    ("phase", "served"),
                     ("le", "0.1"),
                 ],
                 96.0,
@@ -445,7 +445,7 @@ mod tests {
                 &[
                     ("app", "shop"),
                     ("release", "r2"),
-                    ("phase", "total"),
+                    ("phase", "served"),
                     ("le", "+Inf"),
                 ],
                 100.0,
@@ -486,7 +486,7 @@ mod tests {
                         &[
                             ("app", "shop"),
                             ("release", "r2"),
-                            ("phase", "total"),
+                            ("phase", "served"),
                             ("le", le),
                         ],
                         count,

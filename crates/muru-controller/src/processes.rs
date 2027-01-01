@@ -1310,7 +1310,8 @@ struct Totals {
     tls: f64,
     received: f64,
     sent: f64,
-    /// The instance's total-time buckets, by bound.
+    /// The buckets of the total time of the requests the instance
+    /// served, by bound.
     buckets: BTreeMap<u64, (f64, f64)>,
     /// Each worker's requests and total-time buckets, by application,
     /// release, group and its place in the pool.
@@ -1507,7 +1508,7 @@ fn totals(samples: &[Sample]) -> Totals {
             "muru_tls_handshakes_total" => totals.tls += value,
             "muru_request_bytes_total" => totals.received += value,
             "muru_response_bytes_total" => totals.sent += value,
-            "muru_request_duration_seconds_bucket" if label(sample, "phase") == "total" => {
+            "muru_request_duration_seconds_bucket" if label(sample, "phase") == "served" => {
                 if let Some(le) = bound(sample) {
                     totals.buckets.entry(le.to_bits()).or_insert((le, 0.0)).1 += value;
                 }

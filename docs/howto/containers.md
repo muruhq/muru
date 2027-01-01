@@ -567,7 +567,8 @@ each [group's](#worker-groups-and-mounts) own, and a worker has a hard
 memory limit only when one is set with `--memory hard_limit=...`. The
 limits are used to:
 
-- warn at start when the configuration does not fit them;
+- say at start how the configuration compares with them, with a warning
+  when it does not fit;
 - replace the largest worker when the container runs short of memory,
   with the memory guard below;
 - decide whether a worker replaced for memory stops before its
@@ -751,15 +752,23 @@ keeps replacing them. An application that holds a lot once imported
 runs fewer workers, with more threads in each, since a worker's threads
 share one copy, or is given more memory.
 
-### Warnings at start
+### What is said at start
 
-Each of these is a warning, with a link to this section. muructl starts
-as configured.
+muructl starts as configured, and says how that compares with the limits,
+with a link to this page. The workers are those of every group, a group
+with a [scaling policy](#scaling-inside-the-container) at its
+`max_workers`. More of them than the CPU quota, rounded up, is information:
 
-- **Workers over the CPUs.** When the workers configured, across every
-  group, a group with a [scaling policy](#scaling-inside-the-container)
-  at its `max_workers`, are more than the CPU quota rounded up: `muru: warning: 6
-  workers over 3 groups is more than the 2 CPUs cpu.max allows`.
+```
+muru: 4 workers share the 1 CPU cpu.max allows: this shortens response times while the node has idle CPUs, and lowers the most requests a second it can answer; see https://docs.muruhq.dev/en/latest/howto/containers.html#more-workers-than-cpus
+```
+
+Each of these is a warning:
+
+- **Workers over the CPUs there are.** When the container has a CPU quota,
+  may run on no more CPUs than that, and has more workers: `muru: warning:
+  6 workers over 3 groups is more than the 2 CPUs cpuset.cpus.effective
+  allows`.
 - **A preload that would not fit when copied.** When what the host holds
   once the application is imported, times the workers plus one, plus the
   headroom, is more than `memory.max`, as in the example above. The
@@ -795,8 +804,41 @@ warns when more than 5% of the last minute's periods were throttled,
 and [`muructl scale status`](#scaling-inside-the-container) gives
 `throttled by the cgroup's CPU quota` as a group's diagnosis.
 
-The answer is a higher CPU limit, or less work. More workers do not
-help: they share the quota, and use it up sooner in each period.
+The answer is a higher CPU limit, or less work. For a container that is
+stopped in many of its periods more workers are no answer: they share the
+quota, and use it up sooner in each period. Below the limit they can
+shorten response times, as the next section says.
+
+### More workers than CPUs
+
+A CPU limit is an amount of time and not a number of CPUs. A container
+limited to 1 CPU has 100 ms of CPU time in each period of 100 ms, and may
+use it on several of the node's CPUs at once. When requests arrive
+together, four workers can run four of them side by side and finish before
+the quota is used, where one worker runs Python for one request at a time.
+Whether more workers than the limit help depends on the load:
+
+| The container | More workers than the limit |
+| --- | --- |
+| is below its limit, and its requests are short beside the 100 ms period | shorten response times, often by a great deal |
+| is below its limit, and each request uses a large part of a period | shorten the median, and do little for the slowest requests |
+| uses all its limit allows | lower the requests a second it can answer, and are stopped in more periods |
+
+As an example, with a limit of 1 CPU on a node with idle CPUs, and requests
+of 5 ms of Python that used about two thirds of the limit, the p90 was 17
+ms with one worker and 6.1 ms with four. The most requests a second the
+container could answer went down, from 13,400 to 11,800.
+
+They help only while the node has idle CPUs for them to run on. On a node
+whose CPUs are busy, and in a container that may run on no more CPUs than
+its limit (`cpuset.cpus.effective`), there are none to use. Each worker
+also takes [memory](#where-the-memory-goes), which is often what limits
+the count first.
+
+To find out for an application, set `--processes` above the limit and
+compare the [response times](metrics.md#the-time-of-the-requests-that-were-served)
+and the share of periods in which the container was throttled, under its
+usual load.
 
 ### Request bodies and /tmp in memory
 
@@ -822,8 +864,8 @@ container runs, by `docker update` or a Kubernetes in-place resize,
 applies at the next memory check:
 
 - the guard works from the new limit, and its headroom from it;
-- muructl logs the old and the new value, and gives the warnings above
-  again against the new limits;
+- muructl logs the old and the new value, and says again how the
+  configuration compares with them;
 - a spool quota taken from the headroom follows the new headroom;
 - `muructl status` and `/status` show the limits as they are now.
 
@@ -919,8 +961,8 @@ max_spare = 3
 ```
 
 `min_workers` and `max_workers` are the only bounds on the count. The
-start line warns when `max_workers`, added up over the groups, is more
-than the CPUs, as it does for a fixed count.
+start says when `max_workers`, added up over the groups, is [more than the
+CPUs](#more-workers-than-cpus), as it does for a fixed count.
 
 **Memory holds growth back.** With a memory limit, a scale-out goes
 ahead only when what is left under `memory.max`, less the headroom, has

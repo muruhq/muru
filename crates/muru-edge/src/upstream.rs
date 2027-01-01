@@ -1005,9 +1005,12 @@ type Answer = (Response<Incoming>, Option<http1::SendRequest<OutBody>>);
 
 /// Send the request in `slot` to an address over `protocol` and wait for
 /// the response head, on a new connection when `fresh`. A request that
-/// was never sent goes back into the slot.
+/// was never sent goes back into the slot. The record says an address
+/// has the request from the moment it goes out, since its client may
+/// leave before the answer.
 async fn send(
     shared: &Shared,
+    failing: &link::Failing<'_>,
     address: &Address,
     protocol: Protocol,
     slot: &mut Option<Request<OutBody>>,
@@ -1021,6 +1024,7 @@ async fn send(
         };
 
         let outgoing = slot.take().expect("the request is sent once");
+        failing.taken(true);
 
         let (sent, kept) = match sender {
             Sender::Http1 { mut sender, reused } => {
@@ -1051,6 +1055,7 @@ async fn send(
         let mut sent = sent;
         let message = sent.take_message();
         let error = sent.into_error();
+        failing.taken(message.is_none());
 
         match message {
             Some(message) if kept => {
@@ -1460,7 +1465,11 @@ pub async fn handle(
         let mut fresh = false;
 
         let outcome = loop {
-            match send(shared, address, protocol, &mut slot, deadline, fresh).await {
+            match send(
+                shared, &failing, address, protocol, &mut slot, deadline, fresh,
+            )
+            .await
+            {
                 Err(Failure::Dropped(error)) => match again.take() {
                     Some((payload, headers)) => {
                         tracing::debug!(
@@ -1745,7 +1754,9 @@ async fn relay(
     recording: Option<Recording>,
     ended: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
-    let (client, server) = match (upgrade.into_on_upgrade().await, upstream_side.await) {
+    let (client_side, _held) = upgrade.into_parts();
+
+    let (client, server) = match (client_side.await, upstream_side.await) {
         (Ok(client), Ok(server)) => (client, server),
         (Err(error), _) | (_, Err(error)) => {
             tracing::debug!(%error, "the WebSocket handover failed");

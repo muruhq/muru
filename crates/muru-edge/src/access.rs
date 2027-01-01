@@ -708,6 +708,9 @@ pub struct Record {
     /// one it replaced, whose index it has; none for a worker of an
     /// earlier version, which does not say.
     pub worker_pid: Option<u32>,
+    /// Whether an address of an upstream took the request: it was sent
+    /// there, whatever came of it.
+    pub upstream: bool,
     /// The application thread of that worker that ran the request, by
     /// its index among the worker's (issue 1408); none for a request no
     /// worker served or one that ran on an event loop alone.
@@ -3151,6 +3154,7 @@ pub(crate) mod tests {
             received: 0,
             worker: Some(0),
             worker_pid: None,
+            upstream: false,
             thread: None,
             retried: false,
             queue: Duration::ZERO,

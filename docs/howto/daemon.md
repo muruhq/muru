@@ -1681,7 +1681,9 @@ PID    ROLE                     WHAT                                   USER     
 ```
 
 The first line names the daemon's state directory. The next is the
-instance's last second: requests and 5xx responses per second, the median and 95th percentile total time,
+instance's last second: requests and 5xx responses per second, the median and
+95th percentile total time of the [requests
+served](metrics.md#the-time-of-the-requests-that-were-served),
 requests in flight, WebSockets and connections open, TLS handshakes per
 second and the body bytes received and sent per second.
 

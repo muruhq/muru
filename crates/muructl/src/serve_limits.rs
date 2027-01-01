@@ -100,9 +100,16 @@ impl Watch {
         self.guard.scaled_in();
     }
 
-    /// The warnings the configuration gets now, for the start.
-    pub fn warnings(&self) -> Vec<String> {
-        guard::warnings(&self.limits, &self.asked)
+    /// Say what the configuration gets against the limits as they are, at
+    /// the start and when they have changed.
+    pub fn compare(&self) {
+        if let Some(note) = guard::note(&self.limits, &self.asked) {
+            muru_common::muru_println!("{note}");
+        }
+
+        for warning in guard::warnings(&self.limits, &self.asked) {
+            muru_common::muru_println!("warning: {warning}");
+        }
     }
 
     /// The host has said what it holds. The first time, once the
@@ -161,10 +168,7 @@ impl Watch {
         if !changes.is_empty() {
             muru_common::muru_println!("container limits changed: {}", changes.join(", "));
             self.limits = now;
-
-            for warning in guard::warnings(&self.limits, &self.asked) {
-                muru_common::muru_println!("warning: {warning}");
-            }
+            self.compare();
 
             if let Some(spool) = &self.spool {
                 let (quota, note) = spool.rule.spool_quota_under(Some(&self.limits));

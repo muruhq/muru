@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -548,6 +549,23 @@ def test_a_unix_socket_address_is_served(site: Fixture) -> None:
     assert seen["path"] == "/socket/path"
 
 
+def timed(site: Fixture, upstream: str) -> tuple[int, int]:
+    """How many of an upstream's requests were timed as served, and in all."""
+
+    text = site.daemon.muructl("metrics").stdout
+
+    def count(phase: str) -> int:
+        found = re.search(
+            rf'^muru_request_duration_seconds_count\{{app="{upstream}",[^}}]*'
+            rf'phase="{phase}"\}} (\d+)$',
+            text,
+            re.MULTILINE,
+        )
+        return int(found[1]) if found else 0
+
+    return count("served"), count("total")
+
+
 def test_a_dead_address_is_ejected_and_the_live_one_answers(site: Fixture) -> None:
     for _ in range(4):
         assert report(call(site.daemon.port, "/pair/x"))["upstream"] == "other"
@@ -560,6 +578,10 @@ def test_a_dead_address_is_ejected_and_the_live_one_answers(site: Fixture) -> No
     response = call(site.daemon.port, "/gone/x", {"Accept": "application/json"})
     assert response.status == 502
     assert json.loads(response.body)["reason"] == "upstream_failed"
+
+    # A request no address took was not served.
+
+    assert timed(site, "gone") == (0, 1)
 
     # An address ejected while the other serves gets its trial request
     # once its time is up, and is back in service when it answers, as a
@@ -635,12 +657,14 @@ def test_probes_take_an_unhealthy_address_out_of_service(site: Fixture) -> None:
 
 
 def test_a_slow_upstream_is_cut_off_at_the_deadline(site: Fixture) -> None:
+    served, total = timed(site, "legacy")
     started = time.monotonic()
     response = call(site.daemon.port, "/legacy/slow", {"Accept": "application/json"})
     elapsed = time.monotonic() - started
     assert response.status == 504
     assert json.loads(response.body)["reason"] == "deadline"
     assert 2.5 < elapsed < 6, elapsed
+    assert timed(site, "legacy") == (served + 1, total + 1), "the upstream had the request"
 
 
 def test_x_muru_headers_count_only_from_a_trusted_upstream(site: Fixture) -> None:
@@ -723,6 +747,13 @@ def test_an_application_guards_an_upstream_route(site: Fixture) -> None:
 def test_a_websocket_is_relayed_to_an_upstream(site: Fixture) -> None:
     from websockets.sync.client import connect
 
+    def held() -> int:
+        text = site.daemon.muructl("metrics").stdout
+        counts = re.findall(r"^muru_connections_open\{[^}]*\} (\d+)$", text, re.MULTILINE)
+        return sum(map(int, counts))
+
+    before = held()
+
     # The socket is opened by address and the URI names the virtual host,
     # which the Host header then carries.
 
@@ -733,6 +764,7 @@ def test_a_websocket_is_relayed_to_an_upstream(site: Fixture) -> None:
     ) as connection:
         connection.send("hello")
         assert connection.recv(timeout=10) == "echo:hello"
+        assert held() == before + 1, "an open WebSocket holds its connection's place"
 
 
 def test_a_websocket_over_http2_reaches_an_http1_upstream(site: Fixture) -> None:

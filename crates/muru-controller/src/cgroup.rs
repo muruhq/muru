@@ -23,6 +23,10 @@ const HEADROOM_MIN: u64 = 128 * 1024 * 1024;
 /// Where the containers guide explains the limits, for the warnings.
 pub const GUIDE: &str = "https://docs.muruhq.dev/en/latest/howto/containers.html#container-limits";
 
+/// Where it says what more workers than CPUs do.
+pub const CPUS_GUIDE: &str =
+    "https://docs.muruhq.dev/en/latest/howto/containers.html#more-workers-than-cpus";
+
 /// The limits of one cgroup, each absent when it is not set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -214,8 +218,9 @@ impl Limits {
     }
 
     /// The CPUs the quota allows, rounded up and held to the CPUs the
-    /// cgroup may run on, with the file that holds it back; none without
-    /// a quota.
+    /// cgroup may run on, with the file that holds it back: the CPUs'
+    /// when there are no more of them than the quota allows, as there is
+    /// then none to borrow. None without a quota.
     pub fn cpus_allowed(&self) -> Option<(usize, &'static str)> {
         let (quota, period) = self.cpu_max?;
         let count = usize::try_from(quota.div_ceil(period.max(1)))
@@ -223,7 +228,7 @@ impl Limits {
             .max(1);
 
         match self.cpus {
-            Some(cpus) if cpus < count => Some((cpus, "cpuset.cpus.effective")),
+            Some(cpus) if cpus <= count => Some((cpus, "cpuset.cpus.effective")),
             _ => Some((count, "cpu.max")),
         }
     }
@@ -356,7 +361,7 @@ pub fn memory_used(dir: &Path) -> Option<u64> {
 }
 
 /// A count of CPUs as a person says it: `2 CPUs`, `1.5 CPUs`, `1 CPU`.
-fn cpus_text(cpus: f64) -> String {
+pub fn cpus_text(cpus: f64) -> String {
     if (cpus - 1.0).abs() < f64::EPSILON {
         return "1 CPU".to_owned();
     }
@@ -568,6 +573,13 @@ mod tests {
         let dir = cgroup(&[("cpu.max", "1000 100000\n")]);
         let limits = Limits::read_from(dir.path(), "0::/\n").expect("limits");
         assert_eq!(limits.cpus_allowed(), Some((1, "cpu.max")));
+
+        let dir = cgroup(&[
+            ("cpu.max", "200000 100000\n"),
+            ("cpuset.cpus.effective", "0-1\n"),
+        ]);
+        let limits = Limits::read_from(dir.path(), "0::/\n").expect("limits");
+        assert_eq!(limits.cpus_allowed(), Some((2, "cpuset.cpus.effective")));
     }
 
     #[test]

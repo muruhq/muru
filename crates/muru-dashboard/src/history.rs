@@ -41,6 +41,9 @@ pub struct Point {
     pub unix_s: u64,
     /// Requests completed per second.
     pub requests: f64,
+    /// Those of them a worker or an upstream took, per second: the
+    /// requests the times below are of. Not in the point as written.
+    pub served: f64,
     /// Responses with a 5xx status per second.
     pub errors: f64,
     /// Median total time, milliseconds, over the period.
@@ -53,10 +56,10 @@ pub struct Point {
     pub workers: u64,
     /// WebSockets open at the end of the period.
     pub websockets: u64,
-    /// Mean total time of the requests completed in the period,
+    /// Mean total time of the requests served in the period,
     /// milliseconds.
     pub total_ms: f64,
-    /// Mean time in each of `PHASES` per request completed in the
+    /// Mean time in each of `PHASES` per request served in the
     /// period, milliseconds: a phase only some requests go through is
     /// averaged over all of them, so the phases add up to about the
     /// mean total.
@@ -145,8 +148,9 @@ pub struct Reading {
     pub requests_total: f64,
     /// Responses with a 5xx status, in all.
     pub errors_total: f64,
-    /// The total-time histogram's cumulative buckets: the `le` bound in
-    /// seconds and the count up to it, in ascending order.
+    /// The cumulative buckets of the total time of the requests a worker
+    /// or an upstream took: the `le` bound in seconds and the count up
+    /// to it, in ascending order.
     pub buckets: Vec<(f64, f64)>,
     /// Requests in flight now.
     pub in_flight: u64,
@@ -154,7 +158,7 @@ pub struct Reading {
     pub workers: u64,
     /// WebSockets open now.
     pub websockets: u64,
-    /// The sum of the requests' total times, in seconds, in all.
+    /// The sum of those requests' total times, in seconds, in all.
     pub total_sum: f64,
     /// The sum of the requests' times in each of `PHASES`, in seconds,
     /// in all.
@@ -217,9 +221,9 @@ impl Sampler {
         let errors = (reading.errors_total - previous.errors_total).max(0.0);
         let deltas = growth(&reading.buckets, &previous.buckets);
 
-        // The requests the histograms counted in the period, which the
-        // sums of the times are divided by: each mean is per request
-        // completed, whether or not it went through the phase.
+        // The requests served in the period, which the sums of the times
+        // are divided by: each mean is per request served, whether or not
+        // it went through the phase.
 
         let counted = deltas.last().map_or(0.0, |(_, count)| *count);
         let mean_ms = |now: f64, before: f64| {
@@ -241,6 +245,7 @@ impl Sampler {
         Some(Point {
             unix_s,
             requests: requests / elapsed,
+            served: counted / elapsed,
             errors: errors / elapsed,
             p50_ms: quantile(&deltas, 0.5) * 1000.0,
             p95_ms: quantile(&deltas, 0.95) * 1000.0,
@@ -275,21 +280,21 @@ pub struct Breakdown {
 }
 
 impl Breakdown {
-    /// The breakdown of `points`, each weighed by its requests; none
-    /// when no request completed in them.
+    /// The breakdown of `points`, each weighed by the requests served in
+    /// it; none when none was.
     pub fn of(points: &[Point]) -> Option<Self> {
-        let requests: f64 = points.iter().map(|point| point.requests).sum();
+        let served: f64 = points.iter().map(|point| point.served).sum();
 
-        if requests <= 0.0 {
+        if served <= 0.0 {
             return None;
         }
 
         let mean = |of: &dyn Fn(&Point) -> f64| {
             points
                 .iter()
-                .map(|point| of(point) * point.requests)
+                .map(|point| of(point) * point.served)
                 .sum::<f64>()
-                / requests
+                / served
         };
 
         Some(Self {
@@ -460,14 +465,14 @@ impl History {
 }
 
 /// A minute's points as one: mean rates, the worst percentiles, the last
-/// gauges, and the means per request weighed by each second's requests.
+/// gauges, and the means per request weighed by each second's served ones.
 fn fold(points: &[Point]) -> Option<Point> {
     let last = points.last()?;
     let count = points.len() as f64;
-    let requests: f64 = points.iter().map(|p| p.requests).sum();
+    let served: f64 = points.iter().map(|p| p.served).sum();
     let weighed = |of: &dyn Fn(&Point) -> f64| {
-        if requests > 0.0 {
-            points.iter().map(|p| of(p) * p.requests).sum::<f64>() / requests
+        if served > 0.0 {
+            points.iter().map(|p| of(p) * p.served).sum::<f64>() / served
         } else {
             0.0
         }
@@ -482,6 +487,7 @@ fn fold(points: &[Point]) -> Option<Point> {
     Some(Point {
         unix_s: points[0].unix_s - points[0].unix_s % 60,
         requests: points.iter().map(|p| p.requests).sum::<f64>() / count,
+        served: served / count,
         errors: points.iter().map(|p| p.errors).sum::<f64>() / count,
         p50_ms: points.iter().map(|p| p.p50_ms).fold(0.0, f64::max),
         p95_ms: points.iter().map(|p| p.p95_ms).fold(0.0, f64::max),
@@ -564,13 +570,15 @@ mod tests {
         assert_eq!(point.utilization, 0.75);
         assert!(near(point.edge_cpu, 0.25), "{}", point.edge_cpu);
 
-        // The last minute's breakdown weighs each second by its
-        // requests.
+        // The last minute's breakdown weighs each second by the requests
+        // served in it, so one in which every request was refused is no
+        // part of it.
 
         let history = History::new();
         history.record(point);
         history.record(Point {
             unix_s: 103,
+            requests: 500.0,
             ..Point::default()
         });
         let breakdown = history.breakdown().unwrap();

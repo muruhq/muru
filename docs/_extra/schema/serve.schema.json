@@ -139,21 +139,6 @@
       ],
       "type": "object"
     },
-    "Count": {
-      "anyOf": [
-        {
-          "description": "A number.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        {
-          "description": "A word.",
-          "type": "string"
-        }
-      ],
-      "description": "A count given as a number or as a word such as `auto`."
-    },
     "Create": {
       "description": "Whether Muru makes a named place's directory when it is missing.",
       "oneOf": [
@@ -590,9 +575,11 @@
           "type": "string"
         },
         "processes": {
-          "$ref": "#/$defs/Count",
-          "default": "auto",
-          "description": "Worker processes, or `auto` for the container's CPU limit, else the CPU count."
+          "default": 1,
+          "description": "Worker processes in the default group.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "request_cpu": {
           "default": true,

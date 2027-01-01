@@ -233,7 +233,8 @@ set. nginx keeps an idle connection to an upstream for its
 `keepalive_timeout`, 60 seconds unless set in the `upstream` block, so
 the two defaults fit. When either is changed, keep nginx's the shorter.
 A proxy that reaches Muru over TCP and is not in `trusted` has its idle
-connections closed after `keep_alive_timeout`, 20 seconds.
+connections closed after `keep_alive_timeout`, 20 seconds, and sooner when
+[connections run short](connections.md#when-connections-run-short).
 
 **Trust.** `unix` in `trusted` is every connection that arrives on a
 Unix socket listener. `loopback`, `private`, an address and a range are

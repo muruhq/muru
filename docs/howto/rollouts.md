@@ -78,8 +78,8 @@ rollout.
 | `--steps` | `10,50` | The candidate's shares, in percent, increasing |
 | `--hold` | `2m` | How long each step lasts before its gates decide |
 | `--max-error-rate` | `1` | The candidate's 5xx rate over the step, in percent |
-| `--max-p95` | none | The candidate's 95th percentile request time over the step |
-| `--max-p99` | none | The candidate's 99th percentile request time over the step |
+| `--max-p95` | none | The candidate's 95th percentile request time over the step, of the requests it served |
+| `--max-p99` | none | The candidate's 99th percentile request time over the step, likewise |
 | `--max-worker-faults` | `0` | The candidate's worker crashes and timeout kills over the step |
 | `--max-queue-wait` | none | The candidate's 95th percentile wait for a worker thread over the step |
 | `--probe` | none | A URL requested from the candidate and the baseline every 5 seconds; repeatable |
@@ -96,6 +96,12 @@ both over its limit and worse than the baseline, so a fault both releases
 share, such as a database outage, does not roll the candidate back. A
 baseline with fewer than `--min-requests` requests in the window is not
 compared, and the limits alone apply.
+
+The request times are those of the requests a worker took, which are the
+[`served` phase](metrics.md#the-time-of-the-requests-that-were-served) of
+`muru_request_duration_seconds`. Requests Muru refused or answered itself
+count toward `--max-error-rate` and `--min-requests` and not toward the
+times.
 
 The gates are checked every second once the candidate has served
 `--min-requests` requests in the step. A failing gate rolls back at once,

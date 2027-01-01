@@ -1,17 +1,139 @@
-"""A WebSocket over HTTP/2, by the extended CONNECT of RFC 8441, for the
-tests of what the edge relays: no WebSocket client library speaks it, so
-this one opens the stream with h2 and frames the messages itself.
+"""HTTP/2 clients for the tests: a connection whose reads and answers a
+test decides on, and a WebSocket by the extended CONNECT of RFC 8441,
+which no WebSocket client library speaks, so this one opens the stream
+with h2 and frames the messages itself.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
+import time
 
 import h2.config
 import h2.connection
 import h2.events
 import h2.settings
+
+# The types of two frames, and the flag of a PING that answers one (RFC 9113).
+
+PING = 6
+GOAWAY = 7
+ACK = 1
+
+
+class Connection:
+    """A cleartext HTTP/2 connection, which answers nothing by itself
+    between the calls made on it."""
+
+    def __init__(self, port: int) -> None:
+        self.protocol = h2.connection.H2Connection(
+            h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+        )
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=20)
+        self.statuses: dict[int, int] = {}
+        self.ended: set[int] = set()
+        self.going_away = False
+        self.received = b""
+        self.protocol.initiate_connection()
+        self.sock.sendall(self.protocol.data_to_send())
+
+    def start(self, path: str) -> int:
+        """Send a GET and return its stream, without waiting for anything."""
+
+        stream: int = self.protocol.get_next_available_stream_id()
+        self.protocol.send_headers(
+            stream,
+            [
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":path", path),
+                (":authority", "localhost"),
+            ],
+            end_stream=True,
+        )
+        self.sock.sendall(self.protocol.data_to_send())
+        return stream
+
+    def read(self, answer: bool = True) -> bool:
+        """Read once, and answer what has to be, a PING above all, unless
+        told not to. False when the edge has closed the connection."""
+
+        try:
+            data = self.sock.recv(65536)
+        except ConnectionError:
+            return False
+
+        if not data:
+            return False
+
+        self.received += data
+
+        while (frame := self.frame()) is not None:
+            self.handle(frame, answer)
+
+        if answer:
+            with contextlib.suppress(ConnectionError):
+                self.sock.sendall(self.protocol.data_to_send())
+
+        return True
+
+    def frame(self) -> bytes | None:
+        """Take the next whole frame from what has been received."""
+
+        length = 9 + int.from_bytes(self.received[:3], "big")
+
+        if len(self.received) < max(length, 9):
+            return None
+
+        frame, self.received = self.received[:length], self.received[length:]
+        return frame
+
+    def handle(self, frame: bytes, answer: bool) -> None:
+        """Take a frame in. GOAWAY and PING are dealt with here, since h2
+        takes a connection for closed after the first, and refuses the
+        PING that follows it."""
+
+        kind, flags = frame[3], frame[4]
+
+        if kind == GOAWAY:
+            self.going_away = True
+            return
+
+        if kind == PING:
+            if answer and not flags & ACK:
+                with contextlib.suppress(ConnectionError):
+                    self.sock.sendall(frame[:4] + bytes([ACK]) + frame[5:])
+
+            return
+
+        for event in self.protocol.receive_data(frame):
+            if isinstance(event, h2.events.ResponseReceived):
+                self.statuses[event.stream_id] = int(dict(event.headers)[":status"])
+            elif isinstance(event, h2.events.StreamEnded):
+                self.ended.add(event.stream_id)
+
+    def finish(self, stream: int) -> int:
+        """The status of a stream's response, once all of it is there."""
+
+        while stream not in self.ended:
+            assert self.read(), "the edge closed the connection"
+
+        return self.statuses[stream]
+
+    def get(self, path: str) -> int:
+        """Send a GET and return the status it is answered with."""
+
+        return self.finish(self.start(path))
+
+    def until_closed(self, answer: bool = True) -> None:
+        """Read until the edge closes the connection."""
+
+        while self.read(answer):
+            pass
+
+        self.sock.close()
 
 
 def _masked_text(text: str) -> bytes:
@@ -30,9 +152,11 @@ def echo_over_http2(
     message: str,
     authority: str,
     headers: dict[str, str] | None = None,
+    pause: float = 0.0,
 ) -> tuple[int, str]:
     """Open a WebSocket at `path` over cleartext HTTP/2, send `message` and
-    read one text message back.
+    read one text message back. With a `pause` the message is sent that
+    many seconds after the WebSocket has opened.
 
     Returns the status the CONNECT was answered with and the message, which
     is empty when the status is not 200.
@@ -94,6 +218,7 @@ def echo_over_http2(
                     if status != 200:
                         return status, ""
 
+                    time.sleep(pause)
                     connection.send_data(stream, _masked_text(message))
                     sock.sendall(connection.data_to_send())
                 elif isinstance(event, h2.events.DataReceived):

@@ -552,10 +552,11 @@ impl Parser {
                     }
                 }
 
-                if label == "phase" && !["total", "queue", "application"].contains(&value.as_str())
+                if label == "phase"
+                    && !["served", "total", "queue", "application"].contains(&value.as_str())
                 {
                     return Err(format!(
-                        "{name}: phase is 'total', 'queue' or 'application', not '{value}'"
+                        "{name}: phase is 'served', 'total', 'queue' or 'application', not '{value}'"
                     ));
                 }
 
