@@ -88,8 +88,9 @@ with 1 to 4 workers and on 3 to 6 cores, what a request costs as the load
 grows, a blocking handler on a pool of threads, gunicorn and uvicorn with
 their connections spread among their processes, every server behind nginx
 in four arrangements, TLS, each server as it would be deployed for HTTPS,
-idle connections, and CPU views beside long-lived event streams
-(`mixed_app.py`). Muru runs under the daemon,
+the key of its certificate, idle connections, quick requests beside slow ones
+on the event loop, on threads and in a worker group, and CPU views beside
+long-lived event streams (`mixed_app.py`). Muru runs under the daemon,
 and under `muructl run` and `muructl serve` as well where the pages
 compare the three.
 
@@ -160,12 +161,30 @@ one hardware thread of each, and the clients on the other 2:
     python bench/pages/run.py --server-cpus 0,2,4,6,8,10 --load-cpus 12-15 \
         --peak-server-cpus 0,2,4,6,8 --peak-load-cpus 10-15
 
+Some of a run can be measured again by itself. A scenario that takes its
+rates from another's finds them in the run that `--earlier` names,
+`--servers` measures some of the servers only where a scenario allows it, and
+`--tls-parts` and `--mixed-parts` name parts of two long ones. Each cell says
+which version of its server it measured. For Granian alone, with the version
+installed in the interpreter that runs the script:
+
+    python bench/pages/run.py idle mixed --mixed-parts limit --servers granian \
+        --earlier bench/pages/results --server-cpus 0,2,4,6,8,10 --load-cpus 12-15
+
 The results the pages were written from are kept in `pages/results/`, with
 the versions and the machine in `manifest.json`, so the charts and tables
-can be redrawn without a run. To keep them small, each run's requests by
-second and its histograms of response times are left out:
+can be redrawn without a run. `keep.py` copies a run there, and leaves out
+each run's requests by second and its histograms of response times to keep
+the files small. A run of some of the scenarios or servers replaces only what
+it measured again, and `manifest.json` lists it under `later`:
 
+    uv run python bench/pages/keep.py bench/results/pages-<time>
     uv run python bench/pages/charts.py bench/pages/results
+
+`scripts/check-performance-charts.py`, which `just lint` and CI run, draws the
+charts from `pages/results/` and fails when one differs from the
+documentation's, or when the calculator below has other figures. It does not
+read the tables of the pages: compare those with what the scripts print.
 
 The calculator on the Scaling model page, which is
 `docs/_static/scaling-model/index.html`, lists Muru's measured peaks beside
@@ -187,4 +206,7 @@ for it. The whole run takes four to five hours:
     uv run python bench/pages/free_charts.py bench/pages/results
 
 Its results are the `free-*.json` files in `pages/results/`, with
-`free-manifest.json` beside them.
+`free-manifest.json` beside them. Seven of their cells are of rates that one or
+two processes with the GIL cannot serve. Those are from a later run than the
+rest, of the same loads, since the edge had begun to refuse what it cannot
+serve in time.

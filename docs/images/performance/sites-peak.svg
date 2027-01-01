@@ -78,7 +78,7 @@
 <path d="M213.5,466.0 V433.2 Q213.5,429.2 217.5,429.2 H243.5 Q247.5,429.2 247.5,433.2 V466.0 Z" fill="#9fc5f3"/>
 <text x="230.5" y="425.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.7</text>
 <path d="M249.5,466.0 V361.3 Q249.5,357.3 253.5,357.3 H279.5 Q283.5,357.3 283.5,361.3 V466.0 Z" fill="#257de0"/>
-<text x="266.5" y="353.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">14</text>
+<text x="266.5" y="353.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">14*</text>
 <text x="374.5" y="482.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">gunicorn, per request</text>
 <path d="M338.5,466.0 V443.5 Q338.5,439.5 342.5,439.5 H368.5 Q372.5,439.5 372.5,443.5 V466.0 Z" fill="#9fc5f3"/>
 <text x="355.5" y="435.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.4</text>
@@ -98,7 +98,7 @@
 <path d="M713.5,466.0 V433.0 Q713.5,429.0 717.5,429.0 H743.5 Q747.5,429.0 747.5,433.0 V466.0 Z" fill="#9fc5f3"/>
 <text x="730.5" y="425.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.7</text>
 <path d="M749.5,466.0 V364.5 Q749.5,360.5 753.5,360.5 H779.5 Q783.5,360.5 783.5,364.5 V466.0 Z" fill="#257de0"/>
-<text x="766.5" y="356.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">14</text>
+<text x="766.5" y="356.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">14*</text>
 <text x="874.5" y="482.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">uvicorn, per request</text>
 <path d="M838.5,466.0 V408.5 Q838.5,404.5 842.5,404.5 H868.5 Q872.5,404.5 872.5,408.5 V466.0 Z" fill="#9fc5f3"/>
 <text x="855.5" y="400.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">7.9</text>
@@ -160,5 +160,5 @@
 <text x="980.5" y="637.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">192</text>
 <path d="M999.5,671.0 V556.5 Q999.5,552.5 1003.5,552.5 H1029.5 Q1033.5,552.5 1033.5,556.5 V671.0 Z" fill="#257de0"/>
 <text x="1016.5" y="548.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">758</text>
-<text x="20.0" y="62.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">The server and nginx had 5 cores. Linux, servers and load generator on separate cores.</text>
+<text x="20.0" y="62.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">The server and nginx had 5 cores. * The load generator was the limit. Linux, servers and load generator on separate cores.</text>
 </svg>

@@ -117,7 +117,7 @@ the method.
 
 "How it compares with the benchmarks", at the end of the calculator, lists 88
 measured peaks beside the model's estimate of each. 86 are within 10%, and the
-typical difference is 2%. The model was fitted to many of the same results, so
+typical difference is 3%. The model was fitted to many of the same results, so
 this shows that it describes them, and not that it predicts others.
 
 ## On another machine

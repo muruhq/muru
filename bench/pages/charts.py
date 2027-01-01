@@ -59,6 +59,11 @@ HIGHER, LOWER = "Higher is better", "Lower is better"
 Cells = list[dict[str, Any]]
 
 
+# The version of Granian in the results that do not say.
+
+FIRST_GRANIAN = "2.8.10"
+
+
 def text(
     x: float,
     y: float,
@@ -183,8 +188,13 @@ def bar_panel(
     values: list[list[float]],
     high: float,
     heading: str,
+    marked: list[list[bool]] | None = None,
 ) -> list[str]:
-    """Grouped bars from zero, a bar a color in each group, every bar labeled."""
+    """Grouped bars from zero, a bar a color in each group, every bar labeled.
+
+    A bar that is `marked` has an asterisk after its figure, which the
+    heading says the meaning of.
+    """
 
     def sy(value: float) -> float:
         return y0 + height - value / high * height
@@ -215,9 +225,26 @@ def bar_panel(
                 f"{x + r:.1f},{top:.1f} H{x + bar - r:.1f} Q{x + bar:.1f},{top:.1f} "
                 f'{x + bar:.1f},{top + r:.1f} V{bottom:.1f} Z" fill="{color}"/>'
             )
-            out.append(text(x + bar / 2, top - 4, short(value), 10, INK, "middle"))
+            label = short(value) + ("*" if marked and marked[g][s] else "")
+            out.append(text(x + bar / 2, top - 4, label, 10, INK, "middle"))
 
     return out
+
+
+def versioned(name: str, cell: dict[str, Any]) -> str:
+    """A server's name with its version, where its cells are of a later one than the rest.
+
+    Granian is in the results at two versions: 2.8.10 in most, whose cells do
+    not say, and a later one in those that do.
+    """
+
+    return f"{name} {cell['version']}" if later_granian(cell) else name
+
+
+def later_granian(cell: dict[str, Any]) -> bool:
+    """Whether a cell is of a Granian later than the one the first results are of."""
+
+    return cell["server"] == "granian" and cell.get("version", FIRST_GRANIAN) != FIRST_GRANIAN
 
 
 def production(cells: Cells) -> Cells:
@@ -283,13 +310,13 @@ def hello(cells: Cells) -> None:
         if key == "muru-asgi-c8":
             continue
 
-        b2b, idle, peak = (
+        b2b, idle, most = (
             pick(cells, variant=key, load=load) for load in ("back to back", "idle", "peak")
         )
         mine = f"{own(b2b):.3f}, {own(idle):.3f}" if "muru" in b2b else "-"
         print(
-            f"{key} | {b2b['mean_ms']:.3f}, {idle['mean_ms']:.2f} | {peak['rps']:.0f} | "
-            f"{b2b['cpu_ms_per_request']:.3f}, {peak['cpu_ms_per_request']:.3f} | {mine}"
+            f"{key} | {b2b['mean_ms']:.3f}, {idle['mean_ms']:.2f} | {peak(most)} | "
+            f"{b2b['cpu_ms_per_request']:.3f}, {most['cpu_ms_per_request']:.3f} | {mine}"
         )
 
 
@@ -301,13 +328,13 @@ def modes(hello: Cells, share: Cells) -> None:
     for interface in ("wsgi", "asgi"):
         for mode in MODES:
             key = f"muru-{interface}" + ("" if mode == "run" else f"-{mode}")
-            b2b, idle, peak = (
+            b2b, idle, most = (
                 pick(hello, variant=key, load=load) for load in ("back to back", "idle", "peak")
             )
             empty = pick(share, variant=key, cpu_ms=0, utilization=0.5)
             print(
-                f"{key} | {b2b['mean_ms']:.3f} | {idle['mean_ms']:.2f} | {peak['rps']:.0f} | "
-                f"{b2b['cpu_ms_per_request']:.3f}, {peak['cpu_ms_per_request']:.3f} | "
+                f"{key} | {b2b['mean_ms']:.3f} | {idle['mean_ms']:.2f} | {peak(most)} | "
+                f"{b2b['cpu_ms_per_request']:.3f}, {most['cpu_ms_per_request']:.3f} | "
                 f"{own(empty):.3f} ({100 * own(empty) / empty['mean_ms']:.0f}%)"
             )
 
@@ -533,13 +560,14 @@ def workers(cells: Cells) -> None:
 
     for path in ("/hello", "/cpu?ms=5", "/wait?ms=30&cpu=3"):
         rows = [
-            [pick(cells, variant=key, path=path, processes=n)["rps"] for n in (1, 2, 3, 4)]
+            [pick(cells, variant=key, path=path, processes=n) for n in (1, 2, 3, 4)]
             for key in SERVERS
         ]
         print(
             f"{path} | "
             + " | ".join(
-                " ".join(f"{rps:.0f}" for rps in row) + f" x{row[-1] / row[0]:.2f}" for row in rows
+                " ".join(peak(c) for c in row) + f" x{row[-1]['rps'] / row[0]['rps']:.2f}"
+                for row in rows
             )
         )
 
@@ -619,6 +647,39 @@ def counted_panel(
     return out
 
 
+def processors(said: str) -> int:
+    """How many CPUs a list as taskset takes one names."""
+
+    ranges = (part.partition("-") for part in said.split(","))
+    return sum(int(last or first) - int(first) + 1 for first, _, last in ranges)
+
+
+def held_back(cell: dict[str, Any]) -> bool:
+    """Whether the load generator, and not the server, was the limit of a peak.
+
+    It was when it used 95% or more of its CPUs, or 85% or more while the
+    server had a whole CPU of its own to spare. Its use alone does not say: a
+    server can fill its CPUs as the generator nearly does.
+
+    A uvicorn worker does everything on one thread, so with no proxy CPUs
+    past one for each worker are not to spare, whatever the generator does.
+    """
+
+    share = client(cell) / processors(cell["load_cpus"])
+    given = processors(cell["server_cpus"])
+
+    if cell["server"] == "uvicorn" and not cell["front"]:
+        given = min(given, cell["processes"])
+
+    return share >= 0.95 or (share >= 0.85 and given - used(cell) >= 1)
+
+
+def peak(cell: dict[str, Any]) -> str:
+    """The most requests a second, with an asterisk where the load generator held it back."""
+
+    return f"{cell['rps']:.0f}{'*' if held_back(cell) else ''}"
+
+
 def used(cell: dict[str, Any], part: str = "") -> float:
     """The cores a server kept busy, or one part of it did."""
 
@@ -643,8 +704,7 @@ def capped(cells: Cells, given: Cells, out: Path) -> None:
 
     for n, row in zip(counts, zip(*rows, strict=True), strict=True):
         print(
-            f"{n} | "
-            + " | ".join(f"{c['rps']:.0f}, {used(c):.2f}, {used(c, 'edge'):.2f}" for c in row)
+            f"{n} | " + " | ".join(f"{peak(c)}, {used(c):.2f}, {used(c, 'edge'):.2f}" for c in row)
         )
 
     body = legend(20, 70, ["Worker processes", "Muru's edge"], [WORKER, EDGE])
@@ -688,7 +748,7 @@ def capped(cells: Cells, given: Cells, out: Path) -> None:
         for n, row in zip(counts, zip(*rows, strict=True), strict=True):
             print(
                 f"{kind} {n} | "
-                + " | ".join(f"{c['rps']:.0f}, {used(c):.2f}, {client(c):.2f}" for c in row)
+                + " | ".join(f"{peak(c)}, {used(c):.2f}, {client(c):.2f}" for c in row)
             )
 
         bars = [
@@ -786,6 +846,15 @@ def pool(cells: Cells, out: Path) -> None:
     (out / "sync-pool-p90.svg").write_text(document(960, 580, title, subtitle, body, LOWER))
 
 
+def reconnected(cell: dict[str, Any]) -> str:
+    """The share of a load's requests that needed a new connection, the server having closed it."""
+
+    again = sum(run.get("reconnected", 0) for run in cell["runs"])
+    return (
+        f" new connection for {again / sum(run['ok'] for run in cell['runs']):.0%}" if again else ""
+    )
+
+
 def accept(cells: Cells) -> None:
     """gunicorn and uvicorn on the pool loads, as they come and with connections spread."""
 
@@ -794,7 +863,11 @@ def accept(cells: Cells) -> None:
     for mix in ("even", "uneven"):
         for load in (0.5, 0.75, 0.9):
             row = [c for c in cells if c["mix"] == mix and c["utilization"] == load]
-            shown = [f"{c['label']} {c['p90_ms']:.0f} {c['connections_per_process']}" for c in row]
+            shown = [
+                f"{c['label']}{' behind ' + c['front'] if c['front'] else ''} {c['p90_ms']:.0f}"
+                f" {c.get('connections_per_process', '')}{reconnected(c)}"
+                for c in row
+            ]
             print(mix, load, " | ".join(shown))
 
 
@@ -866,13 +939,15 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
     names = {c["variant"]: c["label"] for c in plain}
     keys = [key for key in SERVERS if key in names]
     drawn: list[list[float]] = [[] for _ in keys]
-    peaks: dict[str, list[float]] = {}
+    peaks: dict[str, Cells] = {}
 
     for where, kept, cells in (
         ("no proxy", plain, alone),
         ("behind nginx", plain_behind, behind),
     ):
-        print(f"TLS hello, {where}: peak rps, cpu ms | " + ", ".join(keys))
+        print(
+            f"TLS hello, {where}: peak rps, cpu ms, cores used, client's CPUs | " + ", ".join(keys)
+        )
         rows = {
             "plain, kept open": [pick(kept, variant=key, load="peak") for key in keys],
             "TLS, kept open": [
@@ -889,11 +964,16 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
         for title, row in rows.items():
             print(
                 f"{title} | "
-                + " | ".join(f"{c['rps']:.0f}, {c['cpu_ms_per_request']:.3f}" for c in row)
+                + " | ".join(
+                    f"{peak(c)}, {c['cpu_ms_per_request']:.3f}, {used(c):.1f}"
+                    f" of {processors(c['server_cpus'])}, {client(c):.1f}"
+                    f" of {processors(c['load_cpus'])}"
+                    for c in row
+                )
             )
 
         for title, row in rows.items():
-            peaks[f"{where}, {title}"] = [c["rps"] / 1000 for c in row]
+            peaks[f"{where}, {title}"] = row
 
         for position in range(len(keys)):
             for title in ("plain, connection a request", "TLS, connection a request"):
@@ -949,15 +1029,38 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
         220,
         list(setups),
         colors,
-        list(setups.values()),
+        [[c["rps"] / 1000 for c in row] for row in setups.values()],
         200,
-        "Thousands of requests a second",
+        "Thousands of requests a second. * The load generator was the limit",
+        [[held_back(c) for c in row] for row in setups.values()],
     )
     title = (
         "Peak requests a second for a 14 byte response, from the headline setup to a deployed one"
     )
     subtitle = f"A new connection is made for each request, except in the first group. {NOTE}"
     (out / "tls-peak.svg").write_text(document(960, 375, title, subtitle, body, HIGHER))
+
+
+def keys(cells: Cells) -> None:
+    """The CPU of a request on a new HTTPS connection, by the type of the certificate's key."""
+
+    print("KEYS type, handshake | cpu ms; connection and handshake p50 ms; resumed")
+    servers = list(dict.fromkeys(c["label"] for c in cells))
+
+    for certificate in dict.fromkeys(c["certificate"] for c in cells):
+        for resume in (False, True):
+            row = [
+                pick(cells, label=label, certificate=certificate, resume=resume)
+                for label in servers
+            ]
+            print(
+                f"{certificate}, {'resumed' if resume else 'full'} | "
+                + " | ".join(
+                    f"{c['label']} {c['cpu_ms_per_request']:.3f}; {c['connect_p50_ms']:.2f};"
+                    f" {resumed(c):.0f}%"
+                    for c in row
+                )
+            )
 
 
 def site(cells: Cells, server: str, pooled: bool = False, **axes: Any) -> dict[str, Any]:
@@ -1001,8 +1104,7 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
                 print(
                     f"{processes}, {title}{', nginx keeps connections open' if pooled else ''} | "
                     + " | ".join(
-                        f"{c['rps']:.0f}, {c['cpu_ms_per_request']:.3f}, {used(c):.1f}, "
-                        f"{client(c):.1f}"
+                        f"{peak(c)}, {c['cpu_ms_per_request']:.3f}, {used(c):.1f}, {client(c):.1f}"
                         for c in row
                     )
                 )
@@ -1068,11 +1170,8 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
     )
 
     for position, (path, reuse, scale, high, heading) in enumerate(panels):
-        values = [
-            [
-                site(cells, key, pooled, path=path, reuse=reuse, processes=n)["rps"] / scale
-                for n in (1, 4)
-            ]
+        shown = [
+            [site(cells, key, pooled, path=path, reuse=reuse, processes=n) for n in (1, 4)]
             for _, key, pooled in groups
         ]
         body += bar_panel(
@@ -1082,9 +1181,10 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
             125,
             [label for label, _, _ in groups],
             shades,
-            values,
+            [[c["rps"] / scale for c in row] for row in shown],
             high,
             heading,
+            [[held_back(c) for c in row] for row in shown],
         )
 
     title = "Peak requests a second over HTTPS, each server as it would be deployed"
@@ -1092,7 +1192,15 @@ def sites(cells: Cells, alone: Cells, behind: Cells, out: Path) -> None:
         "gunicorn and uvicorn are behind nginx, which connects to them for each request, or keeps "
         "its connections open."
     )
-    body.append(text(20, 62, f"The server and nginx had 5 cores. {NOTE}", 12, MUTED))
+    body.append(
+        text(
+            20,
+            62,
+            f"The server and nginx had 5 cores. * The load generator was the limit. {NOTE}",
+            12,
+            MUTED,
+        )
+    )
     (out / "sites-peak.svg").write_text(document(1080, 710, title, subtitle, body, HIGHER))
 
 
@@ -1104,8 +1212,78 @@ def idle(cells: Cells) -> None:
     for cell in cells:
         held = cell.get("while_idle", {})
         print(
-            f"{cell['idle']:g} {shown_with_runs([cell])}"
+            f"{versioned('', cell).strip()} {cell['idle']:g} {shown_with_runs([cell])}"
             f" | {held.get('connections_per_process')} {held.get('waiting_to_be_accepted')}"
+        )
+
+
+WAYS = {
+    ("/cpu", "/cpu"): "on the event loop",
+    ("/thread", "/thread"): "through to_thread",
+    ("/cpu", "/thread"): "only the slow ones through to_thread",
+}
+
+
+def way(cell: dict[str, Any], slow: str) -> str:
+    """The server of a cell and where it runs the quick and the slow requests."""
+
+    if cell["interface"] == "wsgi":
+        return str(cell["label"])
+
+    paths = (cell["path"].split("?")[0], slow.removeprefix("/slow").split("?")[0])
+    return f"{cell['label']}, {WAYS[paths]}"
+
+
+def figure(ms: float | None) -> str:
+    """A time in ms, or a dash where nothing was answered."""
+
+    return "-" if ms is None else f"{ms:.1f}"
+
+
+def unanswered(run: dict[str, Any]) -> int:
+    """The requests that failed, but for those oha had under way when its time was up."""
+
+    return sum(count for error, count in run["errors"].items() if "deadline" not in error)
+
+
+def slowest(cells: Cells) -> None:
+    """Quick requests to a worker that always has one slow request to run."""
+
+    print("SLOWEST ms of the slow one, server | quick p50 / p90 / p99 ms, runs' p50 | slow ones")
+
+    for cell in sorted(cells, key=lambda cell: -cell["slow_ms"]):
+        runs = ", ".join(
+            figure(run["p50_ms"]) + (f" and {unanswered(run)} failed" if unanswered(run) else "")
+            for run in cell["runs"]
+        )
+        ran = cell["slow_requests"]
+        how = "new connections" if cell["visit"] else "kept open"
+        print(
+            f"{cell['slow_ms']}, {how}, {way(cell, cell['beside'])} |"
+            f" {' / '.join(figure(cell[name]) for name in ('p50_ms', 'p90_ms', 'p99_ms'))} ({runs})"
+            f" | {ran['answered']}, p50 {ran['p50_ms']:.0f} ms"
+        )
+
+
+def groups(cells: Cells) -> None:
+    """Slow requests in the same workers as the quick ones, and in a worker group of their own."""
+
+    print("GROUPS | quick p50 / p90 / p99 ms, starts' p90 | slow p50 / p90 ms, starts' p90")
+
+    for cell in cells:
+        runs = [
+            ", ".join(f"{run['served'][kind]['p90']:.1f}" for run in cell["runs"])
+            for kind in ("quick", "slow")
+        ]
+        quick = [served(cell, "quick", name) for name in ("p50", "p90", "p99")]
+        slow = [served(cell, "slow", name) for name in ("p50", "p90")]
+        print(
+            f"{cell['slow']['share']:g} of {cell['slow']['path'].split('=')[1]} ms,"
+            f" {way(cell, cell['slow']['path'])} | "
+            + " / ".join(f"{found:.1f}" for found in quick)
+            + f" ({runs[0]}) | "
+            + " / ".join(f"{found:.0f}" for found in slow)
+            + f" ({runs[1]})"
         )
 
 
@@ -1183,7 +1361,7 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
         )
         p90 = "-" if cell["p90_ms"] is None else f"{cell['p90_ms']:.1f}"
         print(
-            f"{cell['variant']} c={cell['concurrency']} {cell['held']} streams:"
+            f"{versioned(cell['variant'], cell)} c={cell['concurrency']} {cell['held']} streams:"
             f" {cell['streams']['opened']} opened {cell['streams']['statuses']},"
             f" cpu {round(cell['rps'])}/s p90 {p90} statuses {statuses}"
             f" errors {[run['errors'] for run in runs]} of {sent}"
@@ -1337,7 +1515,7 @@ def overload(cells: Cells, bursts: Cells, out: Path) -> None:
             )
             none = sum(1 for answered in each_second(cell) if answered < 5)
             print(
-                f"{clients} {cell['variant']}: {cell['answered_a_second']:.0f} of"
+                f"{clients} {versioned(cell['variant'], cell)}: {cell['answered_a_second']:.0f} of"
                 f" {cell['capacity'] * 1.5:.0f}, {shares}, "
                 + " / ".join(f"{taken:.2f}" for taken in times)
                 + f", {cell['recovered_s']:.0f} s, {none} s,"
@@ -1348,9 +1526,8 @@ def overload(cells: Cells, bursts: Cells, out: Path) -> None:
 
     for variant, path in dict.fromkeys((c["variant"], c["path"]) for c in bursts):
         row = [c for c in bursts if (c["variant"], c["path"]) == (variant, path)]
-        print(
-            f"{variant} {path}: " + ", ".join(f"{c['served']:.0f} {c['last_s']:.2f}" for c in row)
-        )
+        name = versioned(variant, {"server": "", **row[0]})
+        print(f"{name} {path}: " + ", ".join(f"{c['served']:.0f} {c['last_s']:.2f}" for c in row))
 
     panels = {
         "WSGI": [("muru-wsgi-serve", "muru-wsgi"), ("gunicorn",) * 2, ("granian-wsgi",) * 2],
@@ -1375,7 +1552,11 @@ def overload(cells: Cells, bursts: Cells, out: Path) -> None:
     for index, (interface, shown) in enumerate(panels.items()):
         top = 118 + index * 268
         colors = [COLOR[color] for _, color in shown]
-        body += legend(62, top - 40, [names[color] for _, color in shown], colors)
+        labels = [
+            versioned(names[color], pick(cells, variant=variant, clients="leave"))
+            for variant, color in shown
+        ]
+        body += legend(62, top - 40, labels, colors)
         body += time_panel(
             62,
             top,
@@ -1440,6 +1621,12 @@ def main() -> int:
         out,
     )
     idle(production(load("idle")))
+
+    # Kept since these scenarios were added: an earlier run has none.
+
+    for name, shown in {"keys": keys, "slowest": slowest, "groups": groups}.items():
+        if (source / f"{name}.json").is_file():
+            shown(load(name))
 
     mixed(
         load("mixed-load"),

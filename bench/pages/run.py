@@ -1,6 +1,6 @@
 """The measurements behind the documentation's Performance page and those under it.
 
-Sixteen scenarios, each run against Muru and against gunicorn, uvicorn and
+Nineteen scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -27,9 +27,11 @@ Granian where the comparison applies:
     pool     a handler that blocks, run on a pool of 8 threads in each
              process, at 50, 75 and 90 percent of capacity, as visits
     accept   the pool loads on gunicorn and uvicorn again, as they come and
-             with their connections spread: gunicorn with a limit on the
-             connections a process holds, uvicorn with a listening socket
-             for each process (uvicorn_sockets.py); after pool
+             with their connections spread: gunicorn with limits on the
+             connections a process holds, from its number of threads to four
+             times that, and uvicorn with a listening socket for each process
+             (uvicorn_sockets.py); gunicorn behind nginx with the limits as
+             well; after pool
     proxy    hello again, each server behind nginx, over TCP and over a Unix
              socket, with and without a pool of upstream connections that
              nginx keeps open
@@ -38,8 +40,12 @@ Granian where the comparison applies:
              after uneven
     tls      the peak and the uneven visits with TLS, each server
              terminating it itself and behind nginx terminating it, with a
-             self-signed ECDSA certificate; and the peak with a connection
-             for each request, with TLS and without; after uneven
+             self-signed ECDSA P-256 certificate; and the peak with a
+             connection for each request, with TLS and without; after uneven
+    keys     the CPU of a request on a new HTTPS connection at 300 a second,
+             with an ECDSA P-256, an ECDSA P-384 and an RSA 2048 bit key,
+             with a full handshake and with a session resumed, for Muru and
+             for nginx in front of uvicorn
     sites    each server with TLS as its documentation has it deployed, with 1
              worker and with 4: Muru and Granian terminating it themselves,
              gunicorn and uvicorn behind nginx on a Unix socket, with a
@@ -49,6 +55,14 @@ Granian where the comparison applies:
              leaves out; after uneven
     idle     the uneven visits at half load, each leaving its connection
              open for 5 seconds after its last request; after uneven
+    slowest  requests of 1 ms of Python to one worker that always has a
+             slow one of 50 to 500 ms to run beside them, on the event loop
+             and through asyncio.to_thread under ASGI, and under WSGI, each on
+             a new connection and beside the longest over open ones too
+    groups   Muru with the slow requests of the uneven mix on a path of
+             their own, run by the workers that run the quick ones or by a
+             worker group of their own, and with fewer but longer slow
+             requests; after uneven
     mixed    CPU views beside long-lived event streams (mixed_app.py): a
              WSGI application handing the streams to ASGI, an ASGI one
              running its CPU views through asyncio.to_thread or handing
@@ -62,7 +76,8 @@ Granian where the comparison applies:
 A visit is a connection that carries a page view's requests for the
 application and closes: two requests, one after another, unless a scenario
 says otherwise. Visits arrive at a steady rate from the Rust client in
-held/ (visits.rs), which resumes TLS sessions as a returning browser does.
+held/ (visits.rs), which resumes TLS sessions as a returning browser does,
+unless keys tells it not to.
 Connections a load generator keeps for a whole run stay with the worker
 process that accepted them, which no browser's do, and make a server whose
 processes accept connections themselves queue requests behind a busy
@@ -92,7 +107,13 @@ CPUs and the load generator to others with taskset, when --server-cpus and
 --load-cpus are given. A load generator can hold back the fastest servers
 at the peak of a hello, so --peak-server-cpus and --peak-load-cpus give
 hello, workers, cores and the peaks of tls another division, with more for
-it, as far as the CPUs go.
+it, as far as the CPUs go. Behind nginx tls uses it for the peaks with a
+connection for each request alone.
+
+A scenario said to come after another takes its rates from that one's
+results, in the same directory or in the one --earlier names, which can be
+the results kept in the repository. --servers leaves servers out of the
+scenarios that its help names.
 
 Results go to bench/results/pages-<time>/ as one JSON file a scenario and
 a manifest. charts.py draws the pages' charts and prints their tables from
@@ -103,6 +124,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import itertools
 import json
 import os
 import platform
@@ -120,6 +142,7 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import cache
 from importlib import metadata
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -149,14 +172,20 @@ DAEMON = WORK / "daemon"
 NGINX = WORK / "nginx"
 NGINX_WORKERS = 6
 
-# A self-signed certificate for the servers and nginx that terminate TLS:
-# ECDSA P-256, as certificate authorities issue by default, made once and
-# kept apart from WORK, which each server start empties.
-
 PER_MS_FILE = Path("/tmp/muru-bench-iterations-per-ms")
+
+# Self-signed certificates for the servers and nginx that terminate TLS, by
+# the type of their key, each with how openssl is told to make one. They are
+# made once and kept apart from WORK, which each server start empties. Every
+# scenario but keys uses ECDSA P-256. Certbot made P-384 its default for new
+# ECDSA keys in December 2026, so a full run is to move to it.
+
 TLS = Path("/tmp/muru-bench-tls")
-CERTIFICATE = TLS / "cert.pem"
-KEY = TLS / "key.pem"
+CERTIFICATES = {
+    "P-256": ["ec", "-pkeyopt", "ec_paramgen_curve:P-256"],
+    "P-384": ["ec", "-pkeyopt", "ec_paramgen_curve:P-384"],
+    "RSA-2048": ["rsa:2048"],
+}
 
 # The readiness check trusts that certificate as the load generator does,
 # without verifying it.
@@ -181,8 +210,21 @@ OPTIONS: dict[str, str] = {
     "proxy_muru": "daemon",
     "fronts": ",".join(FRONTS),
     "mixed_parts": "load,limit,concurrency,capacity",
+    "tls_parts": "alone-new,alone-rest,behind-new,behind-rest",
+    "slowest_parts": "new,kept",
     "records": "",
+    "servers": "muru,gunicorn,uvicorn,granian",
+    "earlier": "",
 }
+
+
+class Group(NamedTuple):
+    """A worker group that serves some paths in processes of its own, beside the others."""
+
+    name: str
+    path: str
+    processes: int
+    threads: int
 
 
 @dataclass(frozen=True)
@@ -199,9 +241,11 @@ class Variant:
     front: str = ""
     entry: str = ""
     handoff: str = ""
-    streams_group: int = 0
+    group: Group | None = None
+    switch_interval: str = ""
     backpressure: int = 0
     tls: bool = False
+    certificate: str = "P-256"
     worker_connections: int = 0
     max_queued: int | None = None
     limit_concurrency: int = 0
@@ -233,6 +277,18 @@ class Variant:
         """Whether the server itself terminates TLS, with nothing in front of it."""
 
         return self.tls and not self.front
+
+    @property
+    def certificate_file(self) -> Path:
+        """The certificate that terminates its TLS, for the type of key it has."""
+
+        return TLS / f"{self.certificate}-cert.pem"
+
+    @property
+    def key_file(self) -> Path:
+        """The private key of that certificate."""
+
+        return TLS / f"{self.certificate}-key.pem"
 
     @property
     def unix(self) -> bool:
@@ -272,7 +328,11 @@ class Variant:
                 str(self.threads),
                 "--bind",
                 self.address(),
-                *(["--certfile", str(CERTIFICATE), "--keyfile", str(KEY)] if self.edge_tls else []),
+                *(
+                    ["--certfile", str(self.certificate_file), "--keyfile", str(self.key_file)]
+                    if self.edge_tls
+                    else []
+                ),
                 *(
                     ["--worker-connections", str(self.worker_connections)]
                     if self.worker_connections
@@ -313,7 +373,12 @@ class Variant:
                 str(self.processes),
                 *bind,
                 *(
-                    ["--ssl-certfile", str(CERTIFICATE), "--ssl-keyfile", str(KEY)]
+                    [
+                        "--ssl-certfile",
+                        str(self.certificate_file),
+                        "--ssl-keyfile",
+                        str(self.key_file),
+                    ]
                     if self.edge_tls
                     else []
                 ),
@@ -353,7 +418,8 @@ class Variant:
             command += ["--backpressure", str(self.backpressure)]
 
         if self.edge_tls:
-            command += ["--ssl-certificate", str(CERTIFICATE), "--ssl-keyfile", str(KEY)]
+            command += ["--ssl-certificate", str(self.certificate_file)]
+            command += ["--ssl-keyfile", str(self.key_file)]
 
         environment["PYTHONPATH"] = str(HERE)
         return [*command, self.target], environment
@@ -468,7 +534,10 @@ class Variant:
                     "[[listener]]",
                     f'address = "{listener}"',
                     *(
-                        [f'tls = {{ certificate = "{CERTIFICATE}", key = "{KEY}" }}']
+                        [
+                            f'tls = {{ certificate = "{self.certificate_file}",'
+                            f' key = "{self.key_file}" }}'
+                        ]
                         if self.edge_tls
                         else []
                     ),
@@ -515,16 +584,16 @@ class Variant:
         if self.handoff:
             release.append(f"handoff = '{self.handoff}'")
 
-        # The event streams in processes of their own: a WSGI view hands each
-        # to its worker's loop at once, so one thread a process does.
+        if self.switch_interval:
+            release.append(f"switch_interval = '{self.switch_interval}'")
 
-        if self.streams_group:
+        if self.group:
             release += [
                 "",
-                "[app.pages.release.r1.groups.streams]",
-                "paths = ['/events']",
-                f"processes = {self.streams_group}",
-                "threads = 1",
+                f"[app.pages.release.r1.groups.{self.group.name}]",
+                f"paths = ['{self.group.path}']",
+                f"processes = {self.group.processes}",
+                f"{'threads' if threaded else 'sync_threads'} = {self.group.threads}",
             ]
 
         release += [
@@ -577,6 +646,40 @@ def with_modes(tested: list[Variant]) -> list[Variant]:
             found += [as_mode(variant, "serve"), as_mode(variant, "daemon")]
 
     return found
+
+
+def chosen(tested: list[Variant]) -> list[Variant]:
+    """Those of the servers that --servers names."""
+
+    return [variant for variant in tested if variant.server in OPTIONS["servers"].split(",")]
+
+
+def results_of(logs: Path, scenario: str) -> list[dict[str, Any]]:
+    """Another scenario's results, from this run or else from the one that --earlier names."""
+
+    for place in (logs, Path(OPTIONS["earlier"] or logs)):
+        if (place / f"{scenario}.json").is_file():
+            found: list[dict[str, Any]] = json.loads((place / f"{scenario}.json").read_text())
+            return found
+
+    sys.exit(f"this needs the results of {scenario}: run it first, or name a run with --earlier")
+
+
+@cache
+def version(server: str, python: str) -> str:
+    """The version of a server that an interpreter runs."""
+
+    if server == "muru":
+        command = [str(MURUCTL), "--version"]
+    else:
+        command = [
+            python,
+            "-c",
+            f"from importlib.metadata import version as v; print(v('{server}'))",
+        ]
+
+    said = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    return said.split()[-1]
 
 
 def behind(variant: Variant, front: str) -> Variant:
@@ -643,19 +746,19 @@ http {{
 # TLS 1.2 and 1.3, and a shared cache of sessions to resume without
 # session tickets.
 
-NGINX_TLS = f"""\
-ssl_certificate {CERTIFICATE};
-        ssl_certificate_key {KEY};
+NGINX_TLS = """\
+ssl_certificate {certificate};
+        ssl_certificate_key {key};
         ssl_protocols TLSv1.2 TLSv1.3;
         ssl_session_cache shared:MozSSL:10m;
         ssl_session_timeout 1d;
         ssl_session_tickets off;"""
 
 
-def certificate() -> None:
-    """Make the self-signed certificate the servers and nginx serve, once."""
+def make_certificate(variant: Variant) -> None:
+    """Make the self-signed certificate that the variant or its nginx serves, once."""
 
-    if CERTIFICATE.exists() and KEY.exists():
+    if variant.certificate_file.exists() and variant.key_file.exists():
         return
 
     TLS.mkdir(parents=True, exist_ok=True)
@@ -665,9 +768,7 @@ def certificate() -> None:
             "req",
             "-x509",
             "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
+            *CERTIFICATES[variant.certificate],
             "-nodes",
             "-days",
             "30",
@@ -676,9 +777,9 @@ def certificate() -> None:
             "-addext",
             "subjectAltName=DNS:localhost,IP:127.0.0.1",
             "-keyout",
-            str(KEY),
+            str(variant.key_file),
             "-out",
-            str(CERTIFICATE),
+            str(variant.certificate_file),
         ],
         check=True,
         capture_output=True,
@@ -781,7 +882,7 @@ class Running:
                 raise RuntimeError(f"something already listens on port {port}; stop it first")
 
         if variant.tls:
-            certificate()
+            make_certificate(variant)
 
         if variant.mode == "daemon":
             DAEMON.mkdir()
@@ -805,7 +906,9 @@ class Running:
                     if keepalive
                     else "",
                     ssl=" ssl" if variant.tls else "",
-                    tls=NGINX_TLS if variant.tls else "",
+                    tls=NGINX_TLS.format(certificate=variant.certificate_file, key=variant.key_file)
+                    if variant.tls
+                    else "",
                 )
             )
             self.nginx = self.start(
@@ -1112,6 +1215,7 @@ def cell(
     idle: float = 0.0,
     slow: Slow | None = None,
     random: bool = False,
+    resume: bool = True,
     **axes: Any,
 ) -> dict[str, Any]:
     """Measure one load on a running server, repeated, and say what was seen.
@@ -1121,7 +1225,8 @@ def cell(
     the visits client, and `connections` is not used; with `idle` as well,
     a visit leaves its connection open that many seconds after its last
     request, with `slow` some of the requests ask for another path, and with
-    `random` visits arrive at random moments. What the application said of
+    `random` visits arrive at random moments. With `resume` false no visit
+    resumes the TLS session of an earlier one. What the application said of
     each request a visit sent is summed up under `served` in the run.
     """
 
@@ -1142,7 +1247,9 @@ def cell(
             time.sleep(1)
 
         command = (
-            visits_command(variant, path, rate, seconds, visit, idle, slow, random, index + 1)
+            visits_command(
+                variant, path, rate, seconds, visit, idle, slow, random, index + 1, resume
+            )
             if visit
             else oha_command(variant, path, connections, rate, seconds, reuse)
         )
@@ -1237,6 +1344,7 @@ def cell(
         "variant": variant.key,
         "label": variant.label,
         "server": variant.server,
+        "version": version(variant.server, variant.python),
         "interface": variant.interface,
         "threads": variant.threads,
         "concurrency": variant.concurrency,
@@ -1244,7 +1352,9 @@ def cell(
         "loop": variant.event_loop,
         "front": variant.front,
         "tls": variant.tls,
+        "certificate": variant.certificate if variant.tls else None,
         "reuse": reuse,
+        "resume": resume,
         "visit": visit,
         "idle": idle,
         "path": path,
@@ -1654,44 +1764,61 @@ def pool(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+# gunicorn's --worker-connections, on 8 threads: the same, one more, twice and
+# four times. It keeps as many idle connections open as that is more than the
+# threads, so with the same it closes each after its response.
+
+ACCEPT_LIMITS = (8, 9, 16, 32)
+
+
 def accept(logs: Path) -> list[dict[str, Any]]:
     """The pool loads on gunicorn and uvicorn, as they come and with connections spread.
 
     Their processes share one listening socket, and with a handler that
     waits one process accepts nearly every connection. gunicorn is run
-    again with a limit on the connections a process holds, and uvicorn with
-    a listening socket for each process. The rates are those the pool
-    scenario measured, so its results must be in the same directory.
+    again with limits on the connections a process holds, from the number of
+    its threads to four times that, and uvicorn with a listening socket for
+    each process. Behind nginx, whose connections count toward the limit
+    too, gunicorn is run at three quarters load alone. The rates are those
+    the pool scenario measured.
     """
 
-    measured = json.loads((logs / "pool.json").read_text())
-    capacity = next(c["rps"] for c in measured if c["utilization"] == 1.0)
+    capacity = next(c["rps"] for c in results_of(logs, "pool") if c["utilization"] == 1.0)
     plain = {variant.key: variant for variant in variants(8)}
     gunicorn, uvicorn = plain["gunicorn"], plain["uvicorn"]
-    tested = [gunicorn]
+    limited = {0: gunicorn}
 
-    for limit in (16, 32):
-        tested.append(
-            replace(
-                gunicorn,
-                key=f"gunicorn-wc{limit}",
-                label=f"gunicorn, --worker-connections {limit}",
-                worker_connections=limit,
-            )
+    for limit in ACCEPT_LIMITS:
+        limited[limit] = replace(
+            gunicorn,
+            key=f"gunicorn-wc{limit}",
+            label=f"gunicorn, --worker-connections {limit}",
+            worker_connections=limit,
         )
 
-    tested += [
+    tested = [
+        *limited.values(),
         uvicorn,
         replace(
             uvicorn, key="uvicorn-sockets", label="uvicorn, a socket a process", own_sockets=True
         ),
     ]
+    placed = [(variant, (0.5, 0.75, 0.9)) for variant in tested]
+    placed += [
+        (behind(limited[limit], front), (0.75,))
+        for front in ("nginx-unix-close", "nginx-unix-keepalive")
+        for limit in (0, *ACCEPT_LIMITS[:3])
+    ]
+    asked = {variant.server for variant in chosen(tested)}
     results = []
 
-    for variant in tested:
+    for variant, loads in placed:
+        if variant.server not in asked:
+            continue
+
         with Running(variant, logs) as server:
             for mix, path in POOL_MIXES.items():
-                for utilization in (0.5, 0.75, 0.9):
+                for utilization in loads:
                     rate = capacity * utilization
                     results.append(
                         cell(
@@ -1736,10 +1863,9 @@ def proxy(logs: Path) -> list[dict[str, Any]]:
 def rates_measured(logs: Path) -> dict[tuple[str, str], float]:
     """The capacity the uneven scenario found for each interface and mix."""
 
-    measured = json.loads((logs / "uneven.json").read_text())
     rates: dict[tuple[str, str], float] = {}
 
-    for result in measured:
+    for result in results_of(logs, "uneven"):
         if result["utilization"] == 1.0:
             key = (result["interface"], result["mix"])
             rates[key] = min(result["rps"], rates.get(key, float("inf")))
@@ -1766,6 +1892,13 @@ def proxy_visits(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+# What the tls scenario measures, in parts that can be run by themselves: the
+# peaks with a connection for each request, and the rest, for the servers on
+# their own and behind nginx.
+
+TLS_PARTS = ("alone-new", "alone-rest", "behind-new", "behind-rest")
+
+
 def tls(logs: Path) -> list[dict[str, Any]]:
     """Every server with TLS: terminating it itself, and behind nginx terminating it.
 
@@ -1775,21 +1908,22 @@ def tls(logs: Path) -> list[dict[str, Any]]:
     for each request, which is measured here both ways.
     """
 
-    rates = rates_measured(logs)
+    parts = OPTIONS["tls_parts"].split(",")
     results = []
 
-    for front in ("", "nginx-unix-keepalive"):
+    for where, front in (("alone", ""), ("behind", "nginx-unix-keepalive")):
         measured = []
 
         for variant in deployed(variants(4)):
             placed = behind(variant, front) if front else variant
             secured = replace(placed, key=f"{placed.key}+tls", tls=True)
 
-            # nginx shares the servers' CPUs, and it and they are what limits
-            # the peak behind it, so it keeps the usual division.
+            # A load generator does its own half of every connection and
+            # handshake, so it needs its larger share of the CPUs for these,
+            # with nginx in front or not.
 
-            with nullcontext() if front else peak_cpus():
-                with Running(placed, logs) as server:
+            for arranged in (placed, secured) if f"{where}-new" in parts else ():
+                with peak_cpus(), Running(arranged, logs) as server:
                     measured.append(
                         cell(
                             server,
@@ -1803,26 +1937,52 @@ def tls(logs: Path) -> list[dict[str, Any]]:
                         )
                     )
 
-                with Running(secured, logs) as server:
-                    measured.append(cell(server, "/hello", 64, 0, 10, 3, load="peak"))
-                    measured.append(
-                        cell(
-                            server,
-                            "/hello",
-                            64,
-                            0,
-                            10,
-                            3,
-                            reuse=False,
-                            load="peak, new connections",
-                        )
-                    )
+            if f"{where}-rest" not in parts:
+                continue
+
+            # Over connections kept open nginx, which shares the servers'
+            # CPUs, and they are what limits the peak behind it, so it keeps
+            # the usual division.
+
+            with nullcontext() if front else peak_cpus(), Running(secured, logs) as server:
+                measured.append(cell(server, "/hello", 64, 0, 10, 3, load="peak"))
 
             with Running(secured, logs) as server:
-                measured += visit_loads(server, rates, others=() if front else (1, 6))
+                others = () if front else (1, 6)
+                measured += visit_loads(server, rates_measured(logs), others=others)
 
-        (logs / f"tls-{front or 'none'}.json").write_text(json.dumps(measured, indent=1) + "\n")
+        if measured:
+            (logs / f"tls-{front or 'none'}.json").write_text(json.dumps(measured, indent=1) + "\n")
+
         results += measured
+
+    return results
+
+
+def keys(logs: Path) -> list[dict[str, Any]]:
+    """What a new HTTPS connection costs by the type of the certificate's key.
+
+    One server that terminates TLS itself and one behind nginx are enough,
+    since the handshake is done by the TLS library each was built with and
+    not by what is behind it. Each request comes on a connection of its own,
+    with a full handshake and then with the session of an earlier one
+    resumed. The rate is low, so the cost is of a server with little to do:
+    a request costs less at its peak, and the two are not to be compared.
+    """
+
+    plain = {variant.key: variant for variant in deployed(variants(4))}
+    tested = [plain["muru-wsgi-daemon"], behind(plain["uvicorn"], "nginx-unix-keepalive")]
+    results = []
+
+    for variant in tested:
+        for certificate in CERTIFICATES:
+            secured = replace(variant, key=f"{variant.key}+tls", tls=True, certificate=certificate)
+
+            with Running(secured, logs) as server:
+                for resume in (False, True):
+                    results.append(
+                        cell(server, "/hello", 0, 300, 20, 3, visit=1, resume=resume, load="rate")
+                    )
 
     return results
 
@@ -1876,13 +2036,13 @@ def idle(logs: Path) -> list[dict[str, Any]]:
     """Visits that leave their connections open for 5 seconds after their last request.
 
     At half load that is about 2,000 idle connections at any moment, more
-    than Granian's processes accept unless told to take more.
+    than the processes of Granian 2.8 accept unless told to take more.
     """
 
     rates = rates_measured(logs)
     results = []
 
-    for variant in deployed(variants(4)):
+    for variant in chosen(deployed(variants(4))):
         for held in (0.0, 5.0):
             with Running(variant, logs) as server:
                 result = cell(
@@ -1900,6 +2060,176 @@ def idle(logs: Path) -> list[dict[str, Any]]:
                 results.append(result)
 
     return results
+
+
+class Beside:
+    """One request after another for a path, until another load has been measured beside them."""
+
+    def __init__(self, variant: Variant, path: str) -> None:
+        self.process = subprocess.Popen(
+            oha_command(variant, path, 1, 0, 3600), stdout=subprocess.PIPE, text=True
+        )
+
+    def finish(self) -> dict[str, Any]:
+        """Stop sending them, and say how many there were and how long they took."""
+
+        # oha reports what it has seen when it is interrupted.
+
+        self.process.send_signal(signal.SIGINT)
+        report = json.loads(self.process.communicate()[0])
+        middle = report["latencyPercentilesSuccessful"]["p50"]
+        return {
+            "answered": report["statusCodeDistribution"].get("200", 0),
+            "p50_ms": middle and middle * 1000,
+        }
+
+
+# How the quick requests of slowest arrive, which can be run by themselves:
+# each on a new connection, or over connections kept open.
+
+SLOWEST_PARTS = ("new", "kept")
+
+# How long the slow request that others run beside computes, in ms. At 500 a
+# thread helps and at 50 it may not: the two between them show where it turns.
+
+LENGTHS = (50, 100, 200, 500)
+
+
+def slowest(logs: Path) -> list[dict[str, Any]]:
+    """Quick requests to a worker that always has one slow request to run.
+
+    One worker process, so that no other can take the quick requests. They
+    compute for 1 ms and arrive at random moments, 20 a second, each on a
+    connection of its own. Under ASGI both run on the event loop, both
+    through asyncio.to_thread, or only the slow one does; under WSGI every
+    request has a thread. The other servers are measured beside a request of
+    500 ms, and Muru beside shorter ones too, and with a shorter switch
+    interval beside the shortest and the longest.
+
+    A server that accepts connections in Python pays for that as well, so
+    beside the request of 500 ms every server is measured again with the
+    quick ones over connections kept open, 20 a second evenly spaced.
+    """
+
+    parts = OPTIONS["slowest_parts"].split(",")
+    alone = [replace(variant, processes=1) for variant in chosen(deployed(variants(4)))]
+    tested = [(variant, LENGTHS if variant.server == "muru" else LENGTHS[-1:]) for variant in alone]
+    tested += [
+        (
+            replace(
+                variant,
+                key=f"{variant.key}-1ms",
+                label=f"{variant.label}, switch interval 1 ms",
+                switch_interval="1ms",
+            ),
+            (LENGTHS[0], LENGTHS[-1]),
+        )
+        for variant in alone
+        if variant.server == "muru"
+    ]
+    results = []
+
+    for variant, lengths in tested:
+        ways = [("/cpu", "/cpu"), ("/thread", "/thread"), ("/cpu", "/thread")]
+        ways = ways if variant.interface == "asgi" else ways[:1]
+        kept = not variant.switch_interval
+
+        for length, (quick, slow), part in itertools.product(lengths, ways, parts):
+            if part == "kept" and (length != LENGTHS[-1] or not kept):
+                continue
+
+            path = f"{slow}?ms={length}"
+            arriving: dict[str, Any] = {"visit": 1, "random": True} if part == "new" else {}
+
+            # A start for each, as what one leaves waiting would be in the
+            # way of the next.
+
+            with Running(variant, logs) as server:
+                beside = Beside(variant, path)
+                time.sleep(2)
+                measured = cell(
+                    server,
+                    f"{quick}?ms=1",
+                    0 if part == "new" else 32,
+                    20,
+                    30,
+                    3,
+                    beside=path,
+                    slow_ms=length,
+                    switch_interval=variant.switch_interval,
+                    **arriving,
+                )
+                measured["slow_requests"] = beside.finish()
+                results.append(measured)
+
+    return results
+
+
+def groups(logs: Path) -> list[dict[str, Any]]:
+    """Requests that compute, the slow ones in the same workers and in a worker group of their own.
+
+    The mixture is that of sharing, at three quarters of what the ASGI
+    servers serve of it, and the slow requests have a path of their own. Muru
+    has 4 workers either way: all of them for every request, or 2 for the
+    slow requests and 2 for the rest. Each is started three times.
+
+    The arrangements without a group are measured again with a tenth as many
+    slow requests, each ten times as long. The workers have the same work to
+    do either way, so the two tell the length of the slow requests from how
+    much of the work is theirs.
+    """
+
+    rate = rates_measured(logs)["asgi", "uneven"] * 0.75
+    plain = {variant.interface: variant for variant in deployed(variants(4))[::3]}
+    short, long = (51, 0.02), (501, 0.002)
+    ways = [
+        ("asgi", "/cpu", "/slow/cpu", short, False),
+        ("asgi", "/thread", "/slow/thread", short, False),
+        ("asgi", "/cpu", "/slow/thread", short, False),
+        ("asgi", "/cpu", "/slow/cpu", short, True),
+        ("wsgi", "/cpu", "/slow/cpu", short, False),
+        ("wsgi", "/cpu", "/slow/cpu", short, True),
+        ("asgi", "/cpu", "/slow/cpu", long, False),
+        ("asgi", "/thread", "/slow/thread", long, False),
+        ("asgi", "/cpu", "/slow/thread", long, False),
+    ]
+    starts: list[list[dict[str, Any]]] = [[] for _ in ways]
+
+    # The starts go round the arrangements in turn, so that a slow spell
+    # falls on them all.
+
+    for _ in range(1 if OPTIONS["quick"] else 3):
+        for found, (interface, quick, slow, (length, share), grouped) in zip(
+            starts, ways, strict=True
+        ):
+            variant = plain[interface]
+
+            if grouped:
+                variant = replace(
+                    variant,
+                    key=f"{variant.key}-group",
+                    label=f"{variant.label}, slow path in a worker group",
+                    processes=2,
+                    group=Group("slow", "/slow", 2, variant.threads),
+                )
+
+            with Running(variant, logs) as server:
+                found.append(
+                    cell(
+                        server,
+                        f"{quick}?ms=1",
+                        0,
+                        rate,
+                        30,
+                        1,
+                        visit=VISIT,
+                        slow=Slow(f"{slow}?ms={length}", share),
+                        random=True,
+                        utilization=0.75,
+                    )
+                )
+
+    return [across_starts(found) for found in starts]
 
 
 # The variant of each load measured, in order, which names the files their
@@ -1936,7 +2266,8 @@ def served_by(variant: Variant, name: str) -> dict[str, Any] | None:
     # An event loop is never full: it takes every request it is sent.
 
     room = variant.threads if variant.interface == "wsgi" else sys.maxsize
-    return records.summarize(requests, variant.processes, room)
+    grouped = variant.group.processes if variant.group and variant.group != STREAMS else 0
+    return records.summarize(requests, variant.processes + grouped, room)
 
 
 HELD = HERE / "held" / "target" / "release" / "held"
@@ -1953,6 +2284,7 @@ def visits_command(
     slow: Slow | None = None,
     random: bool = False,
     seed: int = 1,
+    resume: bool = True,
 ) -> list[str]:
     """The visits client's command line: visits of `visit` requests at `rate` a second.
 
@@ -1976,6 +2308,9 @@ def visits_command(
 
     if variant.tls:
         command.append("--tls")
+
+    if not resume:
+        command.append("--no-resume")
 
     return pinned(OPTIONS["load_cpus"], command)
 
@@ -2005,6 +2340,7 @@ def visits_run(report: dict[str, Any]) -> dict[str, Any]:
         "errors": report["errors"],
         "visits": report["visits"],
         "resumed": report["resumed"],
+        "reconnected": report["reconnected"],
         "first": report["first"],
         "rest": report["rest"],
         "connect": report["connect"],
@@ -2106,6 +2442,12 @@ def footprint(server: Running) -> dict[str, dict[str, float]]:
         entry["fds"] += descriptors
 
     return roles
+
+
+# The event streams in a process of their own: a WSGI view hands each to its
+# worker's loop at once, so one thread does.
+
+STREAMS = Group("streams", "/events", 1, 1)
 
 
 def handoff_variants() -> list[Variant]:
@@ -2260,7 +2602,10 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
 
     tested = handoff_variants()
 
-    if {"load", "limit"} & set(parts):
+    if {"load", "limit"} & set(parts) and "muru" not in OPTIONS["servers"].split(","):
+        limits = results_of(logs, "mixed-limit")
+        capacity = limits[0]["rate"] / limits[0]["utilization"]
+    elif {"load", "limit"} & set(parts):
         with Running(tested[0], logs) as server:
             found = cell(server, MIXES["uneven"], 32, 0, 10, 2, part="capacity", utilization=1.0)
             capacity = found["rps"]
@@ -2271,6 +2616,9 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
 
         # The streams in a worker group of their own, beside the four the
         # CPU views keep; Granian's backpressure raised past the streams.
+        # From 3.0 it limits the requests that wait for Python and not the
+        # connections, so it is to be taken out when this is measured with
+        # that version.
 
         arranged = [
             replace(tested[3], backpressure=1024) if variant.server == "granian" else variant
@@ -2281,11 +2629,11 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
                 tested[0],
                 key="muru-wsgi-handoff-group",
                 label="Muru WSGI, streams handed to ASGI in a worker group",
-                streams_group=1,
+                group=STREAMS,
             )
         )
 
-        for variant in arranged:
+        for variant in chosen(arranged):
             for held in (0, 2000):
                 loads = [0.0, 0.5, 0.75, 0.9] if held else [0.5, 0.75, 0.9]
 
@@ -2307,21 +2655,22 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
     if "limit" in parts:
         measured = []
 
-        # Muru's concurrency at Granian's default backpressure, 256 requests
-        # a process, with streams below, near and past the 1,024 places;
-        # then at 8 a worker, as a pool of 8 threads would suggest.
+        # Muru's concurrency at 256 requests a process, which is how many
+        # connections Granian 2.8 takes by default, with streams below, near
+        # and past the 1,024 places; then at 8 a worker, as a pool of 8
+        # threads would suggest.
 
         limited = [
             replace(variant, concurrency=256) if variant.server == "muru" else variant
             for variant in tested
         ]
 
-        for variant in limited:
+        for variant in chosen(limited):
             for held in (500, 950, 1200):
                 with Running(variant, logs) as server:
                     measured += streams_beside(server, held, [0.5], capacity, 2)
 
-        for variant in tested[:3]:
+        for variant in chosen(tested[:3]):
             with Running(replace(variant, key=f"{variant.key}-c8", concurrency=8), logs) as server:
                 measured += streams_beside(server, 200, [0.5], capacity, 2)
 
@@ -2432,8 +2781,11 @@ SCENARIOS = {
     "proxy": proxy,
     "proxy-visits": proxy_visits,
     "tls": tls,
+    "keys": keys,
     "sites": sites,
     "idle": idle,
+    "slowest": slowest,
+    "groups": groups,
     "mixed": mixed,
 }
 
@@ -2491,6 +2843,13 @@ def machine() -> dict[str, Any]:
     }
 
 
+def command_line(variant: Variant) -> str:
+    """The command that starts a server, without where this machine keeps its files."""
+
+    said = " ".join(variant.command()[0])
+    return said.replace(f"{ROOT}/", "").replace(f"{Path.home()}/", "~/")
+
+
 def check_muructl() -> None:
     """Stop when there is no muructl to measure."""
 
@@ -2546,10 +2905,7 @@ def manifest() -> dict[str, Any]:
         "peak_load_cpus": OPTIONS["peak_load_cpus"] or OPTIONS["load_cpus"],
         "proxy_muru": OPTIONS["proxy_muru"],
         "iterations_per_ms": calibrate(),
-        "commands": {
-            variant.key: " ".join(variant.command()[0]).replace(str(ROOT) + "/", "")
-            for variant in tested
-        },
+        "commands": {variant.key: command_line(variant) for variant in tested},
     }
 
 
@@ -2588,9 +2944,29 @@ def main() -> int:
         help="the parts of mixed to run: load, limit, concurrency, capacity",
     )
     parser.add_argument(
+        "--tls-parts",
+        default=OPTIONS["tls_parts"],
+        help=f"the parts of tls to run: {', '.join(TLS_PARTS)}",
+    )
+    parser.add_argument(
+        "--slowest-parts",
+        default=OPTIONS["slowest_parts"],
+        help="how the quick requests of slowest arrive: new connections, kept ones, or both",
+    )
+    parser.add_argument(
         "--records",
         default="",
         help="a directory to keep a record of every request sent as a visit in",
+    )
+    parser.add_argument(
+        "--servers",
+        default=OPTIONS["servers"],
+        help="the servers that accept, idle, mixed, slowest, groups, overload and burst measure",
+    )
+    parser.add_argument(
+        "--earlier",
+        default="",
+        help="the directory of an earlier run, for the rates that a scenario takes from another",
     )
     parser.add_argument("--out", type=Path, help="the directory to write results to")
     args = parser.parse_args()
@@ -2600,6 +2976,8 @@ def main() -> int:
     OPTIONS["quick"] = "yes" if args.quick else ""
     OPTIONS["proxy_muru"], OPTIONS["fronts"] = args.proxy_muru, args.fronts
     OPTIONS["mixed_parts"], OPTIONS["records"] = args.mixed_parts, args.records
+    OPTIONS["tls_parts"], OPTIONS["slowest_parts"] = args.tls_parts, args.slowest_parts
+    OPTIONS["servers"], OPTIONS["earlier"] = args.servers, args.earlier
 
     # Servers holding thousands of connections need more descriptors than
     # a login shell's 1024; the packaged systemd units give the daemon
@@ -2610,9 +2988,13 @@ def main() -> int:
 
     unknown = [name for name in args.scenarios if name not in SCENARIOS]
     unknown += [front for front in args.fronts.split(",") if front not in FRONTS]
+    unknown += [part for part in args.tls_parts.split(",") if part not in TLS_PARTS]
+    unknown += [part for part in args.slowest_parts.split(",") if part not in SLOWEST_PARTS]
+    servers = {variant.server for variant in variants(4)}
+    unknown += [name for name in args.servers.split(",") if name not in servers]
 
     if unknown:
-        parser.error(f"unknown scenario or front: {', '.join(unknown)}")
+        parser.error(f"unknown scenario, front, part or server: {', '.join(unknown)}")
 
     if not Path("/proc/self/stat").exists():
         print("these measurements run on Linux: see the module's docstring", file=sys.stderr)

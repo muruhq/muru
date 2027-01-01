@@ -62,7 +62,7 @@ request that has waited too long is answered or left to hang, whether
 the server runs requests for clients that have left, and whether it
 recovers as soon as the load falls. [Overload](overload.md) measures all of
 that on four servers: with half as many requests again as they could serve,
-three of them answered nobody for 16 to 29 seconds.
+gunicorn, uvicorn and Granian under ASGI answered nobody for 16 to 29 seconds.
 
 Muru answers a request 503 when it has waited for its [queue
 timeout](../howto/timeouts.md), and at once when it would not be reached in
@@ -227,8 +227,10 @@ on how warm the computer was.
 The servers, and nginx where it was in front of them, were kept to 6 of the
 cores and the load generators to the other 2, so the load generators took
 no CPU from the servers. The fastest servers can answer more small
-responses than a load generator on 2 cores can ask for. So where the most
-requests a second of the 14 byte response was measured with no proxy, the
+responses than a load generator on 2 cores can ask for, and each new
+connection costs the load generator about as much as it does a server. So
+where the most requests a second of the 14 byte response was measured with no
+proxy, or with a new connection for each request and nginx in front, the
 servers had 5 cores and the load generator 3. In [The same workers with
 more cores](throughput.md#the-same-workers-with-more-cores) the servers had
 3 to 6 and the load generator 3, or 2 beside a server with 6. In [As each
@@ -239,7 +241,16 @@ runs of 5 to 20 seconds.
 
 The servers ran on CPython 3.15.3 with the GIL: Muru 0.1.0a50, gunicorn
 27.0.1, uvicorn 0.56.0 with httptools 0.9.0, and Granian 2.8.10, with uvloop
-0.24.0 under every ASGI server. nginx 1.28.3 was in front of them only where a
+0.24.0 under every ASGI server.
+
+Granian 3.0.0 changed what it does when many connections are open and when
+more requests arrive than it can serve, so what depends on that was measured
+with 3.0.0 instead: all of [Overload](overload.md), [Connections left
+idle](load-balancing.md#connections-left-idle), and [When the places run
+out](wsgi-and-asgi.md#when-the-places-run-out). The tables there name the
+version. Every other figure for Granian is of 2.8.10.
+
+nginx 1.28.3 was in front of them only where a
 page says so. Muru ran under the daemon, `muructl daemon run` with the
 application applied, with its access log and compression off, and the other
 servers logged nothing for a request. Its `muructl` was built as the published

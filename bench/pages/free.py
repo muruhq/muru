@@ -388,7 +388,7 @@ def streams(logs: Path) -> Cells:
             arranged[0],
             key="muru-wsgi-handoff-group",
             label="Muru WSGI, streams handed to ASGI in a worker group",
-            streams_group=1,
+            group=run.STREAMS,
         )
     )
     capacity = uneven_capacity(on("gil", arranged[0]), logs)

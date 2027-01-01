@@ -39,6 +39,14 @@ repos:
         language: system
         types: [text]
 
+      - id: performance-charts
+        stages: [pre-commit]
+        name: the performance pages' charts are drawn from the results kept
+        entry: uv run python scripts/check-performance-charts.py
+        language: system
+        files: ^(bench/pages/|docs/images/performance/|docs/_static/scaling-model/)
+        pass_filenames: false
+
       - id: commit-message
         name: commit message has no agent attribution
         entry: sh scripts/check-commit-message.sh

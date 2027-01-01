@@ -596,8 +596,9 @@ ms without it.
 
 ## Granian on a free-threaded build
 
-Granian also publishes builds for free-threaded Python, and calls its
-support for it beta. It works differently there. With the GIL, Granian's
+Granian also publishes builds for free-threaded Python. It called its
+support for it beta in version 2.8.10, which was measured here, and calls it
+stable from 3.0. It works differently there. With the GIL, Granian's
 `--workers` are processes. On a free-threaded build they are threads of
 one process, so an application always runs in a single process however
 many workers are asked for. Muru's `processes` and `threads` mean the
@@ -651,9 +652,12 @@ the servers and the machine, and not the application:
 | --- | --- | --- |
 | Muru WSGI, 4 processes of 4 threads | 51,000 | 53,300 |
 | Muru WSGI, 1 process of 16 threads | 44,700 | 63,300 |
-| Granian WSGI | 171,700 | 180,000 |
+| Granian WSGI | 171,700* | 180,000* |
 | Muru ASGI | 66,100 | 62,100 |
-| Granian ASGI | 159,300 | 127,100 |
+| Granian ASGI | 159,300* | 127,100 |
+
+\* The load generator held this back, so the server could have answered
+more. It had 2 cores, and used at least 95% of them.
 
 - **Muru's figures here say how many cores there were.** It used 5 or more
   of the 6 in nearly every case. [Adding
@@ -662,8 +666,9 @@ the servers and the machine, and not the application:
   matters](throughput.md#when-that-cost-matters) says when it does.
 
 - **The ASGI peaks were lower on the free-threaded build,** Muru's by 6% and
-  Granian's by a fifth. On Muru a request cost its worker 14% more CPU, most
-  of it on the event loop, whose Python is a little slower without the GIL.
+  Granian's by at least a fifth. On Muru a request cost its worker 14% more
+  CPU, most of it on the event loop, whose Python is a little slower without
+  the GIL.
 
 - **One Muru process of 16 threads answered 1.4 times as many without the
   GIL.** Its threads no longer took turns, so it used 5.2 cores where it had

@@ -3,6 +3,10 @@
     /hello                          a 14 byte response
     /cpu?ms=1                       1 ms of Python, then 1 KiB
     /cpu?ms=1&slow=0.02&slowms=50   2 requests in 100 burn 50 ms more
+    /thread?ms=1                    the same as /cpu, which the ASGI application runs
+                                    through asyncio.to_thread and not on its loop
+    /slow/cpu?ms=51                 the same as /cpu, and /slow/thread as /thread: a
+                                    worker group can take the paths under /slow
     /block?ms=20                    blocks for 20 ms, as a view waiting on a database does
     /block?mix=uneven               98 in 100 block for 10 ms, 2 in 100 for 500 ms
     /wait?ms=30&cpu=3               30 ms, of which 3 ms of Python: half of it before
@@ -170,7 +174,7 @@ def work(path: str, query: str) -> bytes:
 
     params = {key: values[0] for key, values in parse_qs(query).items()}
 
-    if path == "/cpu":
+    if path in ("/cpu", "/thread"):
         ms = float(params.get("ms", "0"))
 
         if "slow" in params and _chance(float(params["slow"])):
@@ -216,6 +220,7 @@ def wsgi(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterabl
         return [HELLO]
 
     trace = Trace()
+    path = path.removeprefix("/slow")
     ran("b", query)
     body = traced(path, query, trace)
     ran("e", query)
@@ -253,6 +258,7 @@ async def asgi(scope: dict[str, Any], receive: Receive, send: Send) -> None:
         body = HELLO
     else:
         trace = Trace()
+        path = path.removeprefix("/slow")
         ran("b", query)
 
         if path == "/wait":
@@ -262,7 +268,7 @@ async def asgi(scope: dict[str, Any], receive: Receive, send: Send) -> None:
             await asyncio.sleep(trace.waited / 1e9)
             trace.compute(asked["cpu"] / 2)
             body = BODY
-        elif path == "/block":
+        elif path in ("/block", "/thread"):
             body = await asyncio.to_thread(traced, path, query, trace)
         else:
             body = traced(path, query, trace)

@@ -56,6 +56,12 @@ BURSTS = (500, 1000, 1500, 2000, 4000)
 Request = tuple[float, float, str]
 
 
+def capacities(logs: Path) -> dict[str, float]:
+    """What the first server of each interface answers at most, from an earlier run."""
+
+    return {c["interface"]: c["capacity"] for c in run.results_of(logs, "overload")}
+
+
 def tested() -> list[Variant]:
     """The six servers as they come, then those with a setting for overload."""
 
@@ -299,7 +305,13 @@ def overload(logs: Path) -> Cells:
     capacity: dict[str, float] = {}
     peaks: dict[str, float] = {}
 
-    for variant in servers[:6]:
+    # Every server of an interface is sent what Muru answers at most, so a
+    # run without Muru takes that from an earlier one.
+
+    if "muru" not in OPTIONS["servers"].split(","):
+        capacity = capacities(logs)
+
+    for variant in run.chosen(servers[:6]):
         with Running(variant, logs) as server:
             found = cell(server, PATH, 32, 0, 10, 2, part="capacity", utilization=1.0)
             peaks[variant.key] = found["rps"]
@@ -312,7 +324,7 @@ def overload(logs: Path) -> Cells:
     # them all.
 
     for repeat in range(1 if OPTIONS["quick"] else 3):
-        for variant in servers:
+        for variant in run.chosen(servers):
             for clients, patience in PATIENCE.items():
                 rate = capacity[variant.interface]
 
@@ -326,13 +338,14 @@ def overload(logs: Path) -> Cells:
                         "variant": variant.key,
                         "label": variant.label,
                         "server": variant.server,
+                        "version": run.version(variant.server, variant.python),
                         "interface": variant.interface,
                         "clients": clients,
                         "patience": patience,
                         "path": PATH,
                         "capacity": rate,
                         "own_peak": peaks.get(variant.key),
-                        "command": " ".join(variant.command()[0]),
+                        "command": run.command_line(variant),
                         "runs": [],
                     }
                     results.append(cells[key])
@@ -367,7 +380,7 @@ def burst(logs: Path) -> Cells:
     os.environ.pop("PAGES_RAN", None)
     results: Cells = []
 
-    for variant in servers:
+    for variant in run.chosen(servers):
         with Running(variant, logs):
             for path in ("/hello", "/cpu?ms=1", PATH):
                 for count in BURSTS:
@@ -390,6 +403,8 @@ def burst(logs: Path) -> Cells:
                         {
                             "variant": variant.key,
                             "label": variant.label,
+                            "server": variant.server,
+                            "version": run.version(variant.server, variant.python),
                             "path": path,
                             "count": count,
                             "served": statistics.median(r["outcomes"].get("200", 0) for r in runs),
