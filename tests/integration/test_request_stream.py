@@ -262,7 +262,13 @@ def test_what_is_kept_is_streamed_beside_a_sample_of_the_rest() -> None:
         wait_for(lambda: "/item/190/hidden" in kept(sampled))
         assert kept(sampled) == [f"/item/{number}/hidden" for number in range(0, 200, 10)]
         assert len(sampled.lines) < 150, sampled.lines
-        assert 1 <= len(kept(limited)) <= 20
+
+        # Each stream sends its batches at moments of its own. How many of
+        # the twenty this one has is for its limit to say, so the first is
+        # all that can be waited for.
+
+        wait_for(lambda: bool(kept(limited)))
+        assert len(kept(limited)) <= 20
 
         wait_for(lambda: any(" /item/190/hidden " in line for line in lines.lines))
         shown = [line for line in lines.lines if " /item/" in line]
