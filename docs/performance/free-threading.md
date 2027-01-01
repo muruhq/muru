@@ -651,9 +651,12 @@ the servers and the machine, and not the application:
 | --- | --- | --- |
 | Muru WSGI, 4 processes of 4 threads | 51,000 | 53,300 |
 | Muru WSGI, 1 process of 16 threads | 44,700 | 63,300 |
-| Granian WSGI | 171,700 | 180,000 |
+| Granian WSGI | 171,700* | 180,000* |
 | Muru ASGI | 66,100 | 62,100 |
-| Granian ASGI | 159,300 | 127,100 |
+| Granian ASGI | 159,300* | 127,100 |
+
+\* The load generator held this back, so the server could have answered
+more. It had 2 cores, and used at least 95% of them.
 
 - **Muru's figures here say how many cores there were.** It used 5 or more
   of the 6 in nearly every case. [Adding
@@ -662,7 +665,7 @@ the servers and the machine, and not the application:
   matters](throughput.md#when-that-cost-matters) says when it does.
 
 - **The ASGI peaks were lower on the free-threaded build,** Muru's by 6% and
-  Granian's by a fifth. On Muru a request cost its worker 14% more CPU, most
+  Granian's by at least a fifth. On Muru a request cost its worker 14% more CPU, most
   of it on the event loop, whose Python is a little slower without the GIL.
 
 - **One Muru process of 16 threads answered 1.4 times as many without the

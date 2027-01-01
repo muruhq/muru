@@ -227,8 +227,10 @@ on how warm the computer was.
 The servers, and nginx where it was in front of them, were kept to 6 of the
 cores and the load generators to the other 2, so the load generators took
 no CPU from the servers. The fastest servers can answer more small
-responses than a load generator on 2 cores can ask for. So where the most
-requests a second of the 14 byte response was measured with no proxy, the
+responses than a load generator on 2 cores can ask for, and each new
+connection costs the load generator about as much as it does a server. So
+where the most requests a second of the 14 byte response was measured with no
+proxy, or with a new connection for each request and nginx in front, the
 servers had 5 cores and the load generator 3. In [The same workers with
 more cores](throughput.md#the-same-workers-with-more-cores) the servers had
 3 to 6 and the load generator 3, or 2 beside a server with 6. In [As each

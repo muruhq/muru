@@ -158,15 +158,15 @@ request, nginx's included:
 | --- | --- | --- | --- | --- | --- | --- |
 | No proxy, no TLS | 0.15 ms | 0.36 ms | 0.09 ms | 0.13 ms | 0.14 ms | 0.09 ms |
 | No proxy, TLS | 0.36 ms | 1.31 ms | 0.27 ms | 0.38 ms | 0.67 ms | 0.27 ms |
-| Behind nginx, no TLS | 0.18 ms | 0.31 ms | 0.15 ms | 0.18 ms | 0.12 ms | 0.15 ms |
-| Behind nginx, TLS | 0.65 ms | 0.79 ms | 0.60 ms | 0.67 ms | 0.58 ms | 0.61 ms |
+| Behind nginx, no TLS | 0.17 ms | 0.24 ms | 0.12 ms | 0.15 ms | 0.11 ms | 0.12 ms |
+| Behind nginx, TLS | 0.65 ms | 0.78 ms | 0.55 ms | 0.66 ms | 0.57 ms | 0.59 ms |
 
 - **A handshake cost Granian 0.18 ms of CPU, Muru 0.21 to 0.25 ms, uvicorn
   0.53 ms and gunicorn 0.95 ms.** gunicorn sets up TLS afresh for each
   connection, loading the certificate and key again, and the others set it up
   once.
 
-- **Behind nginx a handshake cost 0.45 to 0.50 ms whatever the server,**
+- **Behind nginx a handshake cost 0.44 to 0.54 ms whatever the server,**
   because nginx does the work.
 
 **The peak in a deployed setup is nothing like the headline one.** Most
@@ -185,34 +185,38 @@ row down, every request came on a new connection:
 | --- | --- | --- | --- | --- | --- | --- |
 | No proxy, no TLS, connections kept open | 45,600 | 17,700 | 194,900 | 58,600 | 108,100 | 147,100 |
 | No proxy, no TLS, new connections | 31,300 | 12,300 | 44,700* | 35,300 | 23,600 | 44,400* |
-| Behind nginx, no TLS, new connections | 28,800 | 18,400 | 29,200* | 28,600 | 29,700* | 29,100* |
-| No proxy, TLS at the server, new connections | 13,600 | 3,700 | 14,000* | 12,700 | 5,900 | 13,600 |
-| Behind nginx, TLS at nginx, new connections | 8,100 | 7,500 | 8,200* | 8,000 | 8,300* | 8,200* |
+| Behind nginx, no TLS, new connections | 27,800 | 20,700 | 41,800* | 31,400 | 43,000* | 39,000 |
+| No proxy, TLS at the server, new connections | 13,600 | 3,700 | 14,000* | 12,700 | 5,900 | 13,600* |
+| Behind nginx, TLS at nginx, new connections | 7,700 | 6,400 | 9,000 | 7,400 | 8,800 | 8,400 |
 
-\* The load generator held these back. It used nearly all of its CPUs,
-since it does its half of every connection and handshake, while the
-server had one or more of its own to spare. The server could have answered
-more. The load generator had 3 cores for the rows with no proxy and 2 for
-those behind nginx.
+\* The load generator held these back, since it does its half of every
+connection and handshake. It used at least 95% of its CPUs, or at least 85%
+while the server had a whole core to spare, so the server could have answered
+more. In every row the server, with nginx where there is one, had 5 cores and
+the load generator 3.
 
 - **The last row is the one to expect of a server behind a proxy,** with the
-  proxy doing the TLS. All six figures are between 7,500 and 8,300. In the
-  first row Granian WSGI answered over four times what Muru WSGI did.
+  proxy doing the TLS. The highest of the six is 1.4 times the lowest. In the
+  first row it is eleven times.
 
-- **Those six are close because they mostly measure nginx.** It used 4.0 to
-  4.3 of the 6 cores it shared with the server, most of that on handshakes,
-  which cost it about the same whatever is behind it. The load generator was
-  at its limit too, for every server but gunicorn.
+- **They are closer because much of what they measure is nginx.** It used 3.4
+  to 4.6 of the 5 cores it shared with the server, most of that on handshakes,
+  which cost it about the same whatever is behind it.
+
+- **Behind nginx, Granian and uvicorn answered more than Muru.** They answered
+  8,400 to 9,000 requests a second and Muru 7,400 to 7,700, as each request
+  costs them less CPU. Muru's edge takes every request from nginx and hands it
+  to a worker, which is a second step that they do not have.
 
 - **Muru does not need the proxy, so the row above is the one to expect of
   it.** Its edge does the TLS itself, and it then answered 13,600 requests a
-  second under WSGI and 12,700 under ASGI. Behind nginx every server, Muru
-  included, answered about 8,000.
+  second under WSGI and 12,700 under ASGI, on the same 5 cores. That is more
+  than any of the servers answered behind nginx.
 
 - **Granian can do its own TLS too.** It answered a little more than Muru that
-  way. The load generator was at or close to its limit for both of its
-  figures, and its server was not, so its lead is larger than they show. It
-  used 0.27 ms of CPU for each request where Muru used 0.36 and 0.38 ms.
+  way. The load generator held back both of its figures, so its lead is larger
+  than they show. It used 0.27 ms of CPU for each request where Muru used 0.36
+  and 0.38 ms.
 
 - **Even the last two rows have a handler that does nothing.** One that
   takes a few milliseconds limits every server to far fewer requests
@@ -287,8 +291,9 @@ on, and with clients that open new connections, as yours do.
 The tables above put every server through the same arrangements. This one
 gives each its own: Muru and Granian do TLS themselves, and gunicorn and
 uvicorn have nginx in front of them, on a Unix socket, to do it. The server
-and nginx shared 5 cores, and the load generator had 3. The rows behind nginx
-above had 6 and 2, so these are a little lower:
+and nginx shared 5 cores, and the load generator had 3. The peaks behind nginx
+over connections kept open, further up, had 6 and 2, so do not set those
+beside these:
 
 ```{image} ../images/performance/sites-peak.svg
 :alt: Peak requests a second over HTTPS for Muru and Granian on their own and for gunicorn and uvicorn behind nginx, with 1 and 4 workers, for a 14 byte response over connections kept open and over new ones, and for a handler that computes for 5 ms
@@ -425,9 +430,9 @@ is deployed behind a proxy. The proxy's cost for each request lowers
 the peak of the fastest servers most, and how the proxy reaches the
 server changes how a slow request holds up the others, for better or
 worse. Handshakes then cost more than the server itself does: [with a new
-TLS connection for each request](#what-tls-adds), every server behind nginx
-answered about as many requests as any other, where in the usual benchmark
-the fastest answered eleven times what the slowest did.
+TLS connection for each request](#what-tls-adds), the fastest server behind
+nginx answered 1.4 times what the slowest did, where in the usual benchmark it
+answered eleven times as much.
 
 Measure a server in the setup it will be deployed in, with the proxy if it
 will have one, with TLS, and with clients that connect as yours do.
