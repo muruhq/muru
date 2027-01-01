@@ -27,6 +27,13 @@ max_requests_per_connection = 1000
 max_concurrent_streams = 256
 ```
 
+An open WebSocket counts toward both limits until it closes, over HTTP/1.1
+as the connection it took over and over HTTP/2 as part of the connection it
+was opened on. Where one address opens more than 256 connections, such as
+the WebSockets of many people behind one office's address, raise
+`max_connections_per_client`, or list the address in `[proxy] trusted` if it
+is a proxy of yours.
+
 How many requests may wait for a worker is a limit of its own,
 [`max_queued_requests`](timeouts.md#how-many-requests-may-wait), 2500 for
 the whole edge by default. It goes in the same `[limits]` table and not in

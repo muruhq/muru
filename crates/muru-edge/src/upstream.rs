@@ -1745,7 +1745,7 @@ async fn relay(
     recording: Option<Recording>,
     ended: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
-    let (client_side, _busy) = upgrade.into_parts();
+    let (client_side, _held) = upgrade.into_parts();
 
     let (client, server) = match (client_side.await, upstream_side.await) {
         (Ok(client), Ok(server)) => (client, server),

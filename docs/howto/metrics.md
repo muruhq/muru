@@ -116,7 +116,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_service_memory_bytes` | gauge | service, instance, measure | what the process group of a service's instance holds, measured every five seconds: `pss` on Linux, `rss` elsewhere |
 | `muru_service_memory_stops_total` | counter | service, reason | instances of a service stopped for their memory since the daemon, the `muructl run` or the `muructl serve` started: `hard_limit`, `soft_limit` or `container_memory` (the memory guard's choice) |
 | `muru_service_start_time_seconds` | gauge | service, instance | when the process of the instance was started, in seconds since the epoch |
-| `muru_connections_open` | gauge | listener | connections open on a listener |
+| `muru_connections_open` | gauge | listener | connections open on a listener, those that became WebSockets included |
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |
 | `muru_connections_closed_idle_total` | counter | listener | connections a listener closed because they had no request in progress for their [keep-alive timeout](connections.md) |
 | `muru_accept_failures_total` | counter | listener, reason | connections a listener could not accept: `resources` (the process or the system was out of open files, socket buffers or memory) or `connection` (the client had gone before it was accepted), see the [connections guide](connections.md#open-files) |

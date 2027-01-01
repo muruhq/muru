@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -723,6 +724,13 @@ def test_an_application_guards_an_upstream_route(site: Fixture) -> None:
 def test_a_websocket_is_relayed_to_an_upstream(site: Fixture) -> None:
     from websockets.sync.client import connect
 
+    def held() -> int:
+        text = site.daemon.muructl("metrics").stdout
+        counts = re.findall(r"^muru_connections_open\{[^}]*\} (\d+)$", text, re.MULTILINE)
+        return sum(map(int, counts))
+
+    before = held()
+
     # The socket is opened by address and the URI names the virtual host,
     # which the Host header then carries.
 
@@ -733,6 +741,7 @@ def test_a_websocket_is_relayed_to_an_upstream(site: Fixture) -> None:
     ) as connection:
         connection.send("hello")
         assert connection.recv(timeout=10) == "echo:hello"
+        assert held() == before + 1, "an open WebSocket holds its connection's place"
 
 
 def test_a_websocket_over_http2_reaches_an_http1_upstream(site: Fixture) -> None:

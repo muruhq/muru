@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame, SizeHint};
 
+use crate::connections::Guard;
 use crate::reading;
 
 /// How long a connection that was told to close may take over it with
@@ -119,6 +120,27 @@ impl Drop for Busy {
         if activity.requests.fetch_sub(1, Ordering::AcqRel) == 1 {
             let since = u64::try_from(activity.epoch.elapsed().as_nanos()).unwrap_or(IN_USE - 1);
             activity.idle_since.store(since, Ordering::Release);
+        }
+    }
+}
+
+/// What a WebSocket takes along from the connection it came on: it keeps
+/// the connection in use, and keeps its place in the counts of its
+/// listener and its client, until the WebSocket has closed. Over HTTP/1.1
+/// hyper is done with the connection as soon as the WebSocket is open.
+#[derive(Clone)]
+pub struct Upgraded {
+    _busy: Busy,
+    _place: Arc<Guard>,
+}
+
+impl Upgraded {
+    /// What goes along with the request `busy` stands for, should it open
+    /// a WebSocket.
+    pub fn new(busy: Busy, place: Arc<Guard>) -> Self {
+        Self {
+            _busy: busy,
+            _place: place,
         }
     }
 }

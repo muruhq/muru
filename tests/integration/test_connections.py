@@ -17,6 +17,7 @@ from pathlib import Path
 from support import http2
 from support import server as support
 from support.daemon import SHOP, start_daemon
+from websockets.sync.client import connect as websocket
 
 
 def connect(port: int) -> socket.socket:
@@ -231,6 +232,41 @@ def test_idle_is_having_no_request_in_progress_over_either_protocol() -> None:
         assert counted(server, "muru_connections_closed_idle_total") >= 2
 
         for sock in (busy.sock, slow):
+            sock.close()
+    finally:
+        server.stop()
+
+
+def test_an_open_websocket_holds_its_connections_place() -> None:
+    """Issue 1536: over HTTP/1.1 too, where the connection is handed over
+    as the WebSocket opens. Over HTTP/2 it keeps its connection in use,
+    past the keep-alive timeout."""
+
+    server = settled(
+        support.start(
+            "plain_asgi:application",
+            workers=1,
+            args=["--max-connections-per-client", "2", "--timeout", "keep_alive=1s"],
+        )
+    )
+
+    try:
+        echoed = http2.echo_over_http2(server.port, "/ws/echo", "hello", "localhost", pause=2.5)
+        assert echoed == (200, "hello")
+
+        url = f"ws://127.0.0.1:{server.port}/ws/echo"
+
+        with websocket(url) as lasting:
+            with websocket(url):
+                assert counted(server, "muru_connections_open") == 2
+                assert closed(connect(server.port)), "the two are the client's share"
+
+            time.sleep(0.3)
+            assert counted(server, "muru_connections_open") == 1
+            sock = connect(server.port)
+            assert b"200 OK" in exchange(sock)
+            lasting.send("still here")
+            assert lasting.recv() == "still here"
             sock.close()
     finally:
         server.stop()

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import socket
+import time
 
 import h2.config
 import h2.connection
@@ -151,9 +152,11 @@ def echo_over_http2(
     message: str,
     authority: str,
     headers: dict[str, str] | None = None,
+    pause: float = 0.0,
 ) -> tuple[int, str]:
     """Open a WebSocket at `path` over cleartext HTTP/2, send `message` and
-    read one text message back.
+    read one text message back. With a `pause` the message is sent that
+    many seconds after the WebSocket has opened.
 
     Returns the status the CONNECT was answered with and the message, which
     is empty when the status is not 200.
@@ -215,6 +218,7 @@ def echo_over_http2(
                     if status != 200:
                         return status, ""
 
+                    time.sleep(pause)
                     connection.send_data(stream, _masked_text(message))
                     sock.sendall(connection.data_to_send())
                 elif isinstance(event, h2.events.DataReceived):

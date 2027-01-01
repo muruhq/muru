@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::Limits;
 use crate::access::WebSocket;
-use crate::activity::Busy;
+use crate::activity::Upgraded;
 use crate::link::{Reader, Return, Writer};
 
 /// A request that asks to become a WebSocket.
@@ -42,17 +42,17 @@ pub(crate) struct Upgrade {
     http2: bool,
     /// Where hyper hands over the connection once the response is sent.
     on_upgrade: OnUpgrade,
-    /// Keeps the client's connection in use for as long as the WebSocket
-    /// is open (section 4.18).
-    busy: Option<Busy>,
+    /// Keeps the client's connection in use, and counted, for as long as
+    /// the WebSocket is open (section 4.18).
+    held: Option<Upgraded>,
 }
 
 impl Upgrade {
     /// Where hyper hands over the client's connection, for a relay of raw
     /// bytes to an upstream (section 4.13), and what keeps the connection
-    /// in use until the relay ends.
-    pub(crate) fn into_parts(self) -> (OnUpgrade, Option<Busy>) {
-        (self.on_upgrade, self.busy)
+    /// in use and counted until the relay ends.
+    pub(crate) fn into_parts(self) -> (OnUpgrade, Option<Upgraded>) {
+        (self.on_upgrade, self.held)
     }
 
     /// Whether the client opened the WebSocket over HTTP/2, by extended
@@ -122,7 +122,7 @@ pub(crate) fn detect(parts: &mut http::request::Parts) -> Option<Upgrade> {
         key: if http2 { None } else { key },
         http2,
         on_upgrade,
-        busy: parts.extensions.remove::<Busy>(),
+        held: parts.extensions.remove::<Upgraded>(),
     })
 }
 
@@ -233,7 +233,7 @@ pub(crate) async fn relay(relay: Relay) {
 
     // hyper hands the connection over once the 101 (or 200) has gone out.
 
-    let (on_upgrade, _busy) = upgrade.into_parts();
+    let (on_upgrade, _held) = upgrade.into_parts();
 
     let upgraded = match on_upgrade.await {
         Ok(upgraded) => upgraded,

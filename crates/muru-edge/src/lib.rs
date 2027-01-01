@@ -2219,10 +2219,13 @@ async fn serve<I>(
     let mark = Arc::clone(activity.mark());
     let io = reading::Marked::new(io, Arc::clone(&mark));
     let mut watch = activity::Watch::new(Arc::clone(&activity), keep_alive, head_timeout);
+    let guard = Arc::new(guard);
+    let place = Arc::clone(&guard);
     let service = service_fn(move |mut request: http::Request<Incoming>| {
         // Section 4.18: the connection is in use from here until the
         // response has been sent, or until the WebSocket that the request
-        // opens has closed, for which it goes along with the request.
+        // opens has closed. That takes the connection's place along too,
+        // since the connection ends here when it becomes a WebSocket.
 
         let busy = activity.begin();
         let http2 = request.version() == http::Version::HTTP_2;
@@ -2232,7 +2235,9 @@ async fn serve<I>(
             .get::<hyper::upgrade::OnUpgrade>()
             .is_some()
         {
-            request.extensions_mut().insert(busy.clone());
+            request
+                .extensions_mut()
+                .insert(activity::Upgraded::new(busy.clone(), Arc::clone(&place)));
         }
 
         // The head has just been parsed. A connection of HTTP/1.x reads

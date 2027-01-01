@@ -551,7 +551,7 @@ level = 'default'                          # fast, default or best
 
 **Idle connections** (issue 156, ADR 0160). The edge times idle connections itself, by one rule for both protocols.
 
-- A connection is active while a request is in progress on it, from the arrival of the request's head until its response body has been sent or dropped, and while a WebSocket is open on it. Event streams, gRPC streams and WebSockets over HTTP/2 need no rule of their own. Anything else is idle, a connection that has sent nothing yet included.
+- A connection is active while a request is in progress on it, from the arrival of the request's head until its response body has been sent or dropped, and while a WebSocket is open on it. Event streams, gRPC streams and WebSockets over HTTP/2 need no rule of their own. A WebSocket over HTTP/1.1 takes its connection's place in the counts along when the connection is handed over to it, and holds it until it closes, whether a worker or an upstream has the other side (issue 1536). Anything else is idle, a connection that has sent nothing yet included.
 
 - An HTTP/1.1 connection is active too while a request head is arriving. The head has header_read_timeout from its first byte, whatever is left of the idle time, and the connection is dropped when that is over.
 
