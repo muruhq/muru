@@ -303,18 +303,22 @@ left its connection open for 5 seconds after its second request, or until
 the server closed it. That kept about 2,100 connections open on Muru under
 WSGI and 2,300 under ASGI:
 
-| p90, 2 in 100 slow, 50% load (lower is better) | Muru WSGI | gunicorn | Granian WSGI | Muru ASGI | uvicorn | Granian ASGI |
+| p90, 2 in 100 slow, 50% load (lower is better) | Muru WSGI | gunicorn | Granian 3.0.0 WSGI | Muru ASGI | uvicorn | Granian 3.0.0 ASGI |
 | --- | --- | --- | --- | --- | --- | --- |
-| Connections closed at once | 1.4 ms | 1.4 ms | 7.3 ms | 1.4 ms | 1.4 ms | 36 ms |
-| Connections left open for 5 seconds | 1.4 ms | 1.5 ms | 10,501 ms | 1.4 ms | 1.4 ms | 13,972 ms |
+| Connections closed at once | 1.4 ms | 1.4 ms | 8.3 ms | 1.4 ms | 1.4 ms | 36 ms |
+| Connections left open for 5 seconds | 1.4 ms | 1.5 ms | 8.3 ms | 1.4 ms | 1.4 ms | 34 ms |
 
-Idle connections cost Muru, gunicorn and uvicorn next to nothing.
-Granian limits how many connections a process holds, idle ones included:
-with 4 processes the limit is 256 each unless `--backpressure` raises it.
-Once its 1,024 places were taken by connections doing nothing, new ones
-waited to be accepted until an idle one closed, over 2,000 of them at a
-time, and requests took seconds. Behind a proxy this does not arise, as
-the proxy holds the idle connections, not the server.
+Idle connections cost every one of these servers next to nothing.
+
+**Granian before 3.0 was different.** It limited how many connections a
+process holds, idle ones included: with 4 processes the limit was 256 each
+unless `--backpressure` raised it. Version 2.8.10 was measured in the same way.
+Once connections doing nothing had taken its 1,024 places, new ones waited to
+be accepted until an idle one closed, over 2,000 of them at a time, and p90
+was 10 seconds under WSGI and 14 under ASGI. From 3.0 the setting limits the
+requests that wait for Python, so an idle connection takes no place. Behind a
+proxy this does not arise with either version, as the proxy holds the idle
+connections, not the server.
 
 If a server limits connections, set the limit for the connections its
 visitors leave open, not only for the requests in progress.
@@ -452,8 +456,9 @@ Each of these can be looked for in your own application, on any server:
   connection for each request with a pool of them, under your own traffic.
 
 - **If Granian is behind nginx,** connect over TCP and keep the connections
-  open. If it is not behind a proxy, raise `--backpressure` for the
-  connections that visitors leave open.
+  open. If it is version 2.8 or earlier and not behind a proxy, raise
+  `--backpressure` for the connections that visitors leave open. Later
+  versions do not need it.
 
 - **Give slow requests workers of their own** where the path says which
   they are. In Muru that is a [worker group](../howto/worker-groups.md), and it
@@ -463,8 +468,9 @@ Each of these can be looked for in your own application, on any server:
 
 The figures on this page are from the same machine, servers and method as
 those of [Benchmarking your own
-application](benchmarking.md#where-the-figures-come-from). Every ASGI
-server ran on uvloop.
+application](benchmarking.md#where-the-figures-come-from). Granian was version
+2.8.10, except in [Connections left idle](#connections-left-idle), where it was
+3.0.0. Every ASGI server ran on uvloop.
 
 The response times are from requests sent as visits, except where a table
 says that connections were kept open. A visit's first request is timed

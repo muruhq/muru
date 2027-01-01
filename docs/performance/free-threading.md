@@ -596,8 +596,9 @@ ms without it.
 
 ## Granian on a free-threaded build
 
-Granian also publishes builds for free-threaded Python, and calls its
-support for it beta. It works differently there. With the GIL, Granian's
+Granian also publishes builds for free-threaded Python. It called its
+support for it beta in version 2.8.10, which was measured here, and calls it
+stable from 3.0. It works differently there. With the GIL, Granian's
 `--workers` are processes. On a free-threaded build they are threads of
 one process, so an application always runs in a single process however
 many workers are asked for. Muru's `processes` and `threads` mean the

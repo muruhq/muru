@@ -150,6 +150,54 @@
    "cells": {
     "keys": 12
    }
+  },
+  {
+   "started": "2027-01-01T09:04:30Z",
+   "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
+   "python": "3.15.3",
+   "muructl": "muructl 0.1.0-alpha.50",
+   "packages": {
+    "muru": "0.1.0a50",
+    "gunicorn": "27.0.1",
+    "uvicorn": "0.56.0",
+    "granian": "3.0.0",
+    "uvloop": "0.24.0",
+    "httptools": "0.9.0"
+   },
+   "oha": "oha 1.16.0",
+   "nginx": "nginx version: nginx/1.28.3 (Ubuntu)",
+   "server_cpus": "0,2,4,6,8,10",
+   "load_cpus": "12-15",
+   "peak_server_cpus": "0,2,4,6,8",
+   "peak_load_cpus": "10-15",
+   "cells": {
+    "idle": 4,
+    "mixed-limit": 3
+   }
+  },
+  {
+   "started": "2027-01-01T09:12:56Z",
+   "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
+   "python": "3.15.3",
+   "muructl": "muructl 0.1.0-alpha.50",
+   "packages": {
+    "muru": "0.1.0a50",
+    "gunicorn": "27.0.1",
+    "uvicorn": "0.56.0",
+    "granian": "3.0.0",
+    "uvloop": "0.24.0",
+    "httptools": "0.9.0"
+   },
+   "oha": "oha 1.16.0",
+   "nginx": "nginx version: nginx/1.28.3 (Ubuntu)",
+   "server_cpus": "0,2,4,6,8,10",
+   "load_cpus": "12-15",
+   "peak_server_cpus": "0,2,4,6,8",
+   "peak_load_cpus": "10-15",
+   "cells": {
+    "burst": 15,
+    "overload": 4
+   }
   }
  ]
 }

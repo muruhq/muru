@@ -873,13 +873,12 @@ What the measurement shows:
   Their p99 was less than 2 ms at any load. The fifth process is also a
   process more than the other arrangements had.
 
-#### When the places run out
+### When the places run out
 
 The runs above gave Muru's ASGI workers enough places for the 2,000
 streams. This measurement shows what happens when they do not. Each
-ASGI worker's `concurrency` was set to 256, the number of requests
-Granian takes on in a process unless told otherwise, so the 4 workers
-had 1,024 places between them.
+ASGI worker's `concurrency` was set to 256, so the 4 workers had 1,024
+places between them. Granian, version 3.0.0 here, ran with its defaults.
 
 The views were sent at half load, 945 a second, as visits, while 500, 950 and
 then 1,200 streams were held open. 500 and 950 streams fit in 1,024 places,
@@ -892,7 +891,7 @@ The first table gives what happened to the streams:
 | Muru WSGI, streams handed to ASGI | all open | all open | all open |
 | Muru ASGI, CPU through `to_thread` | all open | all open | 1,024 open; 176 answered 503 |
 | Muru ASGI, CPU handed to WSGI | all open | all open | 1,024 open; 176 answered 503 |
-| Granian ASGI, CPU through `to_thread` | all open | all open | 1,024 open; 176 waiting to be accepted |
+| Granian 3.0.0 ASGI, CPU through `to_thread` | all open | all open | all open |
 
 The second gives what happened to the views sent beside them:
 
@@ -901,7 +900,7 @@ The second gives what happened to the views sent beside them:
 | Muru WSGI, streams handed to ASGI | served | served | served |
 | Muru ASGI, CPU through `to_thread` | served | served | every view answered 503 |
 | Muru ASGI, CPU handed to WSGI | served | served | every view answered 503 |
-| Granian ASGI, CPU through `to_thread` | served | served | none answered until the streams ended |
+| Granian 3.0.0 ASGI, CPU through `to_thread` | served | served | served |
 
 The same happens at a lower `concurrency` with fewer streams. A pool of
 8 threads suggests a `concurrency` of 8, which gives the 4 workers 32
@@ -927,15 +926,20 @@ What the measurement shows:
   says, so the streams past `concurrency` neither failed nor held up
   the views.
 
-- **Granian counts connections, and Muru counts requests.** A Granian
-  process holding 256 connections stops accepting more, and the
-  connections past that wait in the kernel's queue on the listening
-  socket. They are connected, so the client sends its request, but no
-  process reads it until a connection the process holds closes. With 1,200
-  streams, 176 of the streams and every view waited there, and nothing
+- **Granian 3.0 does not count an open stream, and Muru ASGI does.**
+  Granian's limit, `--backpressure`, is on the requests that wait for Python,
+  so a stream that has begun takes no place, and it held every stream and
+  served every view with nothing set. A Muru ASGI application needs a
+  `concurrency` above the streams that each worker will hold. The default of
+  1000 gives 4 workers 4,000 places.
+
+- **Granian before 3.0 counts connections.** In version 2.8.10 a process that
+  held 256 connections stopped accepting more, and those past that waited in
+  the kernel's queue on the listening socket. With 1,200 streams, 176 of the
+  streams and every view waited there until the streams ended, and nothing
   told the client why. Connections that are [open and
-  idle](load-balancing.md#connections-left-idle) take these places too,
-  where on Muru they take none.
+  idle](load-balancing.md#connections-left-idle) took these places too, where
+  on Muru they take none.
 
 So an application whose views compute and which holds connections open
 serves both best from WSGI, with the connections handed to ASGI. Where
@@ -984,7 +988,8 @@ The figures on this page are from the same machine and method as those of
 application](benchmarking.md#where-the-figures-come-from): Linux on 8
 cores, the servers on 6 of them and the load generators on 2, with Muru
 0.1.0a50 under the daemon, gunicorn 27.0.1, uvicorn 0.56.0 with httptools,
-and Granian 2.8.10 on CPython 3.15.3. The 14 byte responses, the peaks of
+and Granian 2.8.10 on CPython 3.15.3. Granian was 3.0.0 in [When the places run
+out](#when-the-places-run-out). The 14 byte responses, the peaks of
 [requests that wait](#wsgi-with-requests-that-wait) and the comparison of
 [asyncio and uvloop](#asyncio-or-uvloop) were measured with 5 cores for the
 servers and 3 for the load generator, so that the load generator did not
@@ -1008,5 +1013,5 @@ The event streams were held open by a client written in Rust, on the load
 generators' CPUs, which timed each event against the moment the server
 said it was due. The servers were allowed 1,048,576 open files, as the
 packaged systemd units allow the daemon, and Granian was given
-`--backpressure 1024` where 2,000 streams were held, as its default of
-256 connections a process does not take them.
+`--backpressure 1024` where 2,000 streams were held, as version 2.8.10 does
+not take them with its default of 256 connections a process.

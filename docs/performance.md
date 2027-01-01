@@ -157,12 +157,14 @@ requests went.
 ## When more arrive than can be served
 
 Each server was sent half as many requests again as it can serve, for 15
-seconds, by clients that give up after 2. gunicorn, uvicorn and Granian
-answered 22% to 35% of them. For 16 to 29 seconds they answered
-none, as they worked through requests whose clients had left. Muru answered
-69% under WSGI and refused the rest. Under ASGI it answered only 15%, the
-fewest of all, until it was told to take fewer requests into each worker, and
-then 70%.
+seconds, by clients that give up after 2. gunicorn, uvicorn and Granian under
+ASGI answered 19% to 26% of them. For 16 to 29 seconds they answered
+none, as they worked through requests whose clients had left. Under WSGI Muru
+answered 69% and refused the rest, and Granian, which has had a limit on the
+wait since its version 3.0, answered 66%. Under ASGI Muru answered only 15%,
+the fewest of all, until it was told to take fewer requests into each worker,
+and then 70%. Granian was version 3.0.0 here, and 2.8.10 in the rest of this
+page.
 [Overload](performance/overload.md) has the measurements, and what the same
 limit does to a burst.
 
