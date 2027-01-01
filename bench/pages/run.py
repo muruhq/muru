@@ -100,6 +100,11 @@ hello, workers, cores and the peaks of tls another division, with more for
 it, as far as the CPUs go. Behind nginx tls uses it for the peaks with a
 connection for each request alone.
 
+A scenario said to come after another takes its rates from that one's
+results, in the same directory or in the one --earlier names, which can be
+the results kept in the repository. --servers leaves servers out of the
+scenarios that its help names.
+
 Results go to bench/results/pages-<time>/ as one JSON file a scenario and
 a manifest. charts.py draws the pages' charts and prints their tables from
 such a directory.
@@ -126,6 +131,7 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import cache
 from importlib import metadata
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -195,6 +201,8 @@ OPTIONS: dict[str, str] = {
     "mixed_parts": "load,limit,concurrency,capacity",
     "tls_parts": "alone-new,alone-rest,behind-new,behind-rest",
     "records": "",
+    "servers": "muru,gunicorn,uvicorn,granian",
+    "earlier": "",
 }
 
 
@@ -616,6 +624,40 @@ def with_modes(tested: list[Variant]) -> list[Variant]:
             found += [as_mode(variant, "serve"), as_mode(variant, "daemon")]
 
     return found
+
+
+def chosen(tested: list[Variant]) -> list[Variant]:
+    """Those of the servers that --servers names."""
+
+    return [variant for variant in tested if variant.server in OPTIONS["servers"].split(",")]
+
+
+def results_of(logs: Path, scenario: str) -> list[dict[str, Any]]:
+    """Another scenario's results, from this run or else from the one that --earlier names."""
+
+    for place in (logs, Path(OPTIONS["earlier"] or logs)):
+        if (place / f"{scenario}.json").is_file():
+            found: list[dict[str, Any]] = json.loads((place / f"{scenario}.json").read_text())
+            return found
+
+    sys.exit(f"this needs the results of {scenario}: run it first, or name a run with --earlier")
+
+
+@cache
+def version(server: str, python: str) -> str:
+    """The version of a server that an interpreter runs."""
+
+    if server == "muru":
+        command = [str(MURUCTL), "--version"]
+    else:
+        command = [
+            python,
+            "-c",
+            f"from importlib.metadata import version as v; print(v('{server}'))",
+        ]
+
+    said = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    return said.split()[-1]
 
 
 def behind(variant: Variant, front: str) -> Variant:
@@ -1280,6 +1322,7 @@ def cell(
         "variant": variant.key,
         "label": variant.label,
         "server": variant.server,
+        "version": version(variant.server, variant.python),
         "interface": variant.interface,
         "threads": variant.threads,
         "concurrency": variant.concurrency,
@@ -1709,8 +1752,7 @@ def accept(logs: Path) -> list[dict[str, Any]]:
     scenario measured, so its results must be in the same directory.
     """
 
-    measured = json.loads((logs / "pool.json").read_text())
-    capacity = next(c["rps"] for c in measured if c["utilization"] == 1.0)
+    capacity = next(c["rps"] for c in results_of(logs, "pool") if c["utilization"] == 1.0)
     plain = {variant.key: variant for variant in variants(8)}
     gunicorn, uvicorn = plain["gunicorn"], plain["uvicorn"]
     tested = [gunicorn]
@@ -1781,10 +1823,9 @@ def proxy(logs: Path) -> list[dict[str, Any]]:
 def rates_measured(logs: Path) -> dict[tuple[str, str], float]:
     """The capacity the uneven scenario found for each interface and mix."""
 
-    measured = json.loads((logs / "uneven.json").read_text())
     rates: dict[tuple[str, str], float] = {}
 
-    for result in measured:
+    for result in results_of(logs, "uneven"):
         if result["utilization"] == 1.0:
             key = (result["interface"], result["mix"])
             rates[key] = min(result["rps"], rates.get(key, float("inf")))
@@ -1955,13 +1996,13 @@ def idle(logs: Path) -> list[dict[str, Any]]:
     """Visits that leave their connections open for 5 seconds after their last request.
 
     At half load that is about 2,000 idle connections at any moment, more
-    than Granian's processes accept unless told to take more.
+    than the processes of Granian 2.8 accept unless told to take more.
     """
 
     rates = rates_measured(logs)
     results = []
 
-    for variant in deployed(variants(4)):
+    for variant in chosen(deployed(variants(4))):
         for held in (0.0, 5.0):
             with Running(variant, logs) as server:
                 result = cell(
@@ -2343,7 +2384,10 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
 
     tested = handoff_variants()
 
-    if {"load", "limit"} & set(parts):
+    if {"load", "limit"} & set(parts) and "muru" not in OPTIONS["servers"].split(","):
+        limits = results_of(logs, "mixed-limit")
+        capacity = limits[0]["rate"] / limits[0]["utilization"]
+    elif {"load", "limit"} & set(parts):
         with Running(tested[0], logs) as server:
             found = cell(server, MIXES["uneven"], 32, 0, 10, 2, part="capacity", utilization=1.0)
             capacity = found["rps"]
@@ -2354,6 +2398,9 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
 
         # The streams in a worker group of their own, beside the four the
         # CPU views keep; Granian's backpressure raised past the streams.
+        # From 3.0 it limits the requests that wait for Python and not the
+        # connections, so it is to be taken out when this is measured with
+        # that version.
 
         arranged = [
             replace(tested[3], backpressure=1024) if variant.server == "granian" else variant
@@ -2368,7 +2415,7 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
             )
         )
 
-        for variant in arranged:
+        for variant in chosen(arranged):
             for held in (0, 2000):
                 loads = [0.0, 0.5, 0.75, 0.9] if held else [0.5, 0.75, 0.9]
 
@@ -2390,21 +2437,22 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
     if "limit" in parts:
         measured = []
 
-        # Muru's concurrency at Granian's default backpressure, 256 requests
-        # a process, with streams below, near and past the 1,024 places;
-        # then at 8 a worker, as a pool of 8 threads would suggest.
+        # Muru's concurrency at 256 requests a process, which is how many
+        # connections Granian 2.8 takes by default, with streams below, near
+        # and past the 1,024 places; then at 8 a worker, as a pool of 8
+        # threads would suggest.
 
         limited = [
             replace(variant, concurrency=256) if variant.server == "muru" else variant
             for variant in tested
         ]
 
-        for variant in limited:
+        for variant in chosen(limited):
             for held in (500, 950, 1200):
                 with Running(variant, logs) as server:
                     measured += streams_beside(server, held, [0.5], capacity, 2)
 
-        for variant in tested[:3]:
+        for variant in chosen(tested[:3]):
             with Running(replace(variant, key=f"{variant.key}-c8", concurrency=8), logs) as server:
                 measured += streams_beside(server, 200, [0.5], capacity, 2)
 
@@ -2575,6 +2623,13 @@ def machine() -> dict[str, Any]:
     }
 
 
+def command_line(variant: Variant) -> str:
+    """The command that starts a server, without where this machine keeps its files."""
+
+    said = " ".join(variant.command()[0])
+    return said.replace(f"{ROOT}/", "").replace(f"{Path.home()}/", "~/")
+
+
 def check_muructl() -> None:
     """Stop when there is no muructl to measure."""
 
@@ -2630,10 +2685,7 @@ def manifest() -> dict[str, Any]:
         "peak_load_cpus": OPTIONS["peak_load_cpus"] or OPTIONS["load_cpus"],
         "proxy_muru": OPTIONS["proxy_muru"],
         "iterations_per_ms": calibrate(),
-        "commands": {
-            variant.key: " ".join(variant.command()[0]).replace(str(ROOT) + "/", "")
-            for variant in tested
-        },
+        "commands": {variant.key: command_line(variant) for variant in tested},
     }
 
 
@@ -2681,6 +2733,16 @@ def main() -> int:
         default="",
         help="a directory to keep a record of every request sent as a visit in",
     )
+    parser.add_argument(
+        "--servers",
+        default=OPTIONS["servers"],
+        help="the servers that idle, mixed, overload and burst measure",
+    )
+    parser.add_argument(
+        "--earlier",
+        default="",
+        help="the directory of an earlier run, for the rates that a scenario takes from another",
+    )
     parser.add_argument("--out", type=Path, help="the directory to write results to")
     args = parser.parse_args()
     OPTIONS["server_cpus"], OPTIONS["load_cpus"] = args.server_cpus, args.load_cpus
@@ -2690,6 +2752,7 @@ def main() -> int:
     OPTIONS["proxy_muru"], OPTIONS["fronts"] = args.proxy_muru, args.fronts
     OPTIONS["mixed_parts"], OPTIONS["records"] = args.mixed_parts, args.records
     OPTIONS["tls_parts"] = args.tls_parts
+    OPTIONS["servers"], OPTIONS["earlier"] = args.servers, args.earlier
 
     # Servers holding thousands of connections need more descriptors than
     # a login shell's 1024; the packaged systemd units give the daemon
@@ -2701,9 +2764,11 @@ def main() -> int:
     unknown = [name for name in args.scenarios if name not in SCENARIOS]
     unknown += [front for front in args.fronts.split(",") if front not in FRONTS]
     unknown += [part for part in args.tls_parts.split(",") if part not in TLS_PARTS]
+    servers = {variant.server for variant in variants(4)}
+    unknown += [name for name in args.servers.split(",") if name not in servers]
 
     if unknown:
-        parser.error(f"unknown scenario, front or part: {', '.join(unknown)}")
+        parser.error(f"unknown scenario, front, part or server: {', '.join(unknown)}")
 
     if not Path("/proc/self/stat").exists():
         print("these measurements run on Linux: see the module's docstring", file=sys.stderr)

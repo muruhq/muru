@@ -160,6 +160,16 @@ one hardware thread of each, and the clients on the other 2:
     python bench/pages/run.py --server-cpus 0,2,4,6,8,10 --load-cpus 12-15 \
         --peak-server-cpus 0,2,4,6,8 --peak-load-cpus 10-15
 
+Some of a run can be measured again by itself. A scenario that takes its
+rates from another's finds them in the run that `--earlier` names,
+`--servers` measures some of the servers only where a scenario allows it, and
+`--tls-parts` and `--mixed-parts` name parts of two long ones. Each cell says
+which version of its server it measured. For Granian alone, with the version
+installed in the interpreter that runs the script:
+
+    python bench/pages/run.py idle mixed --mixed-parts limit --servers granian \
+        --earlier bench/pages/results --server-cpus 0,2,4,6,8,10 --load-cpus 12-15
+
 The results the pages were written from are kept in `pages/results/`, with
 the versions and the machine in `manifest.json`, so the charts and tables
 can be redrawn without a run. `keep.py` copies a run there, and leaves out

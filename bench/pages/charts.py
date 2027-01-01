@@ -59,6 +59,11 @@ HIGHER, LOWER = "Higher is better", "Lower is better"
 Cells = list[dict[str, Any]]
 
 
+# The version of Granian in the results that do not say.
+
+FIRST_GRANIAN = "2.8.10"
+
+
 def text(
     x: float,
     y: float,
@@ -224,6 +229,22 @@ def bar_panel(
             out.append(text(x + bar / 2, top - 4, label, 10, INK, "middle"))
 
     return out
+
+
+def versioned(name: str, cell: dict[str, Any]) -> str:
+    """A server's name with its version, where its cells are of a later one than the rest.
+
+    Granian is in the results at two versions: 2.8.10 in most, whose cells do
+    not say, and a later one in those that do.
+    """
+
+    return f"{name} {cell['version']}" if later_granian(cell) else name
+
+
+def later_granian(cell: dict[str, Any]) -> bool:
+    """Whether a cell is of a Granian later than the one the first results are of."""
+
+    return cell["server"] == "granian" and cell.get("version", FIRST_GRANIAN) != FIRST_GRANIAN
 
 
 def production(cells: Cells) -> Cells:
@@ -1178,7 +1199,7 @@ def idle(cells: Cells) -> None:
     for cell in cells:
         held = cell.get("while_idle", {})
         print(
-            f"{cell['idle']:g} {shown_with_runs([cell])}"
+            f"{versioned('', cell).strip()} {cell['idle']:g} {shown_with_runs([cell])}"
             f" | {held.get('connections_per_process')} {held.get('waiting_to_be_accepted')}"
         )
 
@@ -1257,7 +1278,7 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
         )
         p90 = "-" if cell["p90_ms"] is None else f"{cell['p90_ms']:.1f}"
         print(
-            f"{cell['variant']} c={cell['concurrency']} {cell['held']} streams:"
+            f"{versioned(cell['variant'], cell)} c={cell['concurrency']} {cell['held']} streams:"
             f" {cell['streams']['opened']} opened {cell['streams']['statuses']},"
             f" cpu {round(cell['rps'])}/s p90 {p90} statuses {statuses}"
             f" errors {[run['errors'] for run in runs]} of {sent}"
@@ -1411,7 +1432,7 @@ def overload(cells: Cells, bursts: Cells, out: Path) -> None:
             )
             none = sum(1 for answered in each_second(cell) if answered < 5)
             print(
-                f"{clients} {cell['variant']}: {cell['answered_a_second']:.0f} of"
+                f"{clients} {versioned(cell['variant'], cell)}: {cell['answered_a_second']:.0f} of"
                 f" {cell['capacity'] * 1.5:.0f}, {shares}, "
                 + " / ".join(f"{taken:.2f}" for taken in times)
                 + f", {cell['recovered_s']:.0f} s, {none} s,"
@@ -1422,9 +1443,8 @@ def overload(cells: Cells, bursts: Cells, out: Path) -> None:
 
     for variant, path in dict.fromkeys((c["variant"], c["path"]) for c in bursts):
         row = [c for c in bursts if (c["variant"], c["path"]) == (variant, path)]
-        print(
-            f"{variant} {path}: " + ", ".join(f"{c['served']:.0f} {c['last_s']:.2f}" for c in row)
-        )
+        name = versioned(variant, {"server": "", **row[0]})
+        print(f"{name} {path}: " + ", ".join(f"{c['served']:.0f} {c['last_s']:.2f}" for c in row))
 
     panels = {
         "WSGI": [("muru-wsgi-serve", "muru-wsgi"), ("gunicorn",) * 2, ("granian-wsgi",) * 2],
@@ -1449,7 +1469,11 @@ def overload(cells: Cells, bursts: Cells, out: Path) -> None:
     for index, (interface, shown) in enumerate(panels.items()):
         top = 118 + index * 268
         colors = [COLOR[color] for _, color in shown]
-        body += legend(62, top - 40, [names[color] for _, color in shown], colors)
+        labels = [
+            versioned(names[color], pick(cells, variant=variant, clients="leave"))
+            for variant, color in shown
+        ]
+        body += legend(62, top - 40, labels, colors)
         body += time_panel(
             62,
             top,
