@@ -88,8 +88,9 @@ with 1 to 4 workers and on 3 to 6 cores, what a request costs as the load
 grows, a blocking handler on a pool of threads, gunicorn and uvicorn with
 their connections spread among their processes, every server behind nginx
 in four arrangements, TLS, each server as it would be deployed for HTTPS,
-idle connections, and CPU views beside long-lived event streams
-(`mixed_app.py`). Muru runs under the daemon,
+the key of its certificate, idle connections, quick requests beside slow ones
+on the event loop, on threads and in a worker group, and CPU views beside
+long-lived event streams (`mixed_app.py`). Muru runs under the daemon,
 and under `muructl run` and `muructl serve` as well where the pages
 compare the three.
 

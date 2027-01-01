@@ -1217,6 +1217,60 @@ def idle(cells: Cells) -> None:
         )
 
 
+WAYS = {
+    ("/cpu", "/cpu"): "on the event loop",
+    ("/thread", "/thread"): "through to_thread",
+    ("/cpu", "/thread"): "only the slow ones through to_thread",
+}
+
+
+def way(cell: dict[str, Any], slow: str) -> str:
+    """The server of a cell and where it runs the quick and the slow requests."""
+
+    if cell["interface"] == "wsgi":
+        return str(cell["label"])
+
+    paths = (cell["path"].split("?")[0], slow.removeprefix("/slow").split("?")[0])
+    return f"{cell['label']}, {WAYS[paths]}"
+
+
+def slowest(cells: Cells) -> None:
+    """Quick requests to a worker that always has one slow request to run."""
+
+    print("SLOWEST ms of the slow one, server | quick p50 / p90 / p99 ms, runs' p50 | slow ones")
+
+    for cell in sorted(cells, key=lambda cell: -cell["slow_ms"]):
+        runs = ", ".join(f"{run['p50_ms']:.1f}" for run in cell["runs"])
+        ran = cell["slow_requests"]
+        print(
+            f"{cell['slow_ms']} {way(cell, cell['beside'])} |"
+            f" {cell['p50_ms']:.1f} / {cell['p90_ms']:.1f} / {cell['p99_ms']:.1f} ({runs})"
+            f" | {ran['answered']}, p50 {ran['p50_ms']:.0f} ms"
+        )
+
+
+def groups(cells: Cells) -> None:
+    """Slow requests in the same workers as the quick ones, and in a worker group of their own."""
+
+    print("GROUPS | quick p50 / p90 / p99 ms, starts' p90 | slow p50 / p90 ms, starts' p90")
+
+    for cell in cells:
+        runs = [
+            ", ".join(f"{run['served'][kind]['p90']:.1f}" for run in cell["runs"])
+            for kind in ("quick", "slow")
+        ]
+        quick = [served(cell, "quick", name) for name in ("p50", "p90", "p99")]
+        slow = [served(cell, "slow", name) for name in ("p50", "p90")]
+        print(
+            f"{cell['slow']['share']:g} of {cell['slow']['path'].split('=')[1]} ms,"
+            f" {way(cell, cell['slow']['path'])} | "
+            + " / ".join(f"{found:.1f}" for found in quick)
+            + f" ({runs[0]}) | "
+            + " / ".join(f"{found:.0f}" for found in slow)
+            + f" ({runs[1]})"
+        )
+
+
 # The ways of serving CPU views beside long-lived streams, each with the
 # color it has on the mixed charts.
 
@@ -1551,6 +1605,12 @@ def main() -> int:
         out,
     )
     idle(production(load("idle")))
+
+    # Kept since these scenarios were added: an earlier run has none.
+
+    for name, shown in {"keys": keys, "slowest": slowest, "groups": groups}.items():
+        if (source / f"{name}.json").is_file():
+            shown(load(name))
 
     mixed(
         load("mixed-load"),

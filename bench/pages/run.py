@@ -1,6 +1,6 @@
 """The measurements behind the documentation's Performance page and those under it.
 
-Seventeen scenarios, each run against Muru and against gunicorn, uvicorn and
+Nineteen scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -55,6 +55,13 @@ Granian where the comparison applies:
              leaves out; after uneven
     idle     the uneven visits at half load, each leaving its connection
              open for 5 seconds after its last request; after uneven
+    slowest  requests of 1 ms of Python to one worker that always has a
+             slow one of 50 to 500 ms to run beside them, on the event loop
+             and through asyncio.to_thread under ASGI, and under WSGI
+    groups   Muru with the slow requests of the uneven mix on a path of
+             their own, run by the workers that run the quick ones or by a
+             worker group of their own, and with fewer but longer slow
+             requests; after uneven
     mixed    CPU views beside long-lived event streams (mixed_app.py): a
              WSGI application handing the streams to ASGI, an ASGI one
              running its CPU views through asyncio.to_thread or handing
@@ -208,6 +215,15 @@ OPTIONS: dict[str, str] = {
 }
 
 
+class Group(NamedTuple):
+    """A worker group that serves some paths in processes of its own, beside the others."""
+
+    name: str
+    path: str
+    processes: int
+    threads: int
+
+
 @dataclass(frozen=True)
 class Variant:
     """One server in one configuration."""
@@ -222,7 +238,8 @@ class Variant:
     front: str = ""
     entry: str = ""
     handoff: str = ""
-    streams_group: int = 0
+    group: Group | None = None
+    switch_interval: str = ""
     backpressure: int = 0
     tls: bool = False
     certificate: str = "P-256"
@@ -564,16 +581,16 @@ class Variant:
         if self.handoff:
             release.append(f"handoff = '{self.handoff}'")
 
-        # The event streams in processes of their own: a WSGI view hands each
-        # to its worker's loop at once, so one thread a process does.
+        if self.switch_interval:
+            release.append(f"switch_interval = '{self.switch_interval}'")
 
-        if self.streams_group:
+        if self.group:
             release += [
                 "",
-                "[app.pages.release.r1.groups.streams]",
-                "paths = ['/events']",
-                f"processes = {self.streams_group}",
-                "threads = 1",
+                f"[app.pages.release.r1.groups.{self.group.name}]",
+                f"paths = ['{self.group.path}']",
+                f"processes = {self.group.processes}",
+                f"{'threads' if threaded else 'sync_threads'} = {self.group.threads}",
             ]
 
         release += [
@@ -2042,6 +2059,156 @@ def idle(logs: Path) -> list[dict[str, Any]]:
     return results
 
 
+class Beside:
+    """One request after another for a path, for as long as another load is measured beside them."""
+
+    def __init__(self, variant: Variant, path: str, seconds: int) -> None:
+        self.process = subprocess.Popen(
+            oha_command(variant, path, 1, 0, seconds), stdout=subprocess.PIPE, text=True
+        )
+
+    def finish(self) -> dict[str, Any]:
+        """Wait for the last of them, and say how many there were and how long they took."""
+
+        report = json.loads(self.process.communicate()[0])
+        middle = report["latencyPercentilesSuccessful"]["p50"]
+        return {
+            "answered": report["statusCodeDistribution"].get("200", 0),
+            "p50_ms": middle and middle * 1000,
+        }
+
+
+# How long the slow request that others run beside computes, in ms. At 500 a
+# thread helps and at 50 it may not: the two between them show where it turns.
+
+LENGTHS = (50, 100, 200, 500)
+
+
+def slowest(logs: Path) -> list[dict[str, Any]]:
+    """Quick requests to a worker that always has one slow request to run.
+
+    One worker process, so that no other can take the quick requests. They
+    compute for 1 ms and arrive at random moments, 20 a second, each on a
+    connection of its own. Under ASGI both run on the event loop, both
+    through asyncio.to_thread, or only the slow one does; under WSGI every
+    request has a thread. The other servers are measured beside a request of
+    500 ms, and Muru beside shorter ones too, and with a shorter switch
+    interval beside the shortest and the longest.
+    """
+
+    alone = [replace(variant, processes=1) for variant in chosen(deployed(variants(4)))]
+    tested = [(variant, LENGTHS if variant.server == "muru" else LENGTHS[-1:]) for variant in alone]
+    tested += [
+        (
+            replace(
+                variant,
+                key=f"{variant.key}-1ms",
+                label=f"{variant.label}, switch interval 1 ms",
+                switch_interval="1ms",
+            ),
+            (LENGTHS[0], LENGTHS[-1]),
+        )
+        for variant in alone
+        if variant.server == "muru"
+    ]
+    seconds, repeats = (3, 1) if OPTIONS["quick"] else (30, 3)
+    results = []
+
+    for variant, lengths in tested:
+        ways = [("/cpu", "/cpu"), ("/thread", "/thread"), ("/cpu", "/thread")]
+
+        with Running(variant, logs) as server:
+            for length in lengths:
+                for quick, slow in ways if variant.interface == "asgi" else ways[:1]:
+                    path = f"{slow}?ms={length}"
+                    beside = Beside(variant, path, repeats * (seconds + 1) + 5)
+                    time.sleep(2)
+                    measured = cell(
+                        server,
+                        f"{quick}?ms=1",
+                        0,
+                        20,
+                        seconds,
+                        repeats,
+                        visit=1,
+                        random=True,
+                        beside=path,
+                        slow_ms=length,
+                        switch_interval=variant.switch_interval,
+                    )
+                    measured["slow_requests"] = beside.finish()
+                    results.append(measured)
+
+    return results
+
+
+def groups(logs: Path) -> list[dict[str, Any]]:
+    """Requests that compute, the slow ones in the same workers and in a worker group of their own.
+
+    The mixture is that of sharing, at three quarters of what the ASGI
+    servers serve of it, and the slow requests have a path of their own. Muru
+    has 4 workers either way: all of them for every request, or 2 for the
+    slow requests and 2 for the rest. Each is started three times.
+
+    The arrangements without a group are measured again with a tenth as many
+    slow requests, each ten times as long. The workers have the same work to
+    do either way, so the two tell the length of the slow requests from how
+    much of the work is theirs.
+    """
+
+    rate = rates_measured(logs)["asgi", "uneven"] * 0.75
+    plain = {variant.interface: variant for variant in deployed(variants(4))[::3]}
+    short, long = (51, 0.02), (501, 0.002)
+    ways = [
+        ("asgi", "/cpu", "/slow/cpu", short, False),
+        ("asgi", "/thread", "/slow/thread", short, False),
+        ("asgi", "/cpu", "/slow/thread", short, False),
+        ("asgi", "/cpu", "/slow/cpu", short, True),
+        ("wsgi", "/cpu", "/slow/cpu", short, False),
+        ("wsgi", "/cpu", "/slow/cpu", short, True),
+        ("asgi", "/cpu", "/slow/cpu", long, False),
+        ("asgi", "/thread", "/slow/thread", long, False),
+        ("asgi", "/cpu", "/slow/thread", long, False),
+    ]
+    starts: list[list[dict[str, Any]]] = [[] for _ in ways]
+
+    # The starts go round the arrangements in turn, so that a slow spell
+    # falls on them all.
+
+    for _ in range(1 if OPTIONS["quick"] else 3):
+        for found, (interface, quick, slow, (length, share), grouped) in zip(
+            starts, ways, strict=True
+        ):
+            variant = plain[interface]
+
+            if grouped:
+                variant = replace(
+                    variant,
+                    key=f"{variant.key}-group",
+                    label=f"{variant.label}, slow path in a worker group",
+                    processes=2,
+                    group=Group("slow", "/slow", 2, variant.threads),
+                )
+
+            with Running(variant, logs) as server:
+                found.append(
+                    cell(
+                        server,
+                        f"{quick}?ms=1",
+                        0,
+                        rate,
+                        30,
+                        1,
+                        visit=VISIT,
+                        slow=Slow(f"{slow}?ms={length}", share),
+                        random=True,
+                        utilization=0.75,
+                    )
+                )
+
+    return [across_starts(found) for found in starts]
+
+
 # The variant of each load measured, in order, which names the files their
 # records are kept in.
 
@@ -2076,7 +2243,8 @@ def served_by(variant: Variant, name: str) -> dict[str, Any] | None:
     # An event loop is never full: it takes every request it is sent.
 
     room = variant.threads if variant.interface == "wsgi" else sys.maxsize
-    return records.summarize(requests, variant.processes, room)
+    grouped = variant.group.processes if variant.group and variant.group != STREAMS else 0
+    return records.summarize(requests, variant.processes + grouped, room)
 
 
 HELD = HERE / "held" / "target" / "release" / "held"
@@ -2251,6 +2419,12 @@ def footprint(server: Running) -> dict[str, dict[str, float]]:
         entry["fds"] += descriptors
 
     return roles
+
+
+# The event streams in a process of their own: a WSGI view hands each to its
+# worker's loop at once, so one thread does.
+
+STREAMS = Group("streams", "/events", 1, 1)
 
 
 def handoff_variants() -> list[Variant]:
@@ -2432,7 +2606,7 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
                 tested[0],
                 key="muru-wsgi-handoff-group",
                 label="Muru WSGI, streams handed to ASGI in a worker group",
-                streams_group=1,
+                group=STREAMS,
             )
         )
 
@@ -2587,6 +2761,8 @@ SCENARIOS = {
     "keys": keys,
     "sites": sites,
     "idle": idle,
+    "slowest": slowest,
+    "groups": groups,
     "mixed": mixed,
 }
 
@@ -2757,7 +2933,7 @@ def main() -> int:
     parser.add_argument(
         "--servers",
         default=OPTIONS["servers"],
-        help="the servers that accept, idle, mixed, overload and burst measure",
+        help="the servers that accept, idle, mixed, slowest, groups, overload and burst measure",
     )
     parser.add_argument(
         "--earlier",
