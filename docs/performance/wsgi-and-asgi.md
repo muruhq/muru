@@ -117,11 +117,16 @@ keep them off it:
 
 - **Give the heavy requests a worker group of their own,** where the
   path, the host, the method or the client class says which they are.
-  They then hold up only each other. It does not help when the same URL
-  is sometimes cheap and sometimes slow, since nothing tells the two
-  apart before they run. A group like this has not been measured for
-  computing paths under ASGI, so this page gives no figure for it. See
-  [worker groups](#worker-groups-processes-of-their-own).
+  They then hold up only each other, and wait for each other longer. It
+  does not help when the same URL is sometimes cheap and sometimes slow,
+  since nothing tells the two apart before they run. [Slow requests in a
+  worker group](#slow-requests-in-a-worker-group) measures what it gains and
+  costs.
+
+- **Run only the slow requests on a thread,** through a `def` view or
+  `asyncio.to_thread`, and leave the quick ones on the loop. It gives them no
+  more CPU, and stops a long one from holding up the rest. [Slow requests on a
+  thread](#slow-requests-on-a-thread) measures when that is worth it.
 
 - **Use a free-threaded interpreter, with the computing on threads.**
   Without the GIL, a call through `asyncio.to_thread` computes beside the
@@ -135,25 +140,15 @@ keep them off it:
 - **Move really long work out of the request,** to a background job that
   the request only starts.
 
-Threads solve a different problem, and it helps to keep the two apart:
-
-- **A call that blocks without computing,** such as a synchronous
-  database driver, holds the loop while it waits for an answer. Moving
-  it to a thread frees the loop, through a `def` view or
-  `asyncio.to_thread`.
-
-- **Computing in Python** is not helped by a thread on a regular interpreter,
-  because the thread and the event loop share one GIL. With 2 requests in 100
-  computing for 50 ms more than the rest, on 4 workers at three quarters load,
-  p90, the 90th percentile (9 in 10 requests were answered within this time),
-  was 7.4 ms with the computing on the event loop and 17 ms with it moved to
-  `to_thread`. On the free-threaded interpreter it was 3.2 ms through
-  `to_thread`.
+A call that blocks without computing, such as a synchronous database driver,
+is a different problem. It holds the loop while it waits for an answer, and
+moving it to a thread frees the loop entirely.
 
 Holding up the loop is a property of ASGI on any server, and several worker
 processes make it better, not worse. The same kind of traffic was sent to
-three servers of 4 processes each, and p90 shows how long fast requests were
-held up behind the slow ones:
+three servers of 4 processes each. p90, the 90th percentile, is the time
+within which 9 in 10 requests were answered, and shows how long fast requests
+were held up behind the slow ones:
 
 | p90, 2 in 100 slow (lower is better) | Muru WSGI | Muru ASGI | uvicorn (ASGI) |
 | --- | --- | --- | --- |
@@ -171,6 +166,116 @@ the edge for a worker that is free, which helps at some loads and not at
 others, and it severely limits requests that await, as [the measurement
 below](#enough-places-for-the-requests-in-flight) shows. It suits only a
 worker group in which every request computes.
+
+### Slow requests on a thread
+
+On a regular interpreter a thread gives computing no more CPU, because it and
+the event loop share one GIL. What it does is let other requests run before a
+long one has ended. Whether that helps depends above all on how long the slow
+requests are.
+
+To see it alone, one Muru worker was given one slow request after another, so
+that it always had one to run. Beside them came requests that compute for 1
+ms, 20 a second at random moments, each on a new connection:
+
+| p90 of the quick requests (lower is better) | ASGI, all on the event loop | ASGI, all through `to_thread` | ASGI, only the slow ones through `to_thread` | WSGI |
+| --- | --- | --- | --- | --- |
+| Beside a request of 50 ms | 48 ms | 27 ms | 13 ms | 7.1 ms |
+| Beside a request of 100 ms | 96 ms | 29 ms | 12 ms | 7.1 ms |
+| Beside a request of 200 ms | 191 ms | 28 ms | 12 ms | 7.1 ms |
+| Beside a request of 500 ms | 473 ms | 29 ms | 12 ms | 7.1 ms |
+
+- **On the event loop, a quick request waits for what is left of the slow
+  one,** so its wait grows with the slow request. On threads it does not:
+  each waits only for [its turns at the GIL](#wsgi-computing-on-many-threads),
+  however long the other runs.
+
+- **Move only the slow requests.** A quick request that stays on the loop
+  needs fewer turns than one that goes to a thread and back.
+
+A worker that is never free of a slow request is the case where a thread helps
+most. In ordinary traffic most requests meet no slow one. So 4 workers were
+then sent a mixture at three quarters load, at random moments, with the same
+work in it each time. Either 2 requests in 100 were slow and computed for 51
+ms, or 2 in 1,000 were and computed for 501 ms. p50 is the median, within
+which half the requests were answered, and p99 the time within which 99 in 100
+were:
+
+| The quick requests, 4 workers, 75% load (lower is better) | p50 | p90 | p99 |
+| --- | --- | --- | --- |
+| 2 in 100 take 51 ms: all on the event loop | 1.5 ms | 13 ms | 64 ms |
+| 2 in 100 take 51 ms: all through `to_thread` | 2.3 ms | 23 ms | 65 ms |
+| 2 in 100 take 51 ms: only the slow ones through `to_thread` | 1.5 ms | 11 ms | 33 ms |
+| 2 in 1,000 take 501 ms: all on the event loop | 1.8 ms | 84 ms | 594 ms |
+| 2 in 1,000 take 501 ms: all through `to_thread` | 2.2 ms | 53 ms | 269 ms |
+| 2 in 1,000 take 501 ms: only the slow ones through `to_thread` | 1.6 ms | 43 ms | 186 ms |
+
+- **With slow requests of 51 ms, moving everything to threads made p90
+  worse,** 23 ms against 13. Every quick request paid for its turns at the
+  GIL, and there was little to save. With ones of 501 ms it made p90 and p99
+  better. Somewhere between the two lengths it turns, and where was not
+  measured for a mixture.
+
+- **Moving only the slow ones was the best of the three at both lengths.** At
+  51 ms it gained little at p90 and halved p99.
+
+- **The slow requests pay for it,** as they now take turns. Their p90 went from
+  66 to 114 ms at 51 ms of computing, and from 592 to 1,260 ms at 501 ms.
+
+Other servers gain from it in the same way. This is the first measurement
+again, one worker that always has a request of 500 ms to run, with the quick
+requests each on a new connection or over connections kept open:
+
+| The quick requests beside a request of 500 ms (lower is better) | p50, new connections | p90, new connections | p50, kept open | p90, kept open |
+| --- | --- | --- | --- | --- |
+| Muru WSGI | 6.9 ms | 7.1 ms | 6.7 ms | 6.8 ms |
+| Granian WSGI | 6.7 ms | 7.0 ms | 6.5 ms | 6.7 ms |
+| gunicorn | 57 ms | 104 ms | 17 ms | 27 ms |
+| Muru ASGI, all on the event loop | 265 ms | 473 ms | 263 ms | 465 ms |
+| Granian ASGI, all on the event loop | 266 ms | 466 ms | 260 ms | 464 ms |
+| uvicorn, all on the event loop | most timed out | most timed out | 692 ms | 1,006 ms |
+| Muru ASGI, all through `to_thread` | 17 ms | 29 ms | 12 ms | 23 ms |
+| Granian ASGI, all through `to_thread` | 18 ms | 31 ms | 22 ms | 27 ms |
+| uvicorn, all through `to_thread` | 27 ms | 41 ms | 17 ms | 22 ms |
+| Muru ASGI, only the slow ones through `to_thread` | 11 ms | 12 ms | 6.7 ms | 12 ms |
+| Granian ASGI, only the slow ones through `to_thread` | 6.9 ms | 17 ms | 6.5 ms | 17 ms |
+| uvicorn, only the slow ones through `to_thread` | 16 ms | 20 ms | 6.5 ms | 12 ms |
+
+- **WSGI on Muru and Granian held the quick requests up least,** and the two
+  were as good as each other.
+
+- **uvicorn accepts its connections on the event loop too.** With the slow
+  request on that loop it accepted fewer than the 20 new ones that came each
+  second, and nearly all the quick requests gave up after 30 seconds. Muru and
+  Granian accept connections outside Python.
+
+- **A new connection costs gunicorn and uvicorn several more turns at the
+  GIL,** as the difference between the columns shows.
+
+On a free-threaded interpreter a thread computes beside the loop, and [does far
+more](free-threading.md#synchronous-code-on-threads).
+
+### Slow requests in a worker group
+
+Where the path says which requests are slow, a [worker
+group](#worker-groups-processes-of-their-own) keeps them out of the way
+altogether. The mixture with 2 slow requests in 100 was sent again with a path
+of its own for them. Muru had 4 workers each time. Either all of them served
+every request, or 2 served the slow path and 2 the rest:
+
+| 2 requests in 100 take 51 ms, 75% load (lower is better) | Quick, p50 | Quick, p90 | Quick, p99 | Slow, p50 | Slow, p90 |
+| --- | --- | --- | --- | --- | --- |
+| ASGI on the event loop, one group | 1.5 ms | 13 ms | 64 ms | 53 ms | 66 ms |
+| ASGI on the event loop, the slow path in its own group | 1.8 ms | 3.9 ms | 6.8 ms | 73 ms | 170 ms |
+| WSGI, one group | 1.4 ms | 10 ms | 32 ms | 65 ms | 111 ms |
+| WSGI, the slow path in its own group | 1.8 ms | 4.0 ms | 7.1 ms | 93 ms | 232 ms |
+
+- **The quick requests did better than in any arrangement without a group,**
+  and it no longer mattered which interface served them.
+
+- **The slow requests paid for it.** They had 2 workers to go to and not 4, and
+  waited for each other: their p90 went from 66 to 170 ms under ASGI and from
+  111 to 232 ms under WSGI. Give the group more processes if that matters.
 
 ### WSGI with requests that wait
 
@@ -219,9 +324,38 @@ On a regular interpreter, 16 threads of one worker that all compute
 still run one at a time. Each request takes longer by the turns it
 waits.
 
-It shows as the `gil` phase and the worker's GIL wait rising, with the
-worker using one core while its requests take longer than the CPU they
-use. The diagnosis is "GIL bound": fewer threads in each process and
+A thread that computes keeps the GIL for up to 5 ms after another thread asks
+for it, which is Python's *switch interval*. So beside a request that computes
+for long, each turn another request needs costs it about 5 ms. How many it
+needs depends on the interface and on the server:
+
+- **A WSGI request on Muru or Granian needs one,** to run the view. Reading the
+  request and sending the response are done outside Python. [Beside a request
+  of 500 ms](#slow-requests-on-a-thread), one that computes for 1 ms took 7
+  ms.
+
+- **An ASGI request that runs on a thread needs up to three:** the loop to
+  start it, the thread to run it, and the loop to send the response. It took
+  12 to 22 ms over an open connection, depending on the server.
+
+- **A server that does its networking in Python needs more.** gunicorn took 17
+  ms over an open connection, and 57 ms where each request opened one.
+
+[`switch_interval`](../how-it-works/process-models.md#the-gil-switch-interval)
+makes each turn shorter. This is Muru beside the same request of 500 ms, with
+each quick request on a new connection:
+
+| p50 of the quick requests (lower is better) | ASGI, all on the event loop | ASGI, all through `to_thread` | ASGI, only the slow ones through `to_thread` | WSGI |
+| --- | --- | --- | --- | --- |
+| 5 ms, Python's own | 265 ms | 17 ms | 11 ms | 6.9 ms |
+| `switch_interval = "1ms"` | 263 ms | 6.3 ms | 4.0 ms | 3.9 ms |
+
+It does nothing for a request on the event loop, which waits for the slow one
+to end and not for a turn.
+
+Threads that take turns show as the `gil` phase and the worker's GIL wait
+rising, with the worker using one core while its requests take longer than the
+CPU they use. The diagnosis is "GIL bound": fewer threads in each process and
 more processes, or a free-threaded interpreter.
 
 ### ASGI with synchronous code
@@ -281,12 +415,12 @@ was sent 775, 1,163 and 1,395 requests a second. These are half, three
 quarters and nine tenths of the most that Muru's WSGI workers served of the
 even traffic when sent requests as fast as they answered them.
 
-The table gives three response times in each cell, in milliseconds: p50, the
-median (half the requests were answered within this time), p90 (9 in 10 were)
-and p95 (95 in 100 were). A request that blocks for 20 ms cannot be answered
-in under 20 ms, so with even traffic anything above 21 is time spent waiting
-for a thread. With uneven traffic the slow 500 ms requests are fewer than one
-in twenty, so anything above about 11 ms is waiting too.
+The table gives three response times in each cell, in milliseconds: p50, p90
+and p95, the time within which 95 in 100 requests were answered. A request
+that blocks for 20 ms cannot be answered in under 20 ms, so with even traffic
+anything above 21 is time spent waiting for a thread. With uneven traffic the
+slow 500 ms requests are fewer than one in twenty, so anything above about 11
+ms is waiting too.
 
 | p50 / p90 / p95, ms (lower is better) | Muru WSGI | Muru ASGI | Muru ASGI, `concurrency = 8` | gunicorn | uvicorn | Granian WSGI | Granian ASGI |
 | --- | --- | --- | --- | --- | --- | --- | --- |

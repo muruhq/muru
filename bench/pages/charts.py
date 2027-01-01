@@ -1234,6 +1234,18 @@ def way(cell: dict[str, Any], slow: str) -> str:
     return f"{cell['label']}, {WAYS[paths]}"
 
 
+def figure(ms: float | None) -> str:
+    """A time in ms, or a dash where nothing was answered."""
+
+    return "-" if ms is None else f"{ms:.1f}"
+
+
+def unanswered(run: dict[str, Any]) -> int:
+    """The requests that failed, but for those oha had under way when its time was up."""
+
+    return sum(count for error, count in run["errors"].items() if "deadline" not in error)
+
+
 def slowest(cells: Cells) -> None:
     """Quick requests to a worker that always has one slow request to run."""
 
@@ -1241,15 +1253,14 @@ def slowest(cells: Cells) -> None:
 
     for cell in sorted(cells, key=lambda cell: -cell["slow_ms"]):
         runs = ", ".join(
-            f"{run['p50_ms']:.1f}"
-            + (f" and {sum(run['errors'].values())} failed" if run["errors"] else "")
+            figure(run["p50_ms"]) + (f" and {unanswered(run)} failed" if unanswered(run) else "")
             for run in cell["runs"]
         )
         ran = cell["slow_requests"]
         how = "new connections" if cell["visit"] else "kept open"
         print(
             f"{cell['slow_ms']}, {how}, {way(cell, cell['beside'])} |"
-            f" {cell['p50_ms']:.1f} / {cell['p90_ms']:.1f} / {cell['p99_ms']:.1f} ({runs})"
+            f" {' / '.join(figure(cell[name]) for name in ('p50_ms', 'p90_ms', 'p99_ms'))} ({runs})"
             f" | {ran['answered']}, p50 {ran['p50_ms']:.0f} ms"
         )
 

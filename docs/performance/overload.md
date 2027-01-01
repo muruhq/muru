@@ -136,9 +136,9 @@ The same load, from clients that wait for up to a minute:
   recovered in 6 seconds where Muru took 3.
 
 - **Muru answered as many as gunicorn in the same time, and told the rest at
-  once.** During the overload each server answered about as many a second as it can: 708 on
-  Muru WSGI, 709 on gunicorn. The difference is that gunicorn answered the
-  others afterwards, while new requests waited behind them.
+  once.** During the overload each server answered about as many a second as it
+  can: 708 on Muru WSGI, 709 on gunicorn. The difference is that gunicorn
+  answered the others afterwards, while new requests waited behind them.
 
 - **uvicorn's slowest answers took over 20 seconds.** When the kernel's queue
   of new connections is full, a client has to try again to connect, and waits
@@ -268,10 +268,11 @@ Granian has a limit of its own from version 3.0, which `--backpressure` and
 The figures on this page are from the same machine and the same versions as
 those of [Benchmarking your own
 application](benchmarking.md#where-the-figures-come-from), but for Granian,
-which was version 3.0.0. The servers had 6 cores and the client 2. Muru ran under `muructl serve` with its
-defaults, where the table does not say otherwise, and without a limit on the
-connections from one address, since all came from one. The ASGI servers ran on
-uvloop. No proxy was in front of any server.
+which was version 3.0.0. The servers had 6 cores and the client 2. Muru ran
+under `muructl serve` with its defaults, where the table does not say
+otherwise, and without a limit on the connections from one address, since all
+came from one. The ASGI servers ran on uvloop. No proxy was in front of any
+server.
 
 What a server can serve was measured first, with 32 connections: 717 requests
 a second on Muru WSGI and 777 on Muru ASGI. Every server of an interface was

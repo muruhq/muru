@@ -666,8 +666,9 @@ more. It had 2 cores, and used at least 95% of them.
   matters](throughput.md#when-that-cost-matters) says when it does.
 
 - **The ASGI peaks were lower on the free-threaded build,** Muru's by 6% and
-  Granian's by at least a fifth. On Muru a request cost its worker 14% more CPU, most
-  of it on the event loop, whose Python is a little slower without the GIL.
+  Granian's by at least a fifth. On Muru a request cost its worker 14% more
+  CPU, most of it on the event loop, whose Python is a little slower without
+  the GIL.
 
 - **One Muru process of 16 threads answered 1.4 times as many without the
   GIL.** Its threads no longer took turns, so it used 5.2 cores where it had
