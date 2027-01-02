@@ -1337,7 +1337,12 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         };
 
         let request_end = request.is_end();
-        let Ok(head) = pb::RequestHead::decode(request.payload) else {
+
+        // The head is in the one place for as long as the request lasts:
+        // each step it is passed to would have room of its own for it in
+        // this task (issue 1562).
+
+        let Ok(head) = pb::RequestHead::decode(request.payload).map(Arc::new) else {
             return;
         };
 
@@ -1458,7 +1463,7 @@ pub(crate) fn given_up() -> Outgoing {
 async fn handle_request(
     reader: &mut Reader,
     writer: &mut Writer,
-    head: pb::RequestHead,
+    head: Arc<pb::RequestHead>,
     uploads: Vec<OwnedFd>,
     request_end: bool,
     progress: bool,
@@ -1605,7 +1610,7 @@ async fn handle_request(
                 Some(Outgoing::Handoff { .. }) => {
                     let channel = slot.channel().expect("a handoff sets the channel first");
                     write_detach(writer, true).await?;
-                    return handle_websocket(
+                    return Box::pin(handle_websocket(
                         reader,
                         writer,
                         Output::Open(None, out_rx),
@@ -1613,7 +1618,7 @@ async fn handle_request(
                         channel,
                         &done,
                         request_id,
-                    )
+                    ))
                     .await;
                 }
 
@@ -1829,7 +1834,7 @@ impl Output {
 async fn handle_asgi_request(
     reader: &mut Reader,
     writer: &mut Writer,
-    head: pb::RequestHead,
+    head: Arc<pb::RequestHead>,
     uploads: Vec<OwnedFd>,
     request_end: bool,
     progress: bool,
@@ -1845,7 +1850,6 @@ async fn handle_asgi_request(
     // function returns, when the request has ended, which for a request
     // handed to WSGI is after its WSGI response.
 
-    let head = Arc::new(head);
     let (request_id, interrupt, timing) = shared.request_started(&head, progress);
     shared.request_outgoing(request_id, out_tx.clone());
 
@@ -1948,14 +1952,20 @@ async fn handle_asgi_request(
 
     let channel = channel.get();
 
+    // Each of these is a box of its own, since this task otherwise has room
+    // for the larger of them whatever it serves (issue 1562).
+
     if head.scope == pb::Scope::Websocket as i32 {
-        return handle_websocket(reader, writer, output, shared, channel, &done, request_id).await;
+        return Box::pin(handle_websocket(
+            reader, writer, output, shared, channel, &done, request_id,
+        ))
+        .await;
     }
 
     if head.scope == pb::Scope::Grpc as i32 {
-        return handle_grpc(
+        return Box::pin(handle_grpc(
             reader, writer, output, shared, channel, &done, request_id, &head, &timing,
-        )
+        ))
         .await;
     }
 

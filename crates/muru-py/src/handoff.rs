@@ -405,7 +405,7 @@ impl AsgiToWsgi {
         self.shared.request_handed_to_thread(self.request);
 
         let app = app.unbind();
-        let head = (*self.head).clone();
+        let head = Arc::clone(&self.head);
         let uploads = self.uploads.clone();
         let state = self.state.clone_ref(py);
         let shared = Arc::clone(&self.shared);

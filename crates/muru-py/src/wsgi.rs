@@ -1196,14 +1196,13 @@ pub fn run(
     shared: &Arc<Shared>,
     request: u64,
     app: &Py<PyAny>,
-    head: pb::RequestHead,
+    head: Arc<pb::RequestHead>,
     uploads: &[RawFd],
     body_rx: mpsc::Receiver<Bytes>,
     tx: outgoing::Sender,
     handoff: &Handoff,
     interrupt: Arc<Interrupt>,
 ) -> bool {
-    let head = Arc::new(head);
     let announce = head.expect_continue.then(|| tx.clone());
     let finished = tx.clone();
     let bridge_tx = tx.clone();
