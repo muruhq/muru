@@ -229,6 +229,8 @@ Upgrades are accepted at the edge (HTTP/1.1 Upgrade and HTTP/2 extended CONNECT)
 
 - Back-pressure is per socket: a slow client stops the edge reading that connection, which blocks the application's send() for that socket and nothing else.
 
+- The times of an open socket (section 4.18) are counted from what is heard and not from what the edge last did (issue 1559): `websocket.idle_timeout` from the last thing the client sent, its answers to pings included, and response_idle_timeout, which bounds the rest of a close once one side has begun it, from the last thing either side sent. What the edge spends passing something on is left out, since it listens to no one meanwhile. A write to the client has `websocket.idle_timeout` too, from when the client last took something: past that the client is taken to have gone, and the application gets 1006.
+
 ## 5.7 Descriptor passing
 
 File descriptors travel on the link itself, attached with SCM_RIGHTS to the frame that refers to them, so no correlation is needed: the descriptor arrives with the first byte of that frame. Both sides read the socket with recvmsg and a control buffer, since a plain read would discard an attached descriptor.
