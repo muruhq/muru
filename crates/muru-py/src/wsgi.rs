@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
 use crate::handoff::{Handoff, WsgiToAsgi};
+use crate::outgoing;
 use crate::pool::{Interrupt, Shared, Wait};
 use crate::timing::AppPhase;
 
@@ -134,7 +135,7 @@ pub enum Outgoing {
 /// Sends output to the coalescing task, detaching from the interpreter only
 /// when the channel is full.
 pub(crate) struct Sink {
-    pub(crate) tx: mpsc::Sender<Outgoing>,
+    pub(crate) tx: outgoing::Sender,
     pub(crate) interrupt: Arc<Interrupt>,
 }
 
@@ -192,7 +193,7 @@ pub struct StartResponse {
 
 impl StartResponse {
     fn new(
-        tx: mpsc::Sender<Outgoing>,
+        tx: outgoing::Sender,
         shared: Arc<Shared>,
         request: u64,
         mount: &str,
@@ -674,7 +675,7 @@ struct InputState {
     eof: bool,
     /// Where to announce the first read, when the client is waiting for
     /// 100 Continue before it sends the body (section 5.5).
-    announce: Option<mpsc::Sender<Outgoing>>,
+    announce: Option<outgoing::Sender>,
     /// The soft timeout's way out of a wait for the body, which also
     /// says whether the body stopped before its end.
     interrupt: Arc<Interrupt>,
@@ -701,13 +702,8 @@ impl InputState {
             return false;
         }
 
-        if let Some(tx) = self.announce.take()
-            && let Err(TrySendError::Full(item)) = tx.try_send(Outgoing::Continue)
-        {
-            let interrupt = &self.interrupt;
-            py.detach(|| {
-                let _ = interrupt.block_on(Wait::Output, tx.send(item));
-            });
+        if let Some(tx) = self.announce.take() {
+            let _ = tx.tell(Outgoing::Continue);
         }
 
         let next = match self.rx.try_recv() {
@@ -820,7 +816,7 @@ impl Input {
 impl Input {
     fn new(
         rx: mpsc::Receiver<Bytes>,
-        announce: Option<mpsc::Sender<Outgoing>>,
+        announce: Option<outgoing::Sender>,
         interrupt: Arc<Interrupt>,
     ) -> Self {
         Self {
@@ -1203,7 +1199,7 @@ pub fn run(
     head: pb::RequestHead,
     uploads: &[RawFd],
     body_rx: mpsc::Receiver<Bytes>,
-    tx: mpsc::Sender<Outgoing>,
+    tx: outgoing::Sender,
     handoff: &Handoff,
     interrupt: Arc<Interrupt>,
 ) -> bool {
@@ -1376,10 +1372,10 @@ fn run_app<'py>(
     head: &Arc<pb::RequestHead>,
     uploads: &[RawFd],
     body_rx: mpsc::Receiver<Bytes>,
-    announce: Option<mpsc::Sender<Outgoing>>,
+    announce: Option<outgoing::Sender>,
     start_response: &Bound<'py, StartResponse>,
     handoff: &Handoff,
-    tx: mpsc::Sender<Outgoing>,
+    tx: outgoing::Sender,
     request: u64,
     interrupt: Arc<Interrupt>,
 ) -> PyResult<()> {

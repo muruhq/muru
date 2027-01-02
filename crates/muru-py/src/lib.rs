@@ -12,6 +12,7 @@ mod gc;
 mod handoff;
 mod link;
 mod memory;
+mod outgoing;
 mod pool;
 mod progress;
 mod queue;

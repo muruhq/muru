@@ -189,7 +189,7 @@ pub struct RequestInfo {
     /// The request's way out to the edge, for giving it up (section 7.6)
     /// when the host condemns the worker and the code serving it cannot
     /// be interrupted.
-    pub outgoing: Option<tokio::sync::mpsc::Sender<crate::wsgi::Outgoing>>,
+    pub outgoing: Option<crate::outgoing::Sender>,
     /// Given up: the edge has answered the client, whatever the
     /// application thread still does.
     pub abandoned: bool,
@@ -948,11 +948,7 @@ impl Shared {
     }
 
     /// Note a request's channel to the edge, for giving it up.
-    pub fn request_outgoing(
-        &self,
-        id: u64,
-        outgoing: tokio::sync::mpsc::Sender<crate::wsgi::Outgoing>,
-    ) {
+    pub fn request_outgoing(&self, id: u64, outgoing: crate::outgoing::Sender) {
         if let Some(info) = self
             .active
             .lock()
@@ -1009,7 +1005,7 @@ impl Shared {
                 detail: String::new(),
             };
 
-            if outgoing.try_send(abort).is_ok() {
+            if outgoing.tell(abort).is_ok() {
                 info.abandoned = true;
                 given_up.push(info.request_id.clone());
             }
@@ -1081,7 +1077,7 @@ impl Shared {
         let info = active.values().find(|info| info.thread == Some(thread))?;
 
         if let Some(outgoing) = &info.outgoing {
-            let _ = outgoing.try_send(crate::wsgi::Outgoing::Hold { held: true });
+            let _ = outgoing.tell(crate::wsgi::Outgoing::Hold { held: true });
         }
 
         Some(info.request_id.clone())
@@ -1097,7 +1093,7 @@ impl Shared {
             .find(|info| info.request_id == request_id)
             .and_then(|info| info.outgoing.as_ref())
         {
-            let _ = outgoing.try_send(crate::wsgi::Outgoing::Hold { held: false });
+            let _ = outgoing.tell(crate::wsgi::Outgoing::Hold { held: false });
         }
     }
 

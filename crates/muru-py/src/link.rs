@@ -35,6 +35,7 @@ use muru_proto::socket::{self, LinkWriter};
 
 use crate::asgi;
 use crate::handoff;
+use crate::outgoing;
 use crate::pool::Shared;
 use crate::record;
 use crate::wsgi::{self, Outgoing};
@@ -1519,7 +1520,7 @@ async fn handle_request(
     let app = mount.app;
     let cancelled = Arc::new(AtomicBool::new(false));
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(8);
-    let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
+    let (out_tx, mut out_rx) = outgoing::channel();
     let done = tokio::sync::Notify::new();
     let (request_id, interrupt, timing) = shared.request_started(&head, progress);
     let body_interrupt = Arc::clone(&interrupt);
@@ -1556,7 +1557,7 @@ async fn handle_request(
 
         if early.load(Ordering::Relaxed) {
             drop(uploads);
-            let _ = out_tx.try_send(given_up());
+            let _ = out_tx.tell(given_up());
             worker_shared.request_finished(request_id);
             return;
         }
@@ -1784,7 +1785,7 @@ enum Begun {
 enum Output {
     /// Still to write: an item already taken from the output, if one
     /// was, and the output.
-    Open(Option<Outgoing>, mpsc::Receiver<Outgoing>),
+    Open(Option<Outgoing>, outgoing::Receiver),
     /// The request was given up before its task started and its end is
     /// written, with this result.
     Ended(io::Result<()>),
@@ -1836,7 +1837,7 @@ async fn handle_asgi_request(
     runner: Arc<Py<PyAny>>,
     mount: &crate::pool::Mount,
 ) -> io::Result<Option<frame::Frame>> {
-    let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
+    let (out_tx, mut out_rx) = outgoing::channel();
     let done = tokio::sync::Notify::new();
 
     // The task starts on the loop now; the channel is how the two sides
@@ -2327,7 +2328,7 @@ async fn write_hinted(
 /// the output.
 async fn write_grpc_response(
     mut first: Option<Outgoing>,
-    mut rx: mpsc::Receiver<Outgoing>,
+    mut rx: outgoing::Receiver,
     writer: &mut Writer,
     timing: &crate::timing::Timing,
 ) -> io::Result<()> {
@@ -2406,7 +2407,7 @@ async fn write_grpc_response(
 /// for a WebSocket's or a response that cannot carry one.
 async fn write_response_after(
     mut first: Option<Outgoing>,
-    mut rx: mpsc::Receiver<Outgoing>,
+    mut rx: outgoing::Receiver,
     writer: &mut Writer,
     trace: Option<&record::Trace>,
     hint: Option<&crate::pool::HintContext>,
