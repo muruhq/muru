@@ -46,6 +46,7 @@ pub mod finished;
 pub mod grpc;
 pub mod headers;
 pub mod health;
+mod heap;
 pub mod hints;
 pub mod ja4;
 pub mod link;

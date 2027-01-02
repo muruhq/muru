@@ -8,6 +8,7 @@ application chose.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import socket
@@ -200,6 +201,75 @@ def test_the_client_sends_while_large_messages_arrive(server: support.Server) ->
         finally:
             flooding.clear()
             talking.join()
+
+
+def test_messages_interrupted_after_a_large_one_arrive_whole(server: support.Server) -> None:
+    # Issue 1557: a second after a large message the edge replaces the
+    # buffers it grew, which must wait for a message that is part sent.
+
+    large = bytes(range(256)) * 2000
+
+    def parts() -> Iterator[str]:
+        yield "first "
+        time.sleep(1.5)
+        yield "second"
+
+    with open_socket(server, "/ws/echo", compression=None) as socket_:
+        socket_.send(large)
+        assert socket_.recv(timeout=10) == large
+        socket_.send(parts())
+        assert socket_.recv(timeout=10) == "first second"
+
+        # A frame cut inside its payload, its mask all zeros.
+
+        socket_.send(large)
+        assert socket_.recv(timeout=10) == large
+        frame = b"\x82\x86\x00\x00\x00\x00abcdef"
+        socket_.socket.sendall(frame[:9])
+        time.sleep(1.5)
+        socket_.socket.sendall(frame[9:])
+        assert socket_.recv(timeout=10) == b"abcdef"
+
+        # The replacement itself, and then both ways again.
+
+        time.sleep(1.5)
+        socket_.send("after")
+        assert socket_.recv(timeout=10) == "after"
+        socket_.send(large)
+        assert socket_.recv(timeout=10) == large
+
+
+def edge_memory(server: support.Server) -> int:
+    """The bytes of memory of the process that the edge runs in, which is muructl's own."""
+
+    rollup = Path(f"/proc/{server.process.pid}/smaps_rollup").read_text()
+    size = re.search(r"^Anonymous:\s+(\d+) kB", rollup, re.MULTILINE)
+    assert size is not None
+    return int(size[1]) * 1024
+
+
+@pytest.mark.requires_linux
+def test_a_quiet_websocket_gives_back_what_a_large_message_took(server: support.Server) -> None:
+    # Issue 1557: each of these held about 1 MB until it closed.
+
+    large = b"x" * 500_000
+
+    with contextlib.ExitStack() as opened:
+        sockets = [
+            opened.enter_context(open_socket(server, "/ws/echo", compression=None))
+            for _ in range(40)
+        ]
+        before = edge_memory(server)
+
+        for socket_ in sockets:
+            socket_.send(large)
+            assert socket_.recv(timeout=10) == large
+
+        deadline = time.monotonic() + 15
+
+        while (held := edge_memory(server) - before) > 10_000_000:
+            assert time.monotonic() < deadline, f"{held} bytes more than before the messages"
+            time.sleep(0.2)
 
 
 def test_a_rule_asks_for_larger_messages_under_the_operators_cap(tmp_path: Path) -> None:

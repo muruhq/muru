@@ -40,6 +40,11 @@ use crate::link::{Reader, Return, Writer};
 /// of 64 KB takes up to a fifth more, and one of 1 MB over half more.
 const READ_BUFFER: usize = 16 * 1024;
 
+/// How long after its last large message a WebSocket gives back the
+/// buffers that the message grew (issue 1557). Messages that follow each
+/// other sooner go on using them.
+const SETTLE: Duration = Duration::from_secs(1);
+
 /// A request that asks to become a WebSocket.
 pub(crate) struct Upgrade {
     /// The client's Sec-WebSocket-Key, for HTTP/1.1; HTTP/2 has none.
@@ -269,6 +274,14 @@ pub(crate) async fn relay(relay: Relay) {
     )
     .await;
 
+    // Issue 1557: the library's buffers grow to the largest message each
+    // way and stay so for as long as it is used. `settle` is when they are
+    // due to be replaced, and `taken` counts what the library has handed
+    // over, which says whether any of what it has read is still in them.
+
+    let mut settle: Option<tokio::time::Instant> = None;
+    let mut taken = 0;
+
     let mut closing = Closing::default();
 
     // A frame from the worker may be part read when the client or a timer
@@ -295,6 +308,7 @@ pub(crate) async fn relay(relay: Relay) {
                 incoming = socket.next(), if !closing.stream_done => Step::Client(incoming),
                 next = reading.frame(&mut reader), if !closing.worker_closed => Step::Worker(next),
                 _ = ping.tick() => Step::Ping,
+                () = until(settle), if settle.is_some() => Step::Settle,
             }
         })
         .await;
@@ -327,12 +341,40 @@ pub(crate) async fn relay(relay: Relay) {
                     closing.stream_done = true;
                 }
             }
+            Ok(Step::Settle) => {
+                settle = None;
+
+                if closing.winding_down() {
+                    continue;
+                }
+
+                // A message still arriving is waited for. Nothing is left
+                // to send once the flush is done, and a new WebSocket over
+                // the same connection goes on where this one was.
+
+                if socket.get_ref().frames.settled(taken) && socket.flush().await.is_ok() {
+                    socket = WebSocketStream::from_raw_socket(
+                        socket.into_inner(),
+                        Role::Server,
+                        Some(config),
+                    )
+                    .await;
+                    crate::heap::give_back();
+                } else {
+                    settle = Some(tokio::time::Instant::now() + SETTLE);
+                }
+            }
             Ok(Step::Client(incoming)) => {
                 last_activity = Instant::now();
+                taken += u64::from(matches!(incoming, Some(Ok(_))));
                 let outcome = client_step(incoming, &mut socket, &mut writer, &mut closing).await;
 
                 match outcome {
                     Ok(Some(relayed)) => {
+                        if relayed > READ_BUFFER as u64 {
+                            settle = Some(tokio::time::Instant::now() + SETTLE);
+                        }
+
                         if let Some(counted) = &counted {
                             counted.received(relayed);
                         }
@@ -366,6 +408,10 @@ pub(crate) async fn relay(relay: Relay) {
 
                     if closing.stream_done {
                         continue;
+                    }
+
+                    if size > READ_BUFFER as u64 {
+                        settle = Some(tokio::time::Instant::now() + SETTLE);
                     }
 
                     if socket.send(message).await.is_ok() {
@@ -589,6 +635,15 @@ enum Step {
     Client(Option<Result<Message, WsError>>),
     Worker(std::io::Result<Option<frame::Frame>>),
     Ping,
+    Settle,
+}
+
+/// Wait until `at`, or for ever without one.
+async fn until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn send_close(writer: &mut Writer, code: u16, reason: &str) -> std::io::Result<()> {
@@ -712,8 +767,14 @@ struct Frames {
     have: usize,
     /// The bytes of the payload being read that are still to come.
     payload: u64,
-    /// The frame being read is a close frame.
-    closing: bool,
+    /// The opcode of the frame being read.
+    opcode: u8,
+    /// The frame being read ends its message.
+    last: bool,
+    /// A message has begun and its last frame has not arrived.
+    unfinished: bool,
+    /// How many messages have arrived whole, control frames among them.
+    messages: u64,
     /// A whole close frame has arrived; nothing after it is looked at.
     closed: bool,
 }
@@ -721,6 +782,13 @@ struct Frames {
 impl Frames {
     /// The opcode of a close frame.
     const CLOSE: u8 = 0x8;
+
+    /// Whether the stream stands between two messages, with `taken` of
+    /// them handed over by the WebSocket layer: then that layer holds
+    /// nothing of what it has read.
+    fn settled(&self, taken: u64) -> bool {
+        self.have == 0 && self.payload == 0 && !self.unfinished && self.messages == taken
+    }
 
     fn follow(&mut self, mut data: &[u8]) {
         while !self.closed && !data.is_empty() {
@@ -739,13 +807,22 @@ impl Frames {
                     continue;
                 };
 
-                self.closing = self.header[0] & 0x0f == Self::CLOSE;
+                self.opcode = self.header[0] & 0x0f;
+                self.last = self.header[0] & 0x80 != 0;
                 self.payload = length;
                 self.have = 0;
             }
 
-            if self.payload == 0 && self.have == 0 && self.closing {
-                self.closed = true;
+            // The frame has ended. A control frame may come between the
+            // frames of a message and is a message of its own.
+
+            if self.payload == 0 && self.have == 0 {
+                self.messages += u64::from(self.last);
+                self.closed = self.opcode == Self::CLOSE;
+
+                if self.opcode < Self::CLOSE {
+                    self.unfinished = !self.last;
+                }
             }
         }
     }
@@ -852,6 +929,37 @@ mod tests {
         }
 
         assert!(frames.closed);
+    }
+
+    #[test]
+    fn a_stream_is_settled_between_messages_that_have_been_taken() {
+        let mut frames = Frames::default();
+        assert!(frames.settled(0));
+
+        // A whole message of two bytes, before and after it is taken.
+
+        frames.follow(&[0x82, 0x82, 1, 2, 3, 4, 9, 9]);
+        assert!(!frames.settled(0));
+        assert!(frames.settled(1));
+
+        // Part of a header, and then of a payload.
+
+        frames.follow(&[0x82]);
+        assert!(!frames.settled(1));
+        frames.follow(&[0x82, 1, 2, 3, 4, 9]);
+        assert!(!frames.settled(1));
+        frames.follow(&[9]);
+        assert!(frames.settled(2));
+
+        // A message in two fragments, with a ping between them.
+
+        frames.follow(&[0x01, 0x81, 1, 2, 3, 4, 9]);
+        assert!(!frames.settled(2));
+        frames.follow(&[0x89, 0x80, 1, 2, 3, 4]);
+        assert!(!frames.settled(3));
+        frames.follow(&[0x80, 0x81, 1, 2, 3, 4, 9]);
+        assert!(!frames.settled(3));
+        assert!(frames.settled(4));
     }
 
     #[test]
