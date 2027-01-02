@@ -1490,6 +1490,7 @@ class PastDeadline:
     path: str
     age_ms: int
     seen_at: float
+    responding: bool = False
     raised: bool = False
 
 
@@ -4825,6 +4826,7 @@ class Host:
                 str(request.get("path", "")),
                 int(request.get("age_ms", 0)),
                 time.monotonic(),
+                bool(request.get("responding", False)),
             )
         else:
             seen.age_ms = int(request.get("age_ms", seen.age_ms))
@@ -4866,7 +4868,8 @@ class Host:
         Section 11.7 (issue 706): the stack of the request's thread goes
         to the event's evidence for the request's record, and where it
         was to the message. A worker that does not answer within the
-        second gives neither.
+        second gives neither. The client was answered 504 only if the
+        response had not begun by the deadline (issue 1556).
         """
 
         answer = pending.answers.get(state.pid, {})
@@ -4877,13 +4880,17 @@ class Host:
             if (thread.get("request") or {}).get("request_id") == request_id
         ]
         where = f" at {place(serving[0]['frames'])}" if serving and serving[0].get("frames") else ""
+        client = (
+            "its response had begun by then and goes on"
+            if request.responding
+            else "the client was answered 504 and the request goes on in the worker"
+        )
         self.emit(
             "request.past_deadline",
             "warning",
             f"worker {self.worker_name(state.index)} (pid {state.pid}): request {request_id} "
             f"{request.method} {request.path} is past its deadline, "
-            f"{request.age_ms / 1000:.1f} s after the worker took it{where}; the client was "
-            "answered 504 and the request goes on in the worker",
+            f"{request.age_ms / 1000:.1f} s after the worker took it{where}; {client}",
             group=self.group_of(state.index).name,
             reason="deadline",
             evidence={

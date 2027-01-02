@@ -1141,11 +1141,12 @@ fn report_thread(fd: i32, shared: &Shared, memory_interval: Duration, stop: &Ato
         for request in shared.past_deadline(PAST_DEADLINE_LIMIT) {
             let path: String = request.path.chars().take(200).collect();
             let line = format!(
-                "{{\"past_deadline\":{{\"request_id\":{},\"method\":{},\"path\":{},\"age_ms\":{}}}}}\n",
+                "{{\"past_deadline\":{{\"request_id\":{},\"method\":{},\"path\":{},\"age_ms\":{},\"responding\":{}}}}}\n",
                 serde_json_string(&request.request_id),
                 serde_json_string(&request.method),
                 serde_json_string(&path),
-                request.age_ms
+                request.age_ms,
+                request.responding
             );
 
             // SAFETY: as above; a line skipped is sent again with the

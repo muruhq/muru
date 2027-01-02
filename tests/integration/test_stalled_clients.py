@@ -108,6 +108,27 @@ def test_a_client_that_takes_nothing_gives_up_its_place(server: support.Server) 
         assert taken < SIZE
 
 
+def test_the_deadlines_event_says_that_the_response_had_begun(server: support.Server) -> None:
+    """Issue 1556: no 504 was sent, as the event once said. The response
+    that is slow with its head is answered 504, and its event says so."""
+
+    server.mark_log()
+    began = time.monotonic()
+
+    with ask(server) as client:
+        assert client.recv(12) == b"HTTP/1.1 200"
+        wait_for_the_place(server, began)
+
+    assert server.wait_for_log("; its response had begun by then and goes on"), server.log()
+    line = next(line for line in server.log_since_mark().splitlines() if "had begun" in line)
+    assert "request.past_deadline" in line and "GET /large" in line
+
+    server.mark_log()
+    assert server.get("/sleep?seconds=4").status == 504
+    assert server.wait_for_log("the client was answered 504"), server.log()
+    wait_for_the_place(server, time.monotonic())
+
+
 def test_a_client_that_reads_slowly_gets_all_of_its_response(server: support.Server) -> None:
     before = stalled(server)
     began = time.monotonic()

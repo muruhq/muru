@@ -321,6 +321,9 @@ def test_a_request_past_its_deadline_is_one_event_until_it_ends(tmp_path: Path) 
     events = [message for message in sent if message.get("kind") == "request.past_deadline"]
     assert len(events) == 1
     assert "request r-1 GET /hang is past its deadline, 300.1 s" in str(events[0]["message"])
+    assert str(events[0]["message"]).endswith(
+        "; the client was answered 504 and the request goes on in the worker"
+    )
 
     # Issue 706: the worker gave no stacks here, so the evidence names the
     # request alone.
@@ -339,6 +342,22 @@ def test_a_request_past_its_deadline_is_one_event_until_it_ends(tmp_path: Path) 
     assert ended["kind"] == "request.ended"
     assert ended["evidence"] == {"worker": "0", "pid": 4242, "requests": ["r-1"]}
     assert "has ended in worker 0 (pid 4242)" in str(ended["message"])
+
+
+def test_a_response_begun_before_its_deadline_is_not_said_to_be_a_504(tmp_path: Path) -> None:
+    release = host.Release("plain_wsgi:application", None, host.Context(app="plain_wsgi"))
+    instance = host.Host(release, str(tmp_path), workers=1, threads=1)
+    sent: list[dict[str, object]] = []
+    instance.send_to_supervisor = sent.append  # type: ignore[method-assign]
+    state = host.WorkerState(0, 4242, 0, "w0.sock", time.monotonic(), -1)
+    request = {"request_id": "r-1", "method": "GET", "path": "/big", "age_ms": 60100}
+    instance.saw_past_deadline(state, {**request, "responding": True})
+    instance.raise_past_deadline(state, time.monotonic())
+
+    (event,) = [message for message in sent if message.get("kind") == "request.past_deadline"]
+    assert str(event["message"]).endswith(
+        "60.1 s after the worker took it; its response had begun by then and goes on"
+    )
 
 
 def test_a_relays_flush_is_answered_after_the_pipes_queued_for_it(tmp_path: Path) -> None:

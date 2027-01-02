@@ -439,11 +439,17 @@ for its stacks within a second:
 request.past_deadline: worker 0 (pid 41213): request 01J9Z3 GET /report is past its deadline, 60.0 s after the worker took it at report.py line 88 in totals, called from report.py line 40 in report; the client was answered 504 and the request goes on in the worker
 ```
 
+When the response had begun before the deadline, no 504 was sent and the
+client can still receive all of it. The event then ends with `its response
+had begun by then and goes on`. A response that is often reported so is
+long, or its client is slow to take it.
+
 `muructl requests --list` no longer lists a request the client has been
 answered for, but its thread is still held: `muructl debug status`
 counts it under THREADS and THREAD-OLDEST, and `muructl debug stacks`
-shows where it is. A streaming response or a WebSocket, which the
-deadline stops bounding once the response starts, raises no event.
+shows where it is. An event stream, another response with
+`X-Accel-Buffering: no` and a WebSocket raise no event, since they are
+meant to last.
 
 The application can see
 the deadline coming: `environ["muru.request_deadline"]`, or `request_deadline` in

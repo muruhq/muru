@@ -68,6 +68,9 @@ pub struct PastDeadline {
     pub path: String,
     /// How long the worker has had it, in milliseconds.
     pub age_ms: u64,
+    /// Its response had begun by the deadline, so the client was not
+    /// answered 504 (issue 1556).
+    pub responding: bool,
 }
 
 /// A thread's whole stack as a traceback writes it, outermost first, with
@@ -1619,12 +1622,13 @@ impl Shared {
     }
 
     /// The requests in flight past their deadline, at most `limit`, the
-    /// oldest first (section 7.6). The edge has answered each with a 504
-    /// and the code serving it goes on, so the host raises an event for
-    /// each. Streaming responses and WebSockets, which the deadline no
-    /// longer bounds once their response has started, are left out.
+    /// oldest first (section 7.6). The code serving each goes on, so the
+    /// host raises an event for it. The edge has answered it with a 504,
+    /// unless its response had begun by then. Responses that are flushed
+    /// piece by piece and WebSockets, which may last, are left out.
     pub fn past_deadline(&self, limit: usize) -> Vec<PastDeadline> {
         let now = Instant::now();
+        let now_ns = muru_proto::clock::monotonic_ns();
         let now_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
@@ -1640,11 +1644,17 @@ impl Shared {
                     && info.deadline_unix_ms != 0
                     && now_unix_ms >= info.deadline_unix_ms
             })
-            .map(|info| PastDeadline {
-                request_id: info.request_id.clone(),
-                method: info.method.clone(),
-                path: info.path.clone(),
-                age_ms: now.saturating_duration_since(info.started).as_millis() as u64,
+            .map(|info| {
+                let past_ms = now_unix_ms - info.deadline_unix_ms;
+                let deadline = now_ns.saturating_sub(past_ms.saturating_mul(1_000_000));
+
+                PastDeadline {
+                    request_id: info.request_id.clone(),
+                    method: info.method.clone(),
+                    path: info.path.clone(),
+                    age_ms: now.saturating_duration_since(info.started).as_millis() as u64,
+                    responding: info.timing.head_at().is_some_and(|head| head < deadline),
+                }
             })
             .collect();
 
