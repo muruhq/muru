@@ -590,7 +590,7 @@ The three values, 80%, 2 s and 1%, are fixed. An operator who wants a different 
 
 Slow requests that hold a connection active without progress are bounded by header_read_timeout and body_idle_timeout (section 4.6), so they cannot pin connections indefinitely. WebSockets have idle rules of their own.
 
-**Requests that wait for a worker** (issue 1509, ADR 0159). What waits in the edge takes its memory, about 44 KB a request and 57 KB over TLS, and neither the queue timeout nor max_connections bounds how many there are. max_queued_requests does, under one name at three levels: for the whole edge (the daemon's `[limits]`, the serve tables, `--max-queued-requests` of run and serve), for an application over all its groups (`[app.NAME.limits]`, `muructl app set --limit`), and for each worker group (the release's table, or the group's own over it).
+**Requests that wait for a worker** (issue 1509, ADR 0159). What waits in the edge takes its memory, about 38 KB a request and 50 KB over TLS, and neither the queue timeout nor max_connections bounds how many there are. max_queued_requests does, under one name at three levels: for the whole edge (the daemon's `[limits]`, the serve tables, `--max-queued-requests` of run and serve), for an application over all its groups (`[app.NAME.limits]`, `muructl app set --limit`), and for each worker group (the release's table, or the group's own over it).
 
 - A request is counted from when it finds every slot taken, or its group without a worker, until it has a slot. One that finds a slot free is not counted, is not refused and costs nothing for the limit.
 

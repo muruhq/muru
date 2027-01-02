@@ -2592,8 +2592,9 @@ const CLIENT_GONE: (u16, &str) = (499, "client_gone");
 /// The access log record of a request in progress. One dropped before it
 /// is completed is that of a client that left before the response began,
 /// since hyper drops such a request where it stands, and is completed as
-/// that.
-pub(crate) struct Recording(Option<Recorded>);
+/// that. It is a box, since each step of a request that it is passed to
+/// has room of its own for what it is given (issue 1563).
+pub(crate) struct Recording(Option<Box<Recorded>>);
 
 /// What a [`Recording`] has of its request.
 pub(crate) struct Recorded {
@@ -2628,13 +2629,17 @@ impl std::ops::Deref for Recording {
     type Target = Recorded;
 
     fn deref(&self) -> &Recorded {
-        self.0.as_ref().expect("a recording is whole until it ends")
+        self.0
+            .as_deref()
+            .expect("a recording is whole until it ends")
     }
 }
 
 impl std::ops::DerefMut for Recording {
     fn deref_mut(&mut self) -> &mut Recorded {
-        self.0.as_mut().expect("a recording is whole until it ends")
+        self.0
+            .as_deref_mut()
+            .expect("a recording is whole until it ends")
     }
 }
 
@@ -2799,7 +2804,7 @@ impl Recording {
 
         record.client_times.read = context.read.filter(|_| first_hop);
 
-        Self(Some(Recorded {
+        Self(Some(Box::new(Recorded {
             log: Arc::clone(&context.access_log),
             silent: context.handler.is_some(),
             in_flight: context.access_log.begin(&record),
@@ -2811,12 +2816,12 @@ impl Recording {
             noted: context.noted.clone(),
             waiting: None,
             dispatched: None,
-        }))
+        })))
     }
 
     /// The request is over: what it has recorded, which its drop then
     /// leaves alone.
-    fn end(mut self) -> Recorded {
+    fn end(mut self) -> Box<Recorded> {
         self.0.take().expect("a recording is whole until it ends")
     }
 
@@ -2922,14 +2927,14 @@ impl Recorded {
         self.record.received += self.received.swap(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn hop(mut self, status: u16) {
+    fn hop(mut self: Box<Self>, status: u16) {
         self.record.status = status;
         self.record.total = self.started.elapsed();
         self.take_received();
         self.log.record_hop(&self.record);
     }
 
-    fn open_websocket(mut self) -> crate::access::WebSocket {
+    fn open_websocket(mut self: Box<Self>) -> crate::access::WebSocket {
         self.record.status = 101;
         self.record.total = self.started.elapsed();
         let opened = self.record.clone();
@@ -2943,7 +2948,7 @@ impl Recorded {
         log.open_websocket(opened)
     }
 
-    fn complete(mut self, status: u16, reason: &str, bytes: u64) {
+    fn complete(mut self: Box<Self>, status: u16, reason: &str, bytes: u64) {
         self.record.status = status;
         self.record.reason = reason.to_owned();
         self.record.bytes = bytes;

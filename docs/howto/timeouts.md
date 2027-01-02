@@ -268,8 +268,8 @@ running do not count, and one that finds a worker free is never refused.
 
 The limit is there for the memory that waiting requests take, which the
 time they may wait does not bound: at 10,000 requests a second, 50,000 can
-arrive within 5 seconds. Each takes about 44 KB in the edge while it waits,
-or 57 KB over TLS, so 1,000 take about 44 MB or 57 MB. That is measured
+arrive within 5 seconds. Each takes about 38 KB in the edge while it waits,
+or 50 KB over TLS, so 1,000 take about 38 MB or 50 MB. That is measured
 with small requests, each on an HTTP/1.1 connection of its own. While
 requests come and go quickly, as they do in an overload, it is up to twice
 as much or more: with 2,500 waiting and more being refused, the edge of a
