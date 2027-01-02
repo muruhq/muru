@@ -12,6 +12,7 @@ import json
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.request
 from collections.abc import Callable, Iterator
@@ -173,6 +174,32 @@ def test_the_edge_hangs_up_once_its_close_is_answered(server: support.Server) ->
     assert closed.value.rcvd is not None
     assert closed.value.rcvd.code == 1009
     assert time.monotonic() - started < 5
+
+
+def test_the_client_sends_while_large_messages_arrive(server: support.Server) -> None:
+    # Issue 1558: a frame from the worker that was part read when the
+    # client's message came was lost, and the socket with it.
+
+    with open_socket(server, "/ws/flood", max_size=None, compression=None) as socket_:
+        flooding = threading.Event()
+        flooding.set()
+
+        def talk() -> None:
+            while flooding.is_set():
+                socket_.send("x")
+                time.sleep(0.0005)
+
+        talking = threading.Thread(target=talk)
+        talking.start()
+
+        try:
+            for number in range(40):
+                assert socket_.recv(timeout=10) == bytes([number]) * 900_000
+
+            assert int(socket_.recv(timeout=10)) > 0
+        finally:
+            flooding.clear()
+            talking.join()
 
 
 def test_a_rule_asks_for_larger_messages_under_the_operators_cap(tmp_path: Path) -> None:

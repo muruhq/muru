@@ -270,6 +270,11 @@ pub(crate) async fn relay(relay: Relay) {
     .await;
 
     let mut closing = Closing::default();
+
+    // A frame from the worker may be part read when the client or a timer
+    // is ready first, and is gone on with at the next wait.
+
+    let mut reading = frame::Reading::default();
     let mut pieces = frame::Pieces::default();
     let mut intact = true;
     let mut last_activity = Instant::now();
@@ -288,7 +293,7 @@ pub(crate) async fn relay(relay: Relay) {
         let step = tokio::time::timeout(wait, async {
             tokio::select! {
                 incoming = socket.next(), if !closing.stream_done => Step::Client(incoming),
-                next = frame::read(&mut reader), if !closing.worker_closed => Step::Worker(next),
+                next = reading.frame(&mut reader), if !closing.worker_closed => Step::Worker(next),
                 _ = ping.tick() => Step::Ping,
             }
         })

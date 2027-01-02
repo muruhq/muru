@@ -325,6 +325,28 @@ async def websocket(scope: Scope, receive: Receive, send: Send) -> None:
 
         await asyncio.sleep(0.5)
 
+    if path == "/ws/flood":
+        # Sends large messages, each of one byte value, while it receives,
+        # and ends with how many messages it has had.
+
+        received = 0
+
+        async def count() -> None:
+            nonlocal received
+
+            while (await receive())["type"] == "websocket.receive":
+                received += 1
+
+        counting = asyncio.create_task(count())
+
+        for number in range(40):
+            await send({"type": "websocket.send", "bytes": bytes([number]) * 900_000})
+
+        await asyncio.sleep(0.2)
+        await send({"type": "websocket.send", "text": str(received)})
+        await counting
+        return
+
     # Echo until the client goes away, then say how it ended on stdout.
 
     while True:
