@@ -2312,7 +2312,7 @@ async fn serve<I>(
         // state, for as long as the connection is open: under every
         // streaming response and every idle keep-alive connection.
 
-        let answer = async move {
+        let answer = Box::pin(async move {
             // Section 4.6: answered as the parser answers one it refuses,
             // before the request is anything to route or to record.
 
@@ -3694,13 +3694,21 @@ async fn serve<I>(
             }
 
             Ok::<_, Infallible>(response)
-        };
+        });
 
-        Box::pin(async move {
+        // Issue 1552: only the box goes into this future, which hyper
+        // keeps in the connection's state. An async block has room twice
+        // for a future it captures and awaits, so that one which took the
+        // request's own future would double what a request holds.
+
+        let answer = async move {
             answer
                 .await
                 .map(|response| response.map(|body| activity::Tracked::new(body, busy, http2)))
-        })
+        };
+        debug_assert!(size_of_val(&answer) < 256);
+
+        answer
     });
 
     // With upgrades, so a 101 hands the connection over for WebSockets.
