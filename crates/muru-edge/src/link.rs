@@ -31,13 +31,12 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, StreamBody};
 use hyper::body::{Body, Frame};
 use muru_proto::buffers;
-use muru_proto::descriptors::FdReader;
 use muru_proto::frame::{self, flag, kind};
+use muru_proto::reader::LinkReader;
 use muru_proto::socket::{self, LinkWriter};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
 use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
@@ -83,7 +82,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// exceeded.
 pub const DEFAULT_MAX_BODY_SIZE: u64 = 10 * 1024 * 1024;
 
-pub(crate) type Reader = BufReader<FdReader>;
+pub(crate) type Reader = LinkReader;
 pub(crate) type Writer = LinkWriter;
 
 /// One idle connection to a worker.
@@ -1725,7 +1724,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
     }
 
     let (reader, mut writer) = socket::split(stream)?;
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
+    let mut reader = LinkReader::new(reader);
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
@@ -6003,7 +6002,7 @@ mod tests {
             }
 
             drop(Awaited::new(
-                BufReader::new(reader),
+                super::LinkReader::new(reader),
                 Arc::clone(&back),
                 "default".to_owned(),
                 Duration::from_secs(5),
@@ -6880,7 +6879,7 @@ mod tests {
     fn idle_conn() -> (Conn, std::os::unix::net::UnixStream) {
         let (edge, worker) = UnixStream::pair().unwrap();
         let (reader, writer) = socket::split(edge).unwrap();
-        let reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
+        let reader = super::LinkReader::new(reader);
         let conn = Conn {
             reader,
             writer,

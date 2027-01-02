@@ -25,12 +25,12 @@ use muru_proto::frame::{self, flag, kind};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
 use pyo3::prelude::*;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use muru_proto::buffers;
-use muru_proto::descriptors::FdReader;
+use muru_proto::reader::LinkReader;
 use muru_proto::socket::{self, LinkWriter};
 
 use crate::asgi;
@@ -56,7 +56,7 @@ const COALESCE_MAX_DELAY: Duration = Duration::from_millis(10);
 /// Payloads up to this size are copied into one buffer with their header.
 const SMALL_PAYLOAD: usize = 16 * 1024;
 
-type Reader = BufReader<FdReader>;
+type Reader = LinkReader;
 type Writer = LinkWriter;
 
 /// Python callables run at points in the worker's life (section 6.3).
@@ -1213,7 +1213,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         }
     };
 
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
+    let mut reader = LinkReader::new(reader);
 
     // Whether the edge takes PROGRESS frames is kept for the connection:
     // while one edge takes the place of another both have requests here,

@@ -1007,7 +1007,7 @@ mod tests {
 
         let halves = |stream| {
             let (reader, writer) = muru_proto::socket::split(stream).unwrap();
-            let reader = tokio::io::BufReader::with_capacity(frame::READ_BUFFER, reader);
+            let reader = muru_proto::reader::LinkReader::new(reader);
             (reader, writer)
         };
 

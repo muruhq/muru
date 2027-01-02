@@ -39,6 +39,7 @@ fn control_space(count: usize) -> usize {
 
 /// The read half of a link that keeps the descriptors attached to what it
 /// reads, for the frames that refer to them.
+#[derive(Debug)]
 pub struct FdReader {
     stream: Arc<AsyncFd<UnixStream>>,
     received: VecDeque<OwnedFd>,
