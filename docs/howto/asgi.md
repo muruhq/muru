@@ -196,8 +196,11 @@ limit is on what the client sends: a message the application sends is
 not bounded by it.
 
 The edge pings a client that has been quiet for 30 seconds and closes a
-socket that stays silent for five minutes with 1001. Open sockets count
-against the worker's `--concurrency`, not against any thread count.
+socket that stays silent for five minutes, answering no ping, with 1001.
+A client that takes nothing of what it is sent for five minutes is given
+up on, and the application gets `websocket.disconnect` with 1006. Open
+sockets count against the worker's `--concurrency`, not against any
+thread count.
 
 A worker that stops, because its release is drained or replaced or the
 worker itself is recycled, closes its open sockets with 1001 ("the server

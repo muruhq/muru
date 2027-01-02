@@ -25,16 +25,17 @@ use muru_proto::frame::{self, flag, kind};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
 use pyo3::prelude::*;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use muru_proto::buffers;
-use muru_proto::descriptors::FdReader;
+use muru_proto::reader::LinkReader;
 use muru_proto::socket::{self, LinkWriter};
 
 use crate::asgi;
 use crate::handoff;
+use crate::outgoing;
 use crate::pool::Shared;
 use crate::record;
 use crate::wsgi::{self, Outgoing};
@@ -55,7 +56,7 @@ const COALESCE_MAX_DELAY: Duration = Duration::from_millis(10);
 /// Payloads up to this size are copied into one buffer with their header.
 const SMALL_PAYLOAD: usize = 16 * 1024;
 
-type Reader = BufReader<FdReader>;
+type Reader = LinkReader;
 type Writer = LinkWriter;
 
 /// Python callables run at points in the worker's life (section 6.3).
@@ -1141,11 +1142,12 @@ fn report_thread(fd: i32, shared: &Shared, memory_interval: Duration, stop: &Ato
         for request in shared.past_deadline(PAST_DEADLINE_LIMIT) {
             let path: String = request.path.chars().take(200).collect();
             let line = format!(
-                "{{\"past_deadline\":{{\"request_id\":{},\"method\":{},\"path\":{},\"age_ms\":{}}}}}\n",
+                "{{\"past_deadline\":{{\"request_id\":{},\"method\":{},\"path\":{},\"age_ms\":{},\"responding\":{}}}}}\n",
                 serde_json_string(&request.request_id),
                 serde_json_string(&request.method),
                 serde_json_string(&path),
-                request.age_ms
+                request.age_ms,
+                request.responding
             );
 
             // SAFETY: as above; a line skipped is sent again with the
@@ -1211,7 +1213,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         }
     };
 
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
+    let mut reader = LinkReader::new(reader);
 
     // Whether the edge takes PROGRESS frames is kept for the connection:
     // while one edge takes the place of another both have requests here,
@@ -1335,7 +1337,12 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         };
 
         let request_end = request.is_end();
-        let Ok(head) = pb::RequestHead::decode(request.payload) else {
+
+        // The head is in the one place for as long as the request lasts:
+        // each step it is passed to would have room of its own for it in
+        // this task (issue 1562).
+
+        let Ok(head) = pb::RequestHead::decode(request.payload).map(Arc::new) else {
             return;
         };
 
@@ -1456,7 +1463,7 @@ pub(crate) fn given_up() -> Outgoing {
 async fn handle_request(
     reader: &mut Reader,
     writer: &mut Writer,
-    head: pb::RequestHead,
+    head: Arc<pb::RequestHead>,
     uploads: Vec<OwnedFd>,
     request_end: bool,
     progress: bool,
@@ -1518,7 +1525,7 @@ async fn handle_request(
     let app = mount.app;
     let cancelled = Arc::new(AtomicBool::new(false));
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(8);
-    let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
+    let (out_tx, mut out_rx) = outgoing::channel();
     let done = tokio::sync::Notify::new();
     let (request_id, interrupt, timing) = shared.request_started(&head, progress);
     let body_interrupt = Arc::clone(&interrupt);
@@ -1555,7 +1562,7 @@ async fn handle_request(
 
         if early.load(Ordering::Relaxed) {
             drop(uploads);
-            let _ = out_tx.try_send(given_up());
+            let _ = out_tx.tell(given_up());
             worker_shared.request_finished(request_id);
             return;
         }
@@ -1603,7 +1610,7 @@ async fn handle_request(
                 Some(Outgoing::Handoff { .. }) => {
                     let channel = slot.channel().expect("a handoff sets the channel first");
                     write_detach(writer, true).await?;
-                    return handle_websocket(
+                    return Box::pin(handle_websocket(
                         reader,
                         writer,
                         Output::Open(None, out_rx),
@@ -1611,7 +1618,7 @@ async fn handle_request(
                         channel,
                         &done,
                         request_id,
-                    )
+                    ))
                     .await;
                 }
 
@@ -1783,7 +1790,7 @@ enum Begun {
 enum Output {
     /// Still to write: an item already taken from the output, if one
     /// was, and the output.
-    Open(Option<Outgoing>, mpsc::Receiver<Outgoing>),
+    Open(Option<Outgoing>, outgoing::Receiver),
     /// The request was given up before its task started and its end is
     /// written, with this result.
     Ended(io::Result<()>),
@@ -1827,7 +1834,7 @@ impl Output {
 async fn handle_asgi_request(
     reader: &mut Reader,
     writer: &mut Writer,
-    head: pb::RequestHead,
+    head: Arc<pb::RequestHead>,
     uploads: Vec<OwnedFd>,
     request_end: bool,
     progress: bool,
@@ -1835,7 +1842,7 @@ async fn handle_asgi_request(
     runner: Arc<Py<PyAny>>,
     mount: &crate::pool::Mount,
 ) -> io::Result<Option<frame::Frame>> {
-    let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
+    let (out_tx, mut out_rx) = outgoing::channel();
     let done = tokio::sync::Notify::new();
 
     // The task starts on the loop now; the channel is how the two sides
@@ -1843,7 +1850,6 @@ async fn handle_asgi_request(
     // function returns, when the request has ended, which for a request
     // handed to WSGI is after its WSGI response.
 
-    let head = Arc::new(head);
     let (request_id, interrupt, timing) = shared.request_started(&head, progress);
     shared.request_outgoing(request_id, out_tx.clone());
 
@@ -1946,14 +1952,20 @@ async fn handle_asgi_request(
 
     let channel = channel.get();
 
+    // Each of these is a box of its own, since this task otherwise has room
+    // for the larger of them whatever it serves (issue 1562).
+
     if head.scope == pb::Scope::Websocket as i32 {
-        return handle_websocket(reader, writer, output, shared, channel, &done, request_id).await;
+        return Box::pin(handle_websocket(
+            reader, writer, output, shared, channel, &done, request_id,
+        ))
+        .await;
     }
 
     if head.scope == pb::Scope::Grpc as i32 {
-        return handle_grpc(
+        return Box::pin(handle_grpc(
             reader, writer, output, shared, channel, &done, request_id, &head, &timing,
-        )
+        ))
         .await;
     }
 
@@ -2326,7 +2338,7 @@ async fn write_hinted(
 /// the output.
 async fn write_grpc_response(
     mut first: Option<Outgoing>,
-    mut rx: mpsc::Receiver<Outgoing>,
+    mut rx: outgoing::Receiver,
     writer: &mut Writer,
     timing: &crate::timing::Timing,
 ) -> io::Result<()> {
@@ -2405,7 +2417,7 @@ async fn write_grpc_response(
 /// for a WebSocket's or a response that cannot carry one.
 async fn write_response_after(
     mut first: Option<Outgoing>,
-    mut rx: mpsc::Receiver<Outgoing>,
+    mut rx: outgoing::Receiver,
     writer: &mut Writer,
     trace: Option<&record::Trace>,
     hint: Option<&crate::pool::HintContext>,

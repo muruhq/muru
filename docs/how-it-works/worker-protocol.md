@@ -66,7 +66,11 @@ between pieces by default, still applies.
 A slow client holds back the application. When the edge cannot write to
 the client it stops reading from the link, the worker's sends wait with
 the GIL released, and the application's next yield or `send()` waits.
-Nothing is buffered without bound.
+Nothing is buffered without bound: up to 256 KiB of a response waits in
+the worker, besides what the sockets hold. A client that takes nothing for the
+`response_idle` timeout is
+[cut off](../howto/timeouts.md#clients-that-stop-reading), and the
+application is told as when a client leaves.
 
 When the client goes away, an ASGI application's `receive()` returns
 `http.disconnect`. A WSGI application finds out only through its

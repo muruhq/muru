@@ -34,6 +34,8 @@ class Connection:
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=20)
         self.statuses: dict[int, int] = {}
         self.ended: set[int] = set()
+        self.reset: set[int] = set()
+        self.taken: dict[int, int] = {}
         self.going_away = False
         self.received = b""
         self.protocol.initiate_connection()
@@ -113,6 +115,17 @@ class Connection:
                 self.statuses[event.stream_id] = int(dict(event.headers)[":status"])
             elif isinstance(event, h2.events.StreamEnded):
                 self.ended.add(event.stream_id)
+            elif isinstance(event, h2.events.StreamReset):
+                self.reset.add(event.stream_id)
+            elif isinstance(event, h2.events.DataReceived):
+                self.taken[event.stream_id] = self.taken.get(event.stream_id, 0) + len(event.data)
+
+    def room(self, count: int, stream: int | None = None) -> None:
+        """Give the edge room to send `count` bytes more, on the connection
+        or on one of its streams."""
+
+        self.protocol.increment_flow_control_window(count, stream)
+        self.sock.sendall(self.protocol.data_to_send())
 
     def finish(self, stream: int) -> int:
         """The status of a stream's response, once all of it is there."""

@@ -156,6 +156,11 @@ a new one `muru_connections_evicted_total`. Evictions that go on say that
 `overloaded` that it is too low for its connections in use. The
 [metrics guide](metrics.md) lists them all.
 
+A connection with a request in progress is in use for as long as the
+response takes, but not when its client has stopped reading: a response of
+which the client [takes nothing](timeouts.md#clients-that-stop-reading) for
+the `response_idle` timeout is cut off.
+
 ## The backlog
 
 Connections that arrive faster than the edge accepts them wait in the

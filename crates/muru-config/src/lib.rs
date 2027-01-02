@@ -3460,7 +3460,8 @@ pub struct Timeouts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the host's, else `body_idle_timeout` in `[limits]`"))]
     pub body_idle_timeout: Option<String>,
-    /// Time a worker here may pause mid-response.
+    /// Time a worker here may pause mid-response, and a client may take
+    /// nothing of one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the host's, else `response_idle_timeout` in `[limits]`"))]
     pub response_idle_timeout: Option<String>,
@@ -4490,7 +4491,8 @@ pub struct RequestTimeouts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub body_idle_timeout: Option<String>,
-    /// Time a worker may pause mid-response.
+    /// Time a worker may pause mid-response, and a client may take nothing
+    /// of one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub response_idle_timeout: Option<String>,
@@ -4521,7 +4523,8 @@ pub struct RequestCaps {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the wider cap, else 5m"))]
     pub body_idle_timeout: Option<String>,
-    /// The longest a worker may pause mid-response.
+    /// The longest a worker may pause mid-response, and a client may take
+    /// nothing of one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the wider cap, else 5m"))]
     pub response_idle_timeout: Option<String>,
@@ -4580,7 +4583,8 @@ pub struct AppLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the wider cap, else 5m"))]
     pub body_idle_timeout: Option<String>,
-    /// The longest a worker may pause mid-response.
+    /// The longest a worker may pause mid-response, and a client may take
+    /// nothing of one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the wider cap, else 5m"))]
     pub response_idle_timeout: Option<String>,
@@ -4644,7 +4648,8 @@ pub struct RequestLimitSettings {
     pub request_deadline: Option<Duration>,
     /// Time a client may pause while sending a body.
     pub body_idle_timeout: Option<Duration>,
-    /// Time a worker may pause mid-response.
+    /// Time a worker may pause mid-response, and a client may take nothing
+    /// of one.
     pub response_idle_timeout: Option<Duration>,
     /// The largest WebSocket message a client may send, in bytes.
     pub websocket_max_message_size: Option<u64>,

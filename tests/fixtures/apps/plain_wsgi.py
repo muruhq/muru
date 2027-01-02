@@ -168,13 +168,18 @@ def application(environ: dict[str, Any], start_response: Callable[..., Any]) -> 
         return [body]
 
     if path == "/large":
-        # A megabyte, or as many as asked for.
+        # A megabyte, or as many as asked for, whole or in so many pieces.
 
         large = LARGE * int(query.get("mb", "1"))
         start_response(
             "200 OK",
             [("Content-Type", "application/octet-stream"), ("Content-Length", str(len(large)))],
         )
+
+        if "pieces" in query:
+            size = len(large) // int(query["pieces"])
+            return (large[at : at + size] for at in range(0, len(large), size))
+
         return [large]
 
     if path == "/grow":

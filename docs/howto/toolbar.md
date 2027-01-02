@@ -514,8 +514,9 @@ for each capture, named by the event and its time:
   timeout](timeouts.md#the-soft-timeout). The stack of its thread is
   taken just before the timeout interrupts it.
 
-- `request.past_deadline`: the request was still running when the edge
-  answered it 504 at its [deadline](timeouts.md#past-the-deadline). The
+- `request.past_deadline`: the request was still running at its
+  [deadline](timeouts.md#past-the-deadline), when the edge answered it
+  504 unless its response had begun. The
   stack is its thread's a second or two after the deadline. If the
   request later ends while its record is kept, a `request.ended` entry
   says so, with how long it had been running when it was last seen.

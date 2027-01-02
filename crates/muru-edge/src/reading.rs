@@ -18,6 +18,7 @@
 //! after a 100 Continue, sets the mark too, and the response's writes
 //! clear it again, so it is never taken for the next request's.
 
+use std::os::fd::RawFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -149,10 +150,15 @@ impl Mark {
         self.http2.store(true, Ordering::Relaxed);
     }
 
+    /// Whether the connection speaks HTTP/2.
+    pub fn is_http2(&self) -> bool {
+        self.http2.load(Ordering::Relaxed)
+    }
+
     /// When the head that is now arriving began to, over HTTP/1.x. Over
     /// HTTP/2 a read need not belong to a request.
     pub fn arriving(&self) -> Option<Instant> {
-        if self.http2.load(Ordering::Relaxed) {
+        if self.is_http2() {
             return None;
         }
 
@@ -176,6 +182,31 @@ impl Mark {
 impl Default for Mark {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// How many bytes written to a connected socket the other end has not
+/// taken yet: not acknowledged over TCP, not read on a Unix socket. The
+/// kernel makes room for more only once a good part of a long queue is
+/// gone, so that a slow client goes on taking what it was sent for
+/// minutes without one more write. Nothing where that cannot be told.
+pub(crate) fn untaken(socket: RawFd) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut count: libc::c_int = 0;
+
+        // SAFETY: TIOCOUTQ, which is SIOCOUTQ for a socket, writes one int
+        // to the address it is given, which is that of a local. A
+        // descriptor that is none of these gives an error.
+
+        let result = unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &raw mut count) };
+        (result == 0).then(|| u32::try_from(count).unwrap_or_default())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        None
     }
 }
 

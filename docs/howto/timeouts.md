@@ -9,7 +9,7 @@ it fires:
 | `queue` | 5s | from arrival to a worker thread picking the request up | 503 `queue_timeout` with `Retry-After: 1`, or `cold_start_timeout` when the group had no worker and none started; it is [shorter while the workers are behind](#when-the-workers-are-behind) |
 | `deadline` | 60s | from arrival to the response head | 504 `deadline`; the worker is told to abandon the request, and its place is free for another once it has |
 | `body_idle` | 60s | between two chunks of a streamed request body | 408 `client_timeout` if no response has started |
-| `response_idle` | 60s | between two chunks of a streamed response | the response is cut off and the connection closed |
+| `response_idle` | 60s | between two chunks of a streamed response, and while the client [takes nothing](#clients-that-stop-reading) of a response that is there for it | the response is cut off and the connection closed; over HTTP/2 only the response is, when it is the client that takes nothing |
 | `keep_alive` | 20s | an idle keep-alive connection waiting for its next request | the connection is closed (see the [connections guide](connections.md)) |
 | `keep_alive_proxy` | 75s | the same, for a trusted proxy's connection | the connection is closed |
 
@@ -268,8 +268,8 @@ running do not count, and one that finds a worker free is never refused.
 
 The limit is there for the memory that waiting requests take, which the
 time they may wait does not bound: at 10,000 requests a second, 50,000 can
-arrive within 5 seconds. Each takes about 44 KB in the edge while it waits,
-or 57 KB over TLS, so 1,000 take about 44 MB or 57 MB. That is measured
+arrive within 5 seconds. Each takes about 38 KB in the edge while it waits,
+or 50 KB over TLS, so 1,000 take about 38 MB or 50 MB. That is measured
 with small requests, each on an HTTP/1.1 connection of its own. While
 requests come and go quickly, as they do in an overload, it is up to twice
 as much or more: with 2,500 waiting and more being refused, the edge of a
@@ -400,6 +400,30 @@ host's or a route's cap. The admin API gives the same lists: `caps` on
 `GetStatus`, and `caps_in_force` on `GetApp` and on the plan of
 `PlanDeploy`.
 
+## Clients that stop reading
+
+A response that is larger than the buffers between the application and the
+client keeps its place in the worker until the client has taken most of it.
+A client that stops reading would keep it for good, so `response_idle` bounds
+that too: when the client takes nothing for that long, while there is some of
+the response for it to take, the response is cut off and the place is free
+for another request. It can take up to the `keep_alive` timeout longer, 20
+seconds by default, before Muru notices.
+
+Any progress starts the time again. A client on a slow line gets all of its
+response, however long that takes, as long as it reads a couple of kilobytes
+a second. An event stream with nothing to send is not cut for its client's
+sake, though `response_idle` still bounds how long the application may be
+silent.
+
+A download or a video player that is paused for longer than the timeout is
+cut off as well, and has to ask for the rest. Where that matters, give those
+paths a longer `response_idle_timeout` with a
+[requests rule](request-settings.md).
+
+The metric `muru_responses_stalled_total` counts the responses that were cut
+off so, by listener.
+
 ## Past the deadline
 
 A request past its deadline keeps running in the worker after the client
@@ -415,11 +439,17 @@ for its stacks within a second:
 request.past_deadline: worker 0 (pid 41213): request 01J9Z3 GET /report is past its deadline, 60.0 s after the worker took it at report.py line 88 in totals, called from report.py line 40 in report; the client was answered 504 and the request goes on in the worker
 ```
 
+When the response had begun before the deadline, no 504 was sent and the
+client can still receive all of it. The event then ends with `its response
+had begun by then and goes on`. A response that is often reported so is
+long, or its client is slow to take it.
+
 `muructl requests --list` no longer lists a request the client has been
 answered for, but its thread is still held: `muructl debug status`
 counts it under THREADS and THREAD-OLDEST, and `muructl debug stacks`
-shows where it is. A streaming response or a WebSocket, which the
-deadline stops bounding once the response starts, raises no event.
+shows where it is. An event stream, another response with
+`X-Accel-Buffering: no` and a WebSocket raise no event, since they are
+meant to last.
 
 The application can see
 the deadline coming: `environ["muru.request_deadline"]`, or `request_deadline` in

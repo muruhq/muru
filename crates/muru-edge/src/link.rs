@@ -31,13 +31,12 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, StreamBody};
 use hyper::body::{Body, Frame};
 use muru_proto::buffers;
-use muru_proto::descriptors::FdReader;
 use muru_proto::frame::{self, flag, kind};
+use muru_proto::reader::LinkReader;
 use muru_proto::socket::{self, LinkWriter};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
 use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
@@ -83,7 +82,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// exceeded.
 pub const DEFAULT_MAX_BODY_SIZE: u64 = 10 * 1024 * 1024;
 
-pub(crate) type Reader = BufReader<FdReader>;
+pub(crate) type Reader = LinkReader;
 pub(crate) type Writer = LinkWriter;
 
 /// One idle connection to a worker.
@@ -1725,7 +1724,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
     }
 
     let (reader, mut writer) = socket::split(stream)?;
-    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
+    let mut reader = LinkReader::new(reader);
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
@@ -2593,8 +2592,9 @@ const CLIENT_GONE: (u16, &str) = (499, "client_gone");
 /// The access log record of a request in progress. One dropped before it
 /// is completed is that of a client that left before the response began,
 /// since hyper drops such a request where it stands, and is completed as
-/// that.
-pub(crate) struct Recording(Option<Recorded>);
+/// that. It is a box, since each step of a request that it is passed to
+/// has room of its own for what it is given (issue 1563).
+pub(crate) struct Recording(Option<Box<Recorded>>);
 
 /// What a [`Recording`] has of its request.
 pub(crate) struct Recorded {
@@ -2629,13 +2629,17 @@ impl std::ops::Deref for Recording {
     type Target = Recorded;
 
     fn deref(&self) -> &Recorded {
-        self.0.as_ref().expect("a recording is whole until it ends")
+        self.0
+            .as_deref()
+            .expect("a recording is whole until it ends")
     }
 }
 
 impl std::ops::DerefMut for Recording {
     fn deref_mut(&mut self) -> &mut Recorded {
-        self.0.as_mut().expect("a recording is whole until it ends")
+        self.0
+            .as_deref_mut()
+            .expect("a recording is whole until it ends")
     }
 }
 
@@ -2800,7 +2804,7 @@ impl Recording {
 
         record.client_times.read = context.read.filter(|_| first_hop);
 
-        Self(Some(Recorded {
+        Self(Some(Box::new(Recorded {
             log: Arc::clone(&context.access_log),
             silent: context.handler.is_some(),
             in_flight: context.access_log.begin(&record),
@@ -2812,12 +2816,12 @@ impl Recording {
             noted: context.noted.clone(),
             waiting: None,
             dispatched: None,
-        }))
+        })))
     }
 
     /// The request is over: what it has recorded, which its drop then
     /// leaves alone.
-    fn end(mut self) -> Recorded {
+    fn end(mut self) -> Box<Recorded> {
         self.0.take().expect("a recording is whole until it ends")
     }
 
@@ -2923,14 +2927,14 @@ impl Recorded {
         self.record.received += self.received.swap(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn hop(mut self, status: u16) {
+    fn hop(mut self: Box<Self>, status: u16) {
         self.record.status = status;
         self.record.total = self.started.elapsed();
         self.take_received();
         self.log.record_hop(&self.record);
     }
 
-    fn open_websocket(mut self) -> crate::access::WebSocket {
+    fn open_websocket(mut self: Box<Self>) -> crate::access::WebSocket {
         self.record.status = 101;
         self.record.total = self.started.elapsed();
         let opened = self.record.clone();
@@ -2944,7 +2948,7 @@ impl Recorded {
         log.open_websocket(opened)
     }
 
-    fn complete(mut self, status: u16, reason: &str, bytes: u64) {
+    fn complete(mut self: Box<Self>, status: u16, reason: &str, bytes: u64) {
         self.record.status = status;
         self.record.reason = reason.to_owned();
         self.record.bytes = bytes;
@@ -4250,10 +4254,12 @@ async fn handle_inner(
         builder.body(UnsyncBoxBody::new(StreamBody::new(stream)))
     };
 
-    let response = match response {
+    let mut response = match response {
         Ok(response) => response,
         Err(_) => return failing.worker_crashed("The worker sent an invalid response head."),
     };
+
+    crate::activity::Patience::note(&mut response, limits.response_idle_timeout);
 
     if close {
         close_after(response, failing.version)
@@ -5181,6 +5187,16 @@ impl Drop for BodyState {
     /// worker that never ends the response costs the connection rather than
     /// a slot for good.
     fn drop(&mut self) {
+        // A client that left, or was given up on, with a piece in hand
+        // held the response back until now.
+
+        if self.reader.is_some()
+            && self.wanted.is_none_or(|wanted| self.bytes < wanted)
+            && let Some(handed) = self.handed.take()
+        {
+            self.blocked = Some(self.blocked.unwrap_or_default() + handed.elapsed());
+        }
+
         self.record();
 
         let Some(mut reader) = self.reader.take() else {
@@ -5991,7 +6007,7 @@ mod tests {
             }
 
             drop(Awaited::new(
-                BufReader::new(reader),
+                super::LinkReader::new(reader),
                 Arc::clone(&back),
                 "default".to_owned(),
                 Duration::from_secs(5),
@@ -6868,7 +6884,7 @@ mod tests {
     fn idle_conn() -> (Conn, std::os::unix::net::UnixStream) {
         let (edge, worker) = UnixStream::pair().unwrap();
         let (reader, writer) = socket::split(edge).unwrap();
-        let reader = BufReader::with_capacity(frame::READ_BUFFER, reader);
+        let reader = super::LinkReader::new(reader);
         let conn = Conn {
             reader,
             writer,

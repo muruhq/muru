@@ -759,22 +759,28 @@ in every row:
 | Streams held | 1,000 | 5,000 | 10,000 | 20,000 | 40,000 |
 | --- | --- | --- | --- | --- | --- |
 | How late events arrived, p50, ms | 0.4 | 0.1 | 0.1 | 0.2 | 0.2 |
-| How late events arrived, p99, ms | 2.0 | 1.3 | 1.2 | 1.3 | 1.6 |
-| CPU of the edge and the workers, cores | 0.16 | 0.31 | 0.55 | 0.95 | 1.69 |
-| Edge's memory | 68 MB | 197 MB | 359 MB | 685 MB | 1,325 MB |
-| Memory of the 4 workers | 158 MB | 278 MB | 439 MB | 762 MB | 1,408 MB |
+| How late events arrived, p99, ms | 1.9 | 1.3 | 1.3 | 1.3 | 1.7 |
+| CPU of the edge and the workers, cores | 0.16 | 0.31 | 0.55 | 0.97 | 1.71 |
+| Edge's memory | 58 MB | 141 MB | 245 MB | 453 MB | 870 MB |
+| Memory of the 4 workers | 146 MB | 221 MB | 324 MB | 535 MB | 955 MB |
 | Edge's open files | 2,015 | 10,015 | 20,015 | 40,015 | 80,015 |
 | Open files of the 4 workers | 1,104 | 5,104 | 10,104 | 20,104 | 40,104 |
 
 What the measurement shows:
 
-- **Each stream cost about 33 KB of memory in the edge and 33 KB in
+- **Each stream cost about 22 KB of memory in the edge and 21 KB in
   its worker.** It also took two open files in the edge, one for the
   connection from the client and one for the link to the worker, and
   one in the worker.
 
+- **A WebSocket costs a little more.** One that is open and quiet takes
+  about 30 KB in the edge and 21 KB in its worker, measured apart from the
+  table with 2,000 of them on one worker process. Large messages take
+  more, in buffers of their size, which the edge gives back within a few
+  seconds of the last of them.
+
 - **The event loops were never the limit.** At 40,000 streams, 10,000 on each
-  worker, p99 of how late events arrived was about 1.6 ms. With an event every
+  worker, p99 of how late events arrived was about 1.7 ms. With an event every
   10 seconds instead of every second, the same 40,000 streams used under a
   third of a core.
 
@@ -793,8 +799,8 @@ What the measurement shows:
 
 So a worker that holds long-lived connections can take a `concurrency`
 in the thousands or tens of thousands. What to size it by is the
-machine's memory, at about 70 KB a connection across the edge and the
-worker.
+machine's memory, at about 45 KB an event stream and 50 KB a WebSocket across
+the edge and the worker.
 
 ## Is ASGI faster?
 
@@ -1166,7 +1172,8 @@ application](benchmarking.md#where-the-figures-come-from): Linux on 8
 cores, the servers on 6 of them and the load generators on 2, with Muru
 0.1.0a50 under the daemon, gunicorn 27.0.1, uvicorn 0.56.0 with httptools,
 and Granian 2.8.10 on CPython 3.15.3. Granian was 3.0.0 in [When the places run
-out](#when-the-places-run-out). The 14 byte responses, the peaks of
+out](#when-the-places-run-out), and Muru was 0.1.0a51 where the page says what
+long-lived connections cost in memory. The 14 byte responses, the peaks of
 [requests that wait](#wsgi-with-requests-that-wait) and the comparison of
 [asyncio and uvloop](#asyncio-or-uvloop) were measured with 5 cores for the
 servers and 3 for the load generator, so that the load generator did not

@@ -12,48 +12,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 20000,
-   "mean_ms": 0.394239,
-   "p50_ms": 0.371,
-   "p90_ms": 1.23,
-   "p99_ms": 1.9829999999999999,
-   "max_ms": 3.2230000000000003
+   "events": 19999,
+   "mean_ms": 0.3803755687784389,
+   "p50_ms": 0.36200000000000004,
+   "p90_ms": 1.199,
+   "p99_ms": 1.891,
+   "max_ms": 3.056
   },
   "idle": {
    "other": {
     "processes": 3,
-    "rss_mb": 89.48046875,
+    "rss_mb": 90.05078125,
     "fds": 76
    },
    "worker": {
     "processes": 4,
-    "rss_mb": 126.3203125,
-    "fds": 112
+    "rss_mb": 126.42578125,
+    "fds": 124
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 31.95703125,
-    "fds": 23
+    "rss_mb": 33.1796875,
+    "fds": 35
    }
   },
   "footprint": {
    "other": {
     "processes": 3,
-    "rss_mb": 89.76953125,
+    "rss_mb": 90.40234375,
     "fds": 76
    },
    "worker": {
     "processes": 4,
-    "rss_mb": 157.80859375,
+    "rss_mb": 146.41015625,
     "fds": 1104
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 68.0625,
+    "rss_mb": 58.0,
     "fds": 2015
    }
   },
-  "cpu_share": 0.16449946072874425
+  "cpu_share": 0.15649947016418547
  },
  {
   "variant": "muru-asgi-streams",
@@ -69,47 +69,47 @@
   },
   "lateness": {
    "events": 100000,
-   "mean_ms": 0.12843206000000001,
-   "p50_ms": 0.14200000000000002,
-   "p90_ms": 0.785,
-   "p99_ms": 1.288,
-   "max_ms": 3.721
+   "mean_ms": 0.12578577999999999,
+   "p50_ms": 0.136,
+   "p90_ms": 0.749,
+   "p99_ms": 1.258,
+   "max_ms": 4.042
   },
   "idle": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 126.125,
-    "fds": 115
+   "edge": {
+    "processes": 1,
+    "rss_mb": 33.71484375,
+    "fds": 33
    },
    "other": {
     "processes": 3,
-    "rss_mb": 89.59765625,
+    "rss_mb": 88.2109375,
     "fds": 76
    },
-   "edge": {
-    "processes": 1,
-    "rss_mb": 31.58984375,
-    "fds": 26
+   "worker": {
+    "processes": 4,
+    "rss_mb": 126.26953125,
+    "fds": 122
    }
   },
   "footprint": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 278.1953125,
-    "fds": 5104
+   "edge": {
+    "processes": 1,
+    "rss_mb": 141.33203125,
+    "fds": 10015
    },
    "other": {
     "processes": 3,
-    "rss_mb": 89.96875,
+    "rss_mb": 88.68359375,
     "fds": 76
    },
-   "edge": {
-    "processes": 1,
-    "rss_mb": 196.56640625,
-    "fds": 10015
+   "worker": {
+    "processes": 4,
+    "rss_mb": 220.85546875,
+    "fds": 5104
    }
   },
-  "cpu_share": 0.31149871517949757
+  "cpu_share": 0.30899898333883996
  },
  {
   "variant": "muru-asgi-streams",
@@ -124,48 +124,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 200004,
-   "mean_ms": 0.13319295614087717,
-   "p50_ms": 0.14100000000000001,
-   "p90_ms": 0.756,
-   "p99_ms": 1.248,
-   "max_ms": 5.404
+   "events": 199999,
+   "mean_ms": 0.13588305941529707,
+   "p50_ms": 0.14200000000000002,
+   "p90_ms": 0.8109999999999999,
+   "p99_ms": 1.292,
+   "max_ms": 6.372
   },
   "idle": {
    "worker": {
     "processes": 4,
-    "rss_mb": 126.0546875,
-    "fds": 116
+    "rss_mb": 125.94140625,
+    "fds": 124
    },
    "other": {
     "processes": 3,
-    "rss_mb": 89.78515625,
+    "rss_mb": 90.859375,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 31.640625,
-    "fds": 27
+    "rss_mb": 33.7421875,
+    "fds": 35
    }
   },
   "footprint": {
    "worker": {
     "processes": 4,
-    "rss_mb": 438.92578125,
+    "rss_mb": 323.58203125,
     "fds": 10104
    },
    "other": {
     "processes": 3,
-    "rss_mb": 90.1171875,
+    "rss_mb": 91.2109375,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 358.56640625,
+    "rss_mb": 245.00390625,
     "fds": 20015
    }
   },
-  "cpu_share": 0.5514977055466267
+  "cpu_share": 0.5499981969654063
  },
  {
   "variant": "muru-asgi-streams",
@@ -180,48 +180,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 400003,
-   "mean_ms": 0.1625592083059377,
-   "p50_ms": 0.16899999999999998,
-   "p90_ms": 0.805,
-   "p99_ms": 1.324,
-   "max_ms": 8.951
+   "events": 400000,
+   "mean_ms": 0.16005564249999998,
+   "p50_ms": 0.163,
+   "p90_ms": 0.799,
+   "p99_ms": 1.317,
+   "max_ms": 9.927
   },
   "idle": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 126.6953125,
-    "fds": 122
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 88.96484375,
+    "rss_mb": 90.5234375,
     "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 126.13671875,
+    "fds": 124
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 33.79296875,
-    "fds": 33
+    "rss_mb": 32.99609375,
+    "fds": 35
    }
   },
   "footprint": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 761.74609375,
-    "fds": 20104
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 89.41796875,
+    "rss_mb": 91.01171875,
     "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 534.875,
+    "fds": 20104
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 685.47265625,
+    "rss_mb": 453.00390625,
     "fds": 40015
    }
   },
-  "cpu_share": 0.9529967963087969
+  "cpu_share": 0.9654968003259838
  },
  {
   "variant": "muru-asgi-streams",
@@ -236,48 +236,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 799980,
-   "mean_ms": 0.25255089877246933,
-   "p50_ms": 0.199,
-   "p90_ms": 0.8720000000000001,
-   "p99_ms": 1.588,
-   "max_ms": 16.809
+   "events": 800003,
+   "mean_ms": 0.27046428200894246,
+   "p50_ms": 0.205,
+   "p90_ms": 0.923,
+   "p99_ms": 1.667,
+   "max_ms": 16.775000000000002
   },
   "idle": {
    "worker": {
     "processes": 4,
-    "rss_mb": 126.7421875,
-    "fds": 115
+    "rss_mb": 126.171875,
+    "fds": 124
    },
    "other": {
     "processes": 3,
-    "rss_mb": 88.26953125,
+    "rss_mb": 89.98828125,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 33.56640625,
-    "fds": 26
+    "rss_mb": 33.51953125,
+    "fds": 35
    }
   },
   "footprint": {
    "worker": {
     "processes": 4,
-    "rss_mb": 1407.72265625,
+    "rss_mb": 955.14453125,
     "fds": 40104
    },
    "other": {
     "processes": 3,
-    "rss_mb": 88.8515625,
+    "rss_mb": 90.48046875,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 1324.8515625,
+    "rss_mb": 869.89453125,
     "fds": 80015
    }
   },
-  "cpu_share": 1.6914944750131826
+  "cpu_share": 1.7104943721717987
  },
  {
   "variant": "muru-asgi-streams",
@@ -292,48 +292,48 @@
    "errors": {}
   },
   "lateness": {
-   "events": 80001,
-   "mean_ms": 0.23204841189485131,
-   "p50_ms": 0.17,
-   "p90_ms": 0.855,
-   "p99_ms": 2.912,
-   "max_ms": 16.453
+   "events": 80000,
+   "mean_ms": 0.2413660625,
+   "p50_ms": 0.163,
+   "p90_ms": 0.859,
+   "p99_ms": 3.16,
+   "max_ms": 21.628999999999998
   },
   "idle": {
    "worker": {
     "processes": 4,
-    "rss_mb": 126.41796875,
-    "fds": 115
+    "rss_mb": 126.2421875,
+    "fds": 124
    },
    "other": {
     "processes": 3,
-    "rss_mb": 89.32421875,
+    "rss_mb": 90.63671875,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 33.76171875,
-    "fds": 26
+    "rss_mb": 33.3203125,
+    "fds": 35
    }
   },
   "footprint": {
    "worker": {
     "processes": 4,
-    "rss_mb": 1332.00390625,
+    "rss_mb": 871.09765625,
     "fds": 40104
    },
    "other": {
     "processes": 3,
-    "rss_mb": 89.96484375,
+    "rss_mb": 91.23046875,
     "fds": 76
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 1350.69921875,
+    "rss_mb": 863.6171875,
     "fds": 80015
    }
   },
-  "cpu_share": 0.28799906273193215
+  "cpu_share": 0.2889990801482868
  },
  {
   "variant": "muru-asgi-streams",
@@ -350,47 +350,47 @@
    "errors": {}
   },
   "lateness": {
-   "events": 131073,
-   "mean_ms": 0.3148057799851991,
-   "p50_ms": 0.152,
-   "p90_ms": 0.823,
-   "p99_ms": 8.305,
-   "max_ms": 25.958
+   "events": 131067,
+   "mean_ms": 0.2635040170294582,
+   "p50_ms": 0.146,
+   "p90_ms": 0.825,
+   "p99_ms": 4.366,
+   "max_ms": 24.755
   },
   "idle": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 126.03125,
-    "fds": 113
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 89.77734375,
+    "rss_mb": 90.71875,
     "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 126.2734375,
+    "fds": 123
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 33.91796875,
-    "fds": 24
+    "rss_mb": 33.703125,
+    "fds": 34
    }
   },
   "footprint": {
-   "worker": {
-    "processes": 4,
-    "rss_mb": 2105.0390625,
-    "fds": 65640
-   },
    "other": {
     "processes": 3,
-    "rss_mb": 90.3046875,
+    "rss_mb": 91.31640625,
     "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 1350.2109375,
+    "fds": 65640
    },
    "edge": {
     "processes": 1,
-    "rss_mb": 2170.15625,
+    "rss_mb": 1409.24609375,
     "fds": 131087
    }
   },
-  "cpu_share": 0.4349985843346889
+  "cpu_share": 0.4499984711460556
  }
 ]

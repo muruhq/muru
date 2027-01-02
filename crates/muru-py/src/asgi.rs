@@ -25,6 +25,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::outgoing;
 use crate::pool::Shared;
 use crate::starts::Ready;
 use crate::wakes::{Wake, Wakes};
@@ -254,7 +255,7 @@ fn is_done(future: &Bound<'_, PyAny>) -> bool {
 pub struct Channel {
     receiver: Arc<Receiver>,
     state: Mutex<SendState>,
-    tx: mpsc::Sender<Outgoing>,
+    tx: outgoing::Sender,
     runtime: tokio::runtime::Handle,
     event_loop: Py<PyAny>,
     wakes: Py<Wakes>,
@@ -318,7 +319,7 @@ impl Channel {
     pub(crate) fn new(
         py: Python<'_>,
         asgi: &Asgi,
-        tx: mpsc::Sender<Outgoing>,
+        tx: outgoing::Sender,
         head: &pb::RequestHead,
         shared: Arc<Shared>,
         request: u64,
@@ -364,7 +365,7 @@ impl Channel {
     }
 
     /// The request's output stream.
-    pub(crate) fn sender(&self) -> mpsc::Sender<Outgoing> {
+    pub(crate) fn sender(&self) -> outgoing::Sender {
         self.tx.clone()
     }
 
@@ -987,7 +988,7 @@ impl Channel {
         // holding back (section 5.5).
 
         if self.announce.swap(false, Ordering::Relaxed) {
-            let _ = self.tx.try_send(Outgoing::Continue);
+            let _ = self.tx.tell(Outgoing::Continue);
         }
 
         // Complete the future now when a message is already there, else
@@ -1814,7 +1815,7 @@ pub(crate) struct Request {
     /// keeps open.
     pub uploads: Vec<RawFd>,
     /// Where the request's output goes.
-    pub tx: mpsc::Sender<Outgoing>,
+    pub tx: outgoing::Sender,
     /// The request's id in the shared state.
     pub id: u64,
     pub offer: Offer,

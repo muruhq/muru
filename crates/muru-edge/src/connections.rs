@@ -45,6 +45,8 @@ pub struct Connections {
     overloaded: AtomicU64,
     paused: AtomicU64,
     closed_idle: AtomicU64,
+    /// Responses ended because their client took nothing of them.
+    stalled: AtomicU64,
     evicted: AtomicU64,
 }
 
@@ -126,6 +128,16 @@ impl Guard {
     /// The connection is being closed because it was idle for its timeout.
     pub fn closed_idle(&self) {
         self.connections.closed_idle.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// So many of its responses were given up on, because the client took
+    /// nothing of them.
+    pub fn stalled(&self, responses: u64) {
+        if responses > 0 {
+            self.connections
+                .stalled
+                .fetch_add(responses, Ordering::Relaxed);
+        }
     }
 }
 
@@ -288,6 +300,7 @@ impl Connections {
             overloaded: AtomicU64::new(0),
             paused: AtomicU64::new(0),
             closed_idle: AtomicU64::new(0),
+            stalled: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
         }
     }
@@ -498,6 +511,11 @@ impl Connections {
                 "muru_connections_evicted_total",
                 &[("listener", listener)],
                 self.evicted.load(Ordering::Relaxed) as f64,
+            ),
+            Sample::new(
+                "muru_responses_stalled_total",
+                &[("listener", listener)],
+                self.stalled.load(Ordering::Relaxed) as f64,
             ),
         ]
     }

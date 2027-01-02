@@ -641,6 +641,12 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_responses_stalled_total",
+        kind: Kind::Counter,
+        help: "Responses on a listener cut off because the client took nothing of them for their response idle timeout.",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_accept_failures_total",
         kind: Kind::Counter,
         help: "Connections a listener could not accept, by reason: resources (the process or the system was out of open files, buffers or memory) or connection (the client had gone).",

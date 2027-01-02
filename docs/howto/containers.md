@@ -610,7 +610,7 @@ worker to end up holding a copy of the host's memory, as well as what it
 allocates itself.
 
 Requests that wait for a worker take their memory from the headroom, about
-44 KB each and up to three times that in an overload, when they come and go
+38 KB each and up to three times that in an overload, when they come and go
 quickly. At most 500 wait at once by default, [and one more is answered
 503](timeouts.md#how-many-requests-may-wait). In an overload of a minute that
 took muructl and the edge from 27 MB to 90 MB, which is within the headroom

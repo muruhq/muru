@@ -9,7 +9,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -22,6 +22,7 @@ use muru_proto::frame::{self, flag, kind};
 use muru_proto::worker::v1 as pb;
 use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -32,6 +33,18 @@ use crate::Limits;
 use crate::access::WebSocket;
 use crate::activity::Upgraded;
 use crate::link::{Reader, Return, Writer};
+
+/// What the WebSocket library reads from the client at a time, in a buffer
+/// it has for as long as the WebSocket is open (issue 1553). Its default,
+/// 128 KB, was most of what a quiet WebSocket cost the edge. With 16 KB a
+/// message takes no more CPU than with that, small or large; with 4 KB one
+/// of 64 KB takes up to a fifth more, and one of 1 MB over half more.
+const READ_BUFFER: usize = 16 * 1024;
+
+/// How long after its last large message a WebSocket gives back the
+/// buffers that the message grew (issue 1557). Messages that follow each
+/// other sooner go on using them.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// A request that asks to become a WebSocket.
 pub(crate) struct Upgrade {
@@ -224,7 +237,7 @@ impl Closing {
 pub(crate) async fn relay(relay: Relay) {
     let Relay {
         upgrade,
-        mut reader,
+        reader,
         mut writer,
         back,
         socket: counted,
@@ -251,40 +264,93 @@ pub(crate) async fn relay(relay: Relay) {
         }
     };
 
+    let link = converse(TokioIo::new(upgraded), reader, writer, &limits, counted).await;
+    let (reader, writer) = link.unzip();
+    back.give_writer(writer);
+    back.give_reader(reader);
+}
+
+/// Relay the messages between the client's connection and the link until
+/// the WebSocket has ended. Returns the link when both sides closed in
+/// order, so that it can serve the next request.
+async fn converse<S>(
+    client: S,
+    mut reader: Reader,
+    mut writer: Writer,
+    limits: &Limits,
+    counted: Option<WebSocket>,
+) -> Option<(Reader, Writer)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let config = WebSocketConfig::default()
+        .read_buffer_size(READ_BUFFER)
         .max_message_size(Some(limits.websocket_max_message_size))
         .max_frame_size(Some(limits.websocket_max_message_size));
     let mut socket = WebSocketStream::from_raw_socket(
-        Watched::new(TokioIo::new(upgraded)),
+        Watched::new(client, limits.websocket_idle_timeout),
         Role::Server,
         Some(config),
     )
     .await;
 
+    // Issue 1557: the library's buffers grow to the largest message each
+    // way and stay so for as long as it is used. `settle` is when they are
+    // due to be replaced, and `taken` counts what the library has handed
+    // over, which says whether any of what it has read is still in them.
+
+    let mut settle: Option<Instant> = None;
+    let mut taken = 0;
+
     let mut closing = Closing::default();
+
+    // A frame from the worker may be part read when the client or a timer
+    // is ready first, and is gone on with at the next wait.
+
+    let mut reading = frame::Reading::default();
     let mut pieces = frame::Pieces::default();
     let mut intact = true;
+
+    // When the client was last heard from, its answers to pings included,
+    // and when either side was. The waits below are counted from these, so
+    // that a ping that is sent does not begin them again (issue 1559). The
+    // time it takes to pass something on is left out of both: no one is
+    // listened to meanwhile, and no ping is sent.
+
     let mut last_activity = Instant::now();
+    let mut last_step = last_activity;
+    let mut stepped = last_activity;
     let mut ping = tokio::time::interval(limits.websocket_ping_interval);
     ping.tick().await;
 
     while !closing.complete() {
+        let away = stepped.elapsed();
+        last_activity += away;
+        last_step += away;
+
         // Once a side has begun closing, only the rest of the handshake is
         // awaited, and not for ever.
 
-        let wait = if closing.winding_down() {
-            limits.response_idle_timeout
+        let deadline = if closing.winding_down() {
+            last_step + limits.response_idle_timeout
         } else {
-            limits.websocket_idle_timeout
+            last_activity + limits.websocket_idle_timeout
         };
-        let step = tokio::time::timeout(wait, async {
+        let step = tokio::time::timeout_at(deadline, async {
             tokio::select! {
                 incoming = socket.next(), if !closing.stream_done => Step::Client(incoming),
-                next = frame::read(&mut reader), if !closing.worker_closed => Step::Worker(next),
+                next = reading.frame(&mut reader), if !closing.worker_closed => Step::Worker(next),
                 _ = ping.tick() => Step::Ping,
+                () = until(settle), if settle.is_some() => Step::Settle,
             }
         })
         .await;
+
+        stepped = Instant::now();
+
+        if matches!(step, Ok(Step::Client(_) | Step::Worker(_))) {
+            last_step = stepped;
+        }
 
         match step {
             Err(_) if closing.winding_down() => {
@@ -303,7 +369,7 @@ pub(crate) async fn relay(relay: Relay) {
                     closing.told_worker = send_close(&mut writer, 1001, "idle").await.is_ok();
                 }
 
-                last_activity = Instant::now();
+                last_step = stepped;
             }
             Ok(Step::Ping) => {
                 if last_activity.elapsed() >= limits.websocket_ping_interval
@@ -314,12 +380,40 @@ pub(crate) async fn relay(relay: Relay) {
                     closing.stream_done = true;
                 }
             }
+            Ok(Step::Settle) => {
+                settle = None;
+
+                if closing.winding_down() {
+                    continue;
+                }
+
+                // A message still arriving is waited for. Nothing is left
+                // to send once the flush is done, and a new WebSocket over
+                // the same connection goes on where this one was.
+
+                if socket.get_ref().frames.settled(taken) && socket.flush().await.is_ok() {
+                    socket = WebSocketStream::from_raw_socket(
+                        socket.into_inner(),
+                        Role::Server,
+                        Some(config),
+                    )
+                    .await;
+                    crate::heap::give_back();
+                } else {
+                    settle = Some(Instant::now() + SETTLE);
+                }
+            }
             Ok(Step::Client(incoming)) => {
-                last_activity = Instant::now();
+                last_activity = stepped;
+                taken += u64::from(matches!(incoming, Some(Ok(_))));
                 let outcome = client_step(incoming, &mut socket, &mut writer, &mut closing).await;
 
                 match outcome {
                     Ok(Some(relayed)) => {
+                        if relayed > READ_BUFFER as u64 {
+                            settle = Some(Instant::now() + SETTLE);
+                        }
+
                         if let Some(counted) = &counted {
                             counted.received(relayed);
                         }
@@ -353,6 +447,10 @@ pub(crate) async fn relay(relay: Relay) {
 
                     if closing.stream_done {
                         continue;
+                    }
+
+                    if size > READ_BUFFER as u64 {
+                        settle = Some(Instant::now() + SETTLE);
                     }
 
                     if socket.send(message).await.is_ok() {
@@ -438,13 +536,13 @@ pub(crate) async fn relay(relay: Relay) {
     }
 
     let _ = socket.close(None).await;
-    back.give_writer(intact.then_some(writer));
-    back.give_reader(intact.then_some(reader));
 
     if let Some(counted) = counted {
         let (by, code, close) = closing.first.unwrap_or(("edge", 1006, "abnormal"));
         counted.close_as(by, code, close);
     }
+
+    intact.then_some((reader, writer))
 }
 
 /// Handle one item from the client's stream: a message to relay, a close
@@ -576,6 +674,15 @@ enum Step {
     Client(Option<Result<Message, WsError>>),
     Worker(std::io::Result<Option<frame::Frame>>),
     Ping,
+    Settle,
+}
+
+/// Wait until `at`, or for ever without one.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn send_close(writer: &mut Writer, code: u16, reason: &str) -> std::io::Result<()> {
@@ -609,8 +716,11 @@ async fn drain<S>(stream: &mut Watched<S>, wait: Duration)
 where
     S: AsyncRead + Unpin,
 {
-    let mut scratch = [0u8; 16 * 1024];
-    let deadline = tokio::time::Instant::now() + wait;
+    // On the heap, since an array here would be part of the relay's task for
+    // as long as the WebSocket is open (issue 1553).
+
+    let mut scratch = vec![0u8; 16 * 1024];
+    let deadline = Instant::now() + wait;
 
     while !stream.frames.closed {
         match tokio::time::timeout_at(deadline, stream.read(&mut scratch)).await {
@@ -622,18 +732,52 @@ where
 
 /// The client's connection, with the frames that arrive on it followed as
 /// they are read, so that the edge knows when the client's close frame has
-/// arrived after the WebSocket layer has stopped reading messages.
+/// arrived after the WebSocket layer has stopped reading messages. A write
+/// that the client takes nothing of for `patience` fails, and so does every
+/// one after it: nothing else is waited for while a message is sent.
 struct Watched<S> {
     inner: S,
     frames: Frames,
+    patience: Duration,
+    /// Runs while a write waits for the client to take what it was sent.
+    waiting: Option<Pin<Box<tokio::time::Sleep>>>,
+    given_up: bool,
 }
 
 impl<S> Watched<S> {
-    fn new(inner: S) -> Self {
+    fn new(inner: S, patience: Duration) -> Self {
         Self {
             inner,
             frames: Frames::default(),
+            patience,
+            waiting: None,
+            given_up: false,
         }
+    }
+
+    /// What comes of a write, or a flush, that gave `done`.
+    fn bounded<T>(
+        &mut self,
+        context: &mut Context<'_>,
+        done: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if done.is_ready() {
+            self.waiting = None;
+            return done;
+        }
+
+        let patience = self.patience;
+        let waiting = self
+            .waiting
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(patience)));
+
+        if waiting.as_mut().poll(context).is_pending() {
+            return Poll::Pending;
+        }
+
+        self.waiting = None;
+        self.given_up = true;
+        Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
     }
 }
 
@@ -667,14 +811,24 @@ where
         context: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(context, data)
+        if self.given_up {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
+
+        let wrote = Pin::new(&mut self.inner).poll_write(context, data);
+        self.bounded(context, wrote)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(context)
+        if self.given_up {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
+
+        let flushed = Pin::new(&mut self.inner).poll_flush(context);
+        self.bounded(context, flushed)
     }
 
     fn poll_shutdown(
@@ -696,8 +850,14 @@ struct Frames {
     have: usize,
     /// The bytes of the payload being read that are still to come.
     payload: u64,
-    /// The frame being read is a close frame.
-    closing: bool,
+    /// The opcode of the frame being read.
+    opcode: u8,
+    /// The frame being read ends its message.
+    last: bool,
+    /// A message has begun and its last frame has not arrived.
+    unfinished: bool,
+    /// How many messages have arrived whole, control frames among them.
+    messages: u64,
     /// A whole close frame has arrived; nothing after it is looked at.
     closed: bool,
 }
@@ -705,6 +865,13 @@ struct Frames {
 impl Frames {
     /// The opcode of a close frame.
     const CLOSE: u8 = 0x8;
+
+    /// Whether the stream stands between two messages, with `taken` of
+    /// them handed over by the WebSocket layer: then that layer holds
+    /// nothing of what it has read.
+    fn settled(&self, taken: u64) -> bool {
+        self.have == 0 && self.payload == 0 && !self.unfinished && self.messages == taken
+    }
 
     fn follow(&mut self, mut data: &[u8]) {
         while !self.closed && !data.is_empty() {
@@ -723,13 +890,22 @@ impl Frames {
                     continue;
                 };
 
-                self.closing = self.header[0] & 0x0f == Self::CLOSE;
+                self.opcode = self.header[0] & 0x0f;
+                self.last = self.header[0] & 0x80 != 0;
                 self.payload = length;
                 self.have = 0;
             }
 
-            if self.payload == 0 && self.have == 0 && self.closing {
-                self.closed = true;
+            // The frame has ended. A control frame may come between the
+            // frames of a message and is a message of its own.
+
+            if self.payload == 0 && self.have == 0 {
+                self.messages += u64::from(self.last);
+                self.closed = self.opcode == Self::CLOSE;
+
+                if self.opcode < Self::CLOSE {
+                    self.unfinished = !self.last;
+                }
             }
         }
     }
@@ -774,7 +950,7 @@ mod tests {
         // One frame of 100,000 bytes that never ends in a close frame.
 
         let (mut client, server) = tokio::io::duplex(1024);
-        let mut server = Watched::new(server);
+        let mut server = Watched::new(server, Duration::from_secs(5));
         let sender = tokio::spawn(async move {
             let mut data = vec![0x82, 127];
             data.extend_from_slice(&100_000u64.to_be_bytes());
@@ -792,7 +968,11 @@ mod tests {
     #[tokio::test]
     async fn drain_gives_up_when_the_time_is_up() {
         let (_client, server) = tokio::io::duplex(1024);
-        drain(&mut Watched::new(server), Duration::from_millis(100)).await;
+        drain(
+            &mut Watched::new(server, Duration::from_secs(5)),
+            Duration::from_millis(100),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -801,7 +981,7 @@ mod tests {
         // client's close frame, with the connection left open after it.
 
         let (mut client, server) = tokio::io::duplex(1024);
-        let mut server = Watched::new(server);
+        let mut server = Watched::new(server, Duration::from_secs(5));
         let mut data = vec![0x81, 0x80 | 126, 0x75, 0x30, 1, 2, 3, 4];
         data.resize(data.len() + 30_000, 0x88);
         data.extend_from_slice(&[0x89, 0x80, 1, 2, 3, 4]);
@@ -821,6 +1001,114 @@ mod tests {
         drop(sender.await.unwrap());
     }
 
+    /// The link of a WebSocket, as the edge and as the worker have it.
+    fn link() -> ((Reader, Writer), (Reader, Writer)) {
+        let (edge, worker) = tokio::net::UnixStream::pair().unwrap();
+
+        let halves = |stream| {
+            let (reader, writer) = muru_proto::socket::split(stream).unwrap();
+            let reader = muru_proto::reader::LinkReader::new(reader);
+            (reader, writer)
+        };
+
+        (halves(edge), halves(worker))
+    }
+
+    /// Pings every 50 ms, 400 ms for a client that is silent and 200 ms for
+    /// the rest of a close.
+    fn short_limits() -> Limits {
+        Limits {
+            websocket_ping_interval: Duration::from_millis(50),
+            websocket_idle_timeout: Duration::from_millis(400),
+            response_idle_timeout: Duration::from_millis(200),
+            ..Limits::default()
+        }
+    }
+
+    /// The code of the CLOSE the worker is sent.
+    async fn worker_close(reader: &mut Reader) -> u32 {
+        let next = frame::read(reader).await.unwrap().unwrap();
+        assert_eq!(next.kind, kind::CLOSE);
+        pb::Close::decode(next.payload).unwrap().code
+    }
+
+    #[tokio::test]
+    async fn a_client_that_answers_no_ping_is_closed_after_the_idle_timeout() {
+        // Issue 1559: each ping began the time again.
+
+        let ((reader, writer), (mut from_edge, _to_edge)) = link();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let limits = short_limits();
+        let started = Instant::now();
+
+        let relayed =
+            tokio::spawn(async move { converse(server, reader, writer, &limits, None).await });
+
+        assert_eq!(worker_close(&mut from_edge).await, 1001);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+
+        // Neither side finishes closing, which is not waited for for ever
+        // though pings are due meanwhile.
+
+        let link = tokio::time::timeout(Duration::from_secs(5), relayed).await;
+        assert!(link.unwrap().unwrap().is_none());
+
+        // What the client was sent: pings, and the close frame.
+
+        let mut sent = Vec::new();
+        client.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.starts_with(&[0x89, 0]));
+        assert!(sent.ends_with(&[0x88, 6, 0x03, 0xe9, b'i', b'd', b'l', b'e']));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_answers_pings_stays_past_the_idle_timeout() {
+        let ((reader, writer), (mut from_edge, mut to_edge)) = link();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let limits = short_limits();
+
+        let relayed =
+            tokio::spawn(async move { converse(server, reader, writer, &limits, None).await });
+
+        // The library answers the pings as the client reads.
+
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let reading = tokio::time::timeout(Duration::from_millis(1200), async {
+            while let Some(Ok(message)) = client.next().await {
+                assert!(message.is_ping(), "{message:?}");
+            }
+        });
+        assert!(reading.await.is_err(), "the edge closed the WebSocket");
+
+        // It closes in order, and the link can be used again.
+
+        client.close(None).await.unwrap();
+        assert_eq!(worker_close(&mut from_edge).await, 1005);
+        send_close(&mut to_edge, 1000, "").await.unwrap();
+        while let Some(Ok(_)) = client.next().await {}
+        assert!(relayed.await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_takes_nothing_of_a_message_is_given_up_on() {
+        let ((reader, writer), (mut from_edge, mut to_edge)) = link();
+        let (_client, server) = tokio::io::duplex(1024);
+        let limits = short_limits();
+
+        let relayed =
+            tokio::spawn(async move { converse(server, reader, writer, &limits, None).await });
+
+        frame::write_message(&mut to_edge, 0, vec![0; 100_000].into())
+            .await
+            .unwrap();
+
+        let told = tokio::time::timeout(Duration::from_secs(5), worker_close(&mut from_edge));
+        assert_eq!(told.await.unwrap(), 1006);
+        send_close(&mut to_edge, 1000, "").await.unwrap();
+        let link = tokio::time::timeout(Duration::from_secs(5), relayed).await;
+        assert!(link.unwrap().unwrap().is_some());
+    }
+
     #[test]
     fn frames_are_followed_a_byte_at_a_time() {
         let mut frames = Frames::default();
@@ -836,6 +1124,37 @@ mod tests {
         }
 
         assert!(frames.closed);
+    }
+
+    #[test]
+    fn a_stream_is_settled_between_messages_that_have_been_taken() {
+        let mut frames = Frames::default();
+        assert!(frames.settled(0));
+
+        // A whole message of two bytes, before and after it is taken.
+
+        frames.follow(&[0x82, 0x82, 1, 2, 3, 4, 9, 9]);
+        assert!(!frames.settled(0));
+        assert!(frames.settled(1));
+
+        // Part of a header, and then of a payload.
+
+        frames.follow(&[0x82]);
+        assert!(!frames.settled(1));
+        frames.follow(&[0x82, 1, 2, 3, 4, 9]);
+        assert!(!frames.settled(1));
+        frames.follow(&[9]);
+        assert!(frames.settled(2));
+
+        // A message in two fragments, with a ping between them.
+
+        frames.follow(&[0x01, 0x81, 1, 2, 3, 4, 9]);
+        assert!(!frames.settled(2));
+        frames.follow(&[0x89, 0x80, 1, 2, 3, 4]);
+        assert!(!frames.settled(3));
+        frames.follow(&[0x80, 0x81, 1, 2, 3, 4, 9]);
+        assert!(!frames.settled(3));
+        assert!(frames.settled(4));
     }
 
     #[test]

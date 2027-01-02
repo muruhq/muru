@@ -175,6 +175,12 @@ impl Timing {
         }
     }
 
+    /// When the application produced the response head, by the monotonic
+    /// clock in nanoseconds; none while it has not.
+    pub fn head_at(&self) -> Option<u64> {
+        read(&self.head)
+    }
+
     /// The request's WSGI application is in this phase now.
     pub fn enter(&self, phase: AppPhase) {
         self.phase.store(phase as u8, Ordering::Relaxed);

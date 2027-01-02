@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::asgi::{self, Channel};
+use crate::outgoing;
 use crate::pool::{Interrupt, Pool, Shared, Wait};
 use crate::wsgi::{Input, Outgoing, Sink, StartResponse};
 
@@ -77,7 +78,7 @@ pub struct WsgiToAsgi {
     input: Py<Input>,
     shared: Arc<Shared>,
     request: u64,
-    tx: mpsc::Sender<Outgoing>,
+    tx: outgoing::Sender,
     interrupt: Arc<Interrupt>,
     runtime: tokio::runtime::Handle,
     cancelled: Arc<AtomicBool>,
@@ -94,7 +95,7 @@ impl WsgiToAsgi {
         input: Py<Input>,
         shared: Arc<Shared>,
         request: u64,
-        tx: mpsc::Sender<Outgoing>,
+        tx: outgoing::Sender,
         interrupt: Arc<Interrupt>,
     ) -> Self {
         Self {
@@ -404,7 +405,7 @@ impl AsgiToWsgi {
         self.shared.request_handed_to_thread(self.request);
 
         let app = app.unbind();
-        let head = (*self.head).clone();
+        let head = Arc::clone(&self.head);
         let uploads = self.uploads.clone();
         let state = self.state.clone_ref(py);
         let shared = Arc::clone(&self.shared);
