@@ -28,6 +28,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 
 use crate::BoxError;
+use crate::activity::Patience;
 use crate::errors::Problem;
 use crate::link::{self, Context, Handled, Recording};
 use crate::metrics::Sample;
@@ -1737,7 +1738,10 @@ pub async fn handle(
     };
 
     match response {
-        Ok(response) => Handled::Response(response),
+        Ok(mut response) => {
+            Patience::note(&mut response, shared.response_idle_timeout(limits));
+            Handled::Response(response)
+        }
         Err(_) => Handled::Response(failing.respond(Problem::new(
             StatusCode::BAD_GATEWAY,
             FAILED_REASON,

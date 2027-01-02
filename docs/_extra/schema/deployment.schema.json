@@ -239,7 +239,7 @@
           "x-default": "the wider cap, else 10m"
         },
         "response_idle_timeout": {
-          "description": "The longest a worker may pause mid-response.",
+          "description": "The longest a worker may pause mid-response, and a client may take nothing of one.",
           "type": "string",
           "x-default": "the wider cap, else 5m"
         },
@@ -2507,7 +2507,7 @@
           "x-default": "the wider cap, else 10m"
         },
         "response_idle_timeout": {
-          "description": "The longest a worker may pause mid-response.",
+          "description": "The longest a worker may pause mid-response, and a client may take nothing of one.",
           "type": "string",
           "x-default": "the wider cap, else 5m"
         },
@@ -2715,7 +2715,7 @@
           "x-default": "the release's, else 60s"
         },
         "response_idle_timeout": {
-          "description": "Time a worker may pause mid-response.",
+          "description": "Time a worker may pause mid-response, and a client may take nothing of one.",
           "type": "string",
           "x-default": "the release's, else 60s"
         }
@@ -3772,7 +3772,7 @@
           "x-default": "the host's, else `request_deadline` in `[limits]`"
         },
         "response_idle_timeout": {
-          "description": "Time a worker here may pause mid-response.",
+          "description": "Time a worker here may pause mid-response, and a client may take nothing of one.",
           "type": "string",
           "x-default": "the host's, else `response_idle_timeout` in `[limits]`"
         },

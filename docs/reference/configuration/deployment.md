@@ -124,7 +124,7 @@ An application's `limits` table: the operator's caps on what it may ask for a re
 | `max_queued_requests` | integer | `0` | How many of the application's requests may wait for a worker at once, those of all its worker groups together: one more is answered 503. 0 for no limit but the edge's. |
 | `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
-| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response, and a client may take nothing of one. |
 | `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
 
 (config-deployment-app-name-memory)=
@@ -426,7 +426,7 @@ The timeouts of one request that an application asks for, in the `timeouts` tabl
 | `body_idle_timeout` | string | the release's, else 60s | Time a client may pause while sending a body. |
 | `queue_timeout` | string | the release's, else 5s | Time a request may wait for a worker. |
 | `request_deadline` | string | the release's, else 60s | Time a request may take to produce its response head. |
-| `response_idle_timeout` | string | the release's, else 60s | Time a worker may pause mid-response. |
+| `response_idle_timeout` | string | the release's, else 60s | Time a worker may pause mid-response, and a client may take nothing of one. |
 
 (config-deployment-app-name-release-id-scaling)=
 ## `[app.NAME.release.ID.scaling]`
@@ -496,7 +496,7 @@ The same keys apply at `[app.NAME.release.ID.groups.NAME.timeouts]`.
 | `loop_stall_timeout` | string | `"10s"` | How long an ASGI worker's event loop may go without running before the worker is replaced as for the hard timeout. |
 | `queue_timeout` | string | the host's, else `queue_timeout` in `[limits]` | Time a request served here may wait for a worker, which the edge enforces; the virtual host's when absent, or else the daemon's `[limits]` value. |
 | `request_deadline` | string | the host's, else `request_deadline` in `[limits]` | Time a request served here may take to produce its response head. |
-| `response_idle_timeout` | string | the host's, else `response_idle_timeout` in `[limits]` | Time a worker here may pause mid-response. |
+| `response_idle_timeout` | string | the host's, else `response_idle_timeout` in `[limits]` | Time a worker here may pause mid-response, and a client may take nothing of one. |
 | `shutdown_timeout` | string | `"5s"` | How long a worker told to stop is given before it is killed, counted from when its WebSockets are closed. |
 | `soft_timeout` | string |  | How long a request may run in a worker before it is interrupted by raising `muru.RequestTimeout` in its thread, for example 30s; off when absent. |
 | `start_timeout` | string | `"120s"` | How long a start may take, at least 1s: the host loading the application, and each worker from its fork to its first report to its host, after which the worker's stacks are logged and it is killed as a failed start. |
@@ -684,7 +684,7 @@ The same keys apply at `[route.limits]`.
 | `max_body_size` | string | the wider cap, else 100MB | The largest request body, for example 100MB. |
 | `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
-| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response, and a client may take nothing of one. |
 | `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
 
 (config-deployment-host-name-maintenance)=

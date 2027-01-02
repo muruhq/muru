@@ -4250,10 +4250,12 @@ async fn handle_inner(
         builder.body(UnsyncBoxBody::new(StreamBody::new(stream)))
     };
 
-    let response = match response {
+    let mut response = match response {
         Ok(response) => response,
         Err(_) => return failing.worker_crashed("The worker sent an invalid response head."),
     };
+
+    crate::activity::Patience::note(&mut response, limits.response_idle_timeout);
 
     if close {
         close_after(response, failing.version)
@@ -5181,6 +5183,16 @@ impl Drop for BodyState {
     /// worker that never ends the response costs the connection rather than
     /// a slot for good.
     fn drop(&mut self) {
+        // A client that left, or was given up on, with a piece in hand
+        // held the response back until now.
+
+        if self.reader.is_some()
+            && self.wanted.is_none_or(|wanted| self.bytes < wanted)
+            && let Some(handed) = self.handed.take()
+        {
+            self.blocked = Some(self.blocked.unwrap_or_default() + handed.elapsed());
+        }
+
         self.record();
 
         let Some(mut reader) = self.reader.take() else {

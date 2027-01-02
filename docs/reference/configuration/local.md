@@ -162,7 +162,7 @@ The operator's caps on the limits an application may ask for a request: a `limit
 | `max_body_size` | string | the wider cap, else 100MB | The largest request body, for example 100MB. |
 | `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
-| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response, and a client may take nothing of one. |
 | `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
 
 (config-local-run-tunnel)=

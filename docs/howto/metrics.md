@@ -120,6 +120,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), both only when [every connection is in use](connections.md#when-connections-run-short) |
 | `muru_connections_closed_idle_total` | counter | listener | connections a listener closed because they had no request in progress for their [keep-alive timeout](connections.md), or for the [shorter time](connections.md#when-connections-run-short) there is above 80% of `max_connections` |
 | `muru_connections_evicted_total` | counter | listener | idle connections a listener closed to [make room for new ones](connections.md#when-connections-run-short), with `max_connections` open |
+| `muru_responses_stalled_total` | counter | listener | responses a listener cut off because the client [took nothing of them](timeouts.md#clients-that-stop-reading) for the `response_idle` timeout |
 | `muru_accept_failures_total` | counter | listener, reason | connections a listener could not accept: `resources` (the process or the system was out of open files, socket buffers or memory) or `connection` (the client had gone before it was accepted), see the [connections guide](connections.md#open-files) |
 | `muru_tls_handshakes_total` | counter | listener, result | [TLS](https.md) handshakes a listener began: `completed`, `failed` (the client refused the certificate, or offered nothing the listener speaks) or `timed_out` (the client never finished within the header read timeout) |
 | `muru_tunnel_requests_total` | counter | app, listener, status | requests that arrived through a tunnel, by application, the tunnel's listener (`tunnel` for a [run's tunnel](tunnel.md), and `cloudflared` for a [named tunnel](named-tunnel.md) with no name of its own) and status class; a run's count includes the gate's own answers |
@@ -486,7 +487,9 @@ A worker thread stays with a WSGI response until its last piece is
 handed to the edge, and the edge reads from the worker only as fast as
 the client takes the response once what it holds is full. A high
 figure here with `body` close to it means slots held by slow clients,
-not by the application.
+not by the application. A client that takes nothing at all is
+[cut off](timeouts.md#clients-that-stop-reading) after the `response_idle`
+timeout, which `muru_responses_stalled_total` counts.
 
 ### Reading the phases
 

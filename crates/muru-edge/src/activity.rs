@@ -8,9 +8,10 @@
 //! HTTP/1.x connection is active too while a head is arriving. Anything
 //! else is idle.
 
+use std::os::fd::RawFd;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use http_body::{Body, Frame, SizeHint};
 
 use crate::connections::Guard;
 use crate::reading;
+use crate::{BoxError, ResponseBody};
 
 /// How long a connection that was told to close may take over it with
 /// nothing in progress and nothing sent: a client that has gone never
@@ -30,8 +32,37 @@ const CLOSING: Duration = Duration::from_secs(5);
 /// timeouts are set to.
 const SOONEST: Duration = Duration::from_millis(50);
 
-/// `idle_since` while a request is in progress.
+/// `idle_since` while a request is in progress, and a response's
+/// `waits_since` while it is not the client that is waited for.
 const IN_USE: u64 = u64::MAX;
+
+/// How long a client may take nothing of a response unless the response
+/// has a [`Patience`] of its own: what its request has where nothing is
+/// asked (section 4.6).
+pub const PATIENCE: Duration = crate::RequestValues::DEFAULTS.response_idle_timeout;
+
+/// How long the client may take nothing of a response, as an extension of
+/// it: the request's response idle timeout where that is not [`PATIENCE`].
+#[derive(Debug, Clone, Copy)]
+pub struct Patience(Duration);
+
+impl Patience {
+    /// Note the request's response idle timeout on its response. The
+    /// usual one is not noted, which spares most responses an allocation.
+    pub fn note<B>(response: &mut http::Response<B>, idle_timeout: Duration) {
+        if idle_timeout != PATIENCE {
+            response.extensions_mut().insert(Self(idle_timeout));
+        }
+    }
+
+    /// Take what was noted on a response.
+    pub fn take<B>(response: &mut http::Response<B>) -> Duration {
+        response
+            .extensions_mut()
+            .remove::<Self>()
+            .map_or(PATIENCE, |patience| patience.0)
+    }
+}
 
 /// What one connection is doing.
 #[derive(Debug)]
@@ -46,6 +77,11 @@ pub struct Activity {
     /// Nanoseconds from the epoch to when the last request ended, or
     /// `IN_USE`. A request writes it twice, and nothing else does.
     idle_since: AtomicU64,
+    /// How long the client may take nothing of the response in progress,
+    /// in nanoseconds, over HTTP/1.x, which has one at a time.
+    patience: AtomicU64,
+    /// The responses in progress over HTTP/2.
+    streams: Mutex<Vec<Weak<dyn Stream>>>,
     /// A request has arrived on it since it was accepted.
     asked: AtomicBool,
     /// What is known from reading and writing the connection.
@@ -79,6 +115,8 @@ impl Activity {
             requests: AtomicUsize::new(0),
             unsent: AtomicUsize::new(0),
             idle_since: AtomicU64::new(0),
+            patience: AtomicU64::new(nanos(PATIENCE)),
+            streams: Mutex::new(Vec::new()),
             asked: AtomicBool::new(false),
             mark: Arc::new(reading::Mark::new()),
             told: AtomicU8::new(0),
@@ -193,7 +231,7 @@ impl Drop for Busy {
         let activity = &self.activity;
 
         if activity.requests.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let since = u64::try_from(activity.epoch.elapsed().as_nanos()).unwrap_or(IN_USE - 1);
+            let since = nanos(activity.epoch.elapsed());
             activity.idle_since.store(since, Ordering::Release);
         }
     }
@@ -222,18 +260,68 @@ impl Upgraded {
 
 /// A piece of a response that the client may not have room for yet.
 #[derive(Debug)]
-struct Unsent(Arc<Activity>);
+struct Unsent(Arc<Sending>);
 
 impl Unsent {
-    fn new(activity: &Arc<Activity>) -> Self {
-        activity.unsent.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(activity))
+    fn new(sending: &Arc<Sending>) -> Self {
+        sending.activity.unsent.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(sending))
+    }
+
+    /// The client had room for some of it.
+    fn taken(&self) {
+        if self.0.waits_since.load(Ordering::Relaxed) != IN_USE {
+            self.0.waits();
+        }
     }
 }
 
 impl Drop for Unsent {
     fn drop(&mut self) {
-        self.0.unsent.fetch_sub(1, Ordering::AcqRel);
+        self.0.activity.unsent.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A time in nanoseconds, never `IN_USE`.
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).map_or(IN_USE - 1, |nanos| nanos.min(IN_USE - 1))
+}
+
+/// A response in progress over HTTP/2, as the connection's watch sees it.
+trait Stream: Send + Sync + std::fmt::Debug {
+    /// The times it is held to.
+    fn sending(&self) -> &Sending;
+
+    /// Give the response up: what makes it is dropped, which lets go of
+    /// its worker, and the request is over. hyper asks for no more of it
+    /// until the client has room, so it has to be done from outside.
+    fn give_up(&self);
+}
+
+/// Since when a response over HTTP/2 waits for the client.
+#[derive(Debug)]
+struct Sending {
+    activity: Arc<Activity>,
+    patience: Duration,
+    /// Nanoseconds from the connection's epoch to when the client last
+    /// took something, or was first given something to take, and `IN_USE`
+    /// while the rest of the response is waited for instead.
+    waits_since: AtomicU64,
+}
+
+impl Sending {
+    /// The client has something to take, or has taken some of it.
+    fn waits(&self) {
+        let now = nanos(self.activity.epoch.elapsed());
+        self.waits_since.store(now, Ordering::Relaxed);
+    }
+
+    /// Since when the client is waited for, if it is.
+    fn waits_since(&self) -> Option<Instant> {
+        match self.waits_since.load(Ordering::Relaxed) {
+            IN_USE => None,
+            since => Some(self.activity.epoch + Duration::from_nanos(since)),
+        }
     }
 }
 
@@ -244,8 +332,8 @@ pub enum Due {
     At(Instant),
     /// It has been idle for its timeout: finish what there is and close.
     Close,
-    /// It is not finishing, or a request's head has not come in its
-    /// time: drop it.
+    /// It is not finishing, a request's head has not come in its time, or
+    /// the client takes nothing of its response: drop it.
     Cut,
 }
 
@@ -262,6 +350,15 @@ pub struct Watch {
     /// The writes there had been when the connection was last looked at.
     writes: u64,
     closing: Closing,
+    /// The connection's socket, which is open for as long as this is
+    /// asked what is due.
+    socket: RawFd,
+    /// The writes and what was untaken at the last look, if the client was
+    /// waited for then, and when a look last found them changed.
+    untaken: Option<(u64, Option<u32>)>,
+    taken_at: Instant,
+    /// Responses given up on since this was last asked.
+    stalled: u64,
 }
 
 /// How far a connection is into closing.
@@ -280,14 +377,19 @@ enum Closing {
 }
 
 impl Watch {
-    /// Hold a connection to its idle timeout and head timeout.
-    pub fn new(activity: Arc<Activity>, idle: Duration, head: Duration) -> Self {
+    /// Hold a connection over `socket` to its idle timeout and head
+    /// timeout, and its responses to theirs.
+    pub fn new(activity: Arc<Activity>, idle: Duration, head: Duration, socket: RawFd) -> Self {
         Self {
+            taken_at: activity.epoch,
             activity,
             idle,
             head,
             writes: 0,
             closing: Closing::No,
+            socket,
+            untaken: None,
+            stalled: 0,
         }
     }
 
@@ -312,8 +414,100 @@ impl Watch {
         std::mem::replace(&mut self.writes, writes) != writes
     }
 
+    /// How many responses have been given up on, because the client took
+    /// nothing of them, since this was last asked.
+    pub fn stalled(&mut self) -> u64 {
+        std::mem::take(&mut self.stalled)
+    }
+
+    /// Section 4.6 (issue 1555): give up on the responses whose client has
+    /// taken nothing for their time. Returns when the next is due, or
+    /// nothing where no client is waited for, and an error when it is the
+    /// connection that has to go.
+    fn give_up(&mut self, now: Instant) -> Result<Option<Instant>, ()> {
+        let blocked = self.activity.mark.blocked();
+
+        // While the connection itself is blocked the client is taking
+        // something as long as what it has left to take changes.
+
+        if blocked {
+            let untaken = Some((self.activity.mark.writes(), reading::untaken(self.socket)));
+
+            if std::mem::replace(&mut self.untaken, untaken) != untaken {
+                self.taken_at = now;
+            }
+        } else {
+            self.untaken = None;
+        }
+
+        if !self.activity.in_use() {
+            return Ok(None);
+        }
+
+        if !self.activity.mark.is_http2() {
+            if !blocked {
+                return Ok(None);
+            }
+
+            let patience = self.activity.patience.load(Ordering::Relaxed);
+            let end = self.taken_at + Duration::from_nanos(patience);
+
+            if end > now {
+                return Ok(Some(end));
+            }
+
+            self.stalled += 1;
+            return Err(());
+        }
+
+        // Over HTTP/2 a client can hold back one response and take others,
+        // so each has its own time, and goes alone.
+
+        let streams: Vec<_> = {
+            let streams = self.activity.streams.lock().expect("streams poisoned");
+            streams.iter().filter_map(Weak::upgrade).collect()
+        };
+
+        let mut next: Option<Instant> = None;
+
+        for stream in streams {
+            let sending = stream.sending();
+
+            let Some(mut since) = sending.waits_since() else {
+                continue;
+            };
+
+            if blocked {
+                since = since.max(self.taken_at);
+            }
+
+            let end = since + sending.patience;
+
+            if end > now {
+                next = Some(next.map_or(end, |next| next.min(end)));
+            } else {
+                stream.give_up();
+                self.stalled += 1;
+            }
+        }
+
+        Ok(next)
+    }
+
     /// What is due at `now`.
     pub fn due(&mut self, now: Instant) -> Due {
+        let Ok(given_up_at) = self.give_up(now) else {
+            return Due::Cut;
+        };
+
+        match self.due_of_the_connection(now) {
+            Due::At(next) => Due::At(given_up_at.map_or(next, |at| at.min(next))),
+            due => due,
+        }
+    }
+
+    /// What is due at `now` of the connection as a whole.
+    fn due_of_the_connection(&mut self, now: Instant) -> Due {
         // A connection that is closing has as long as its requests take,
         // and as long as the client goes on taking what it was sent. The
         // first look only takes note of what was written by then, the
@@ -370,55 +564,143 @@ impl Watch {
 
 /// A response body whose request is in progress until the body has been
 /// sent or dropped.
-pub struct Tracked<B> {
-    body: B,
-    busy: Busy,
-    /// Over HTTP/2 what is taken from the body can wait for the client to
-    /// have room for it, after the body itself has ended.
-    waits: bool,
+pub struct Tracked(Kept);
+
+enum Kept {
+    /// Over HTTP/1.x the connection goes with the response when that is
+    /// given up on.
+    Own { body: ResponseBody, _busy: Busy },
+    /// Over HTTP/2 the response can be given up on alone. What is taken
+    /// from the body can wait for the client to have room for it, also
+    /// after the body itself has ended.
+    Shared(Arc<Held>),
 }
 
-impl<B> Tracked<B> {
-    /// `body`, the response to the request `busy` stands for.
-    pub fn new(body: B, busy: Busy, http2: bool) -> Self {
-        Self {
-            body,
-            busy,
-            waits: http2,
+/// A response over HTTP/2, until it ends or is given up on.
+struct Held {
+    sending: Arc<Sending>,
+    body: Mutex<Option<(ResponseBody, Busy)>>,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.sending.fmt(formatter)
+    }
+}
+
+impl Stream for Held {
+    fn sending(&self) -> &Sending {
+        &self.sending
+    }
+
+    fn give_up(&self) {
+        let body = self.body.lock().expect("response body poisoned").take();
+        self.sending.waits_since.store(IN_USE, Ordering::Relaxed);
+        drop(body);
+    }
+}
+
+impl Tracked {
+    /// `body`, the response to the request `busy` stands for, of which the
+    /// client may take nothing for as long as `patience`.
+    pub fn new(body: ResponseBody, busy: Busy, http2: bool, patience: Duration) -> Self {
+        let activity = Arc::clone(&busy.activity);
+
+        if !http2 {
+            activity.patience.store(nanos(patience), Ordering::Relaxed);
+            return Self(Kept::Own { body, _busy: busy });
+        }
+
+        let held = Arc::new(Held {
+            sending: Arc::new(Sending {
+                activity: Arc::clone(&activity),
+                patience,
+                waits_since: AtomicU64::new(IN_USE),
+            }),
+            body: Mutex::new(Some((body, busy))),
+        });
+
+        let stream: Weak<Held> = Arc::downgrade(&held);
+        activity
+            .streams
+            .lock()
+            .expect("streams poisoned")
+            .push(stream);
+        Self(Kept::Shared(held))
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Kept::Shared(held) = &self.0 {
+            let activity = &held.sending.activity;
+            let gone = Arc::as_ptr(held).cast::<()>();
+            let mut streams = activity.streams.lock().expect("streams poisoned");
+            streams.retain(|stream| stream.as_ptr().cast::<()>() != gone);
         }
     }
 }
 
-impl<B> Body for Tracked<B>
-where
-    B: Body<Data = Bytes> + Unpin,
-{
+impl Body for Tracked {
     type Data = Piece;
-    type Error = B::Error;
+    type Error = BoxError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let this = &mut *self;
-        let frame = ready!(Pin::new(&mut this.body).poll_frame(context));
+        let held = match &mut self.0 {
+            Kept::Own { body, .. } => {
+                let frame = ready!(Pin::new(body).poll_frame(context));
+                return Poll::Ready(frame.map(|frame| {
+                    frame.map(|frame| frame.map_data(|bytes| Piece { bytes, sent: None }))
+                }));
+            }
+            Kept::Shared(held) => held,
+        };
+
+        // Whoever asks for more has sent what it had.
+
+        held.sending.waits_since.store(IN_USE, Ordering::Relaxed);
+        let mut kept = held.body.lock().expect("response body poisoned");
+
+        let Some((body, _)) = kept.as_mut() else {
+            let error = BoxError::from("the client took nothing of the response");
+            return Poll::Ready(Some(Err(error)));
+        };
+
+        let frame = ready!(Pin::new(body).poll_frame(context));
 
         Poll::Ready(frame.map(|frame| {
             frame.map(|frame| {
-                frame.map_data(|bytes| Piece {
-                    bytes,
-                    _unsent: this.waits.then(|| Unsent::new(&this.busy.activity)),
+                frame.map_data(|bytes| {
+                    held.sending.waits();
+                    let sent = Some(Unsent::new(&held.sending));
+                    Piece { bytes, sent }
                 })
             })
         }))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        match &self.0 {
+            Kept::Own { body, .. } => body.is_end_stream(),
+            Kept::Shared(held) => {
+                let kept = held.body.lock().expect("response body poisoned");
+                kept.as_ref().is_some_and(|(body, _)| body.is_end_stream())
+            }
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        match &self.0 {
+            Kept::Own { body, .. } => body.size_hint(),
+            Kept::Shared(held) => {
+                let kept = held.body.lock().expect("response body poisoned");
+                kept.as_ref()
+                    .map_or_else(SizeHint::default, |(body, _)| body.size_hint())
+            }
+        }
     }
 }
 
@@ -427,7 +709,7 @@ where
 #[derive(Debug)]
 pub struct Piece {
     bytes: Bytes,
-    _unsent: Option<Unsent>,
+    sent: Option<Unsent>,
 }
 
 impl Buf for Piece {
@@ -441,9 +723,17 @@ impl Buf for Piece {
 
     fn advance(&mut self, count: usize) {
         self.bytes.advance(count);
+
+        if let Some(sent) = &self.sent {
+            sent.taken();
+        }
     }
 
     fn copy_to_bytes(&mut self, length: usize) -> Bytes {
+        if let Some(sent) = &self.sent {
+            sent.taken();
+        }
+
         self.bytes.copy_to_bytes(length)
     }
 }
@@ -460,9 +750,16 @@ mod tests {
     /// The times of a connection that was accepted now.
     fn watched() -> (Arc<Activity>, Watch, Instant) {
         let activity = Activity::new();
-        let watch = Watch::new(Arc::clone(&activity), IDLE, HEAD);
+        let watch = Watch::new(Arc::clone(&activity), IDLE, HEAD, -1);
         let epoch = activity.epoch;
         (activity, watch, epoch)
+    }
+
+    /// A body of one piece.
+    fn hello() -> ResponseBody {
+        Full::new(Bytes::from_static(b"hello"))
+            .map_err(|never| match never {})
+            .boxed_unsync()
     }
 
     #[test]
@@ -560,8 +857,7 @@ mod tests {
     async fn a_response_is_in_progress_until_its_body_is_dropped() {
         for http2 in [false, true] {
             let activity = Activity::new();
-            let body = Full::new(Bytes::from_static(b"hello"));
-            let mut body = Tracked::new(body, activity.begin(), http2);
+            let mut body = Tracked::new(hello(), activity.begin(), http2, PATIENCE);
             assert!(activity.unused_since().is_none());
 
             let mut piece = body.frame().await.unwrap().unwrap().into_data().unwrap();
@@ -573,5 +869,64 @@ mod tests {
             drop(piece);
             assert_eq!(activity.unsent.load(Ordering::Acquire), 0);
         }
+    }
+
+    /// Issue 1555: over HTTP/1.x the connection goes with the response.
+    #[test]
+    fn a_response_the_client_takes_nothing_of_is_given_up_on_after_its_patience() {
+        let (activity, mut watch, start) = watched();
+        let patience = Duration::from_secs(15);
+        let _body = Tracked::new(hello(), activity.begin(), false, patience);
+
+        // While it is the application that is waited for, for ever.
+
+        let first = start + IDLE * 10;
+        assert_eq!(watch.due(first), Due::At(first + IDLE));
+
+        // From when the client was first seen to hold it back, and again
+        // from when it took something.
+
+        activity.mark.blocked_at_write(true);
+        assert_eq!(watch.due(first), Due::At(first + patience));
+        activity.mark.wrote();
+        let second = first + Duration::from_secs(10);
+        assert_eq!(watch.due(second), Due::At(second + patience));
+        let end = second + patience;
+        assert_eq!(watch.due(end - Duration::from_secs(1)), Due::At(end));
+        assert_eq!(watch.stalled(), 0);
+        assert_eq!(watch.due(end), Due::Cut);
+        assert_eq!(watch.stalled(), 1);
+    }
+
+    /// Over HTTP/2 the other responses go on, and what made this one is
+    /// dropped though the client never asks for more of it.
+    #[tokio::test]
+    async fn one_response_over_http2_is_given_up_on_without_the_others() {
+        let (activity, mut watch, _) = watched();
+        activity.mark.speaks_http2();
+        let patience = Duration::from_secs(15);
+        let mut held = Tracked::new(hello(), activity.begin(), true, patience);
+        let other = Tracked::new(hello(), activity.begin(), true, patience);
+
+        let mut piece = held.frame().await.unwrap().unwrap().into_data().unwrap();
+        let handed = Instant::now();
+        assert!(matches!(watch.due(handed), Due::At(at) if at <= handed + patience));
+        assert_eq!(activity.requests.load(Ordering::Acquire), 2);
+
+        // A part of the piece was sent, so its time begins again.
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        piece.advance(2);
+        assert!(matches!(watch.due(handed + patience), Due::At(_)));
+        assert_eq!(watch.stalled(), 0);
+
+        watch.due(Instant::now() + patience);
+        assert_eq!(watch.stalled(), 1);
+        assert_eq!(activity.requests.load(Ordering::Acquire), 1);
+        assert!(held.frame().await.unwrap().is_err());
+
+        drop((held, other));
+        assert!(activity.streams.lock().unwrap().is_empty());
+        assert_eq!(activity.requests.load(Ordering::Acquire), 0);
     }
 }

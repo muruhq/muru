@@ -10,6 +10,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -322,7 +323,8 @@ pub struct Limits {
     /// How long a client may pause while sending a streamed body before the
     /// request is abandoned (408 if no response has started).
     pub body_idle_timeout: Duration,
-    /// How long a worker may pause mid-response before it is cut off.
+    /// How long a response may make no progress before it is cut off: its
+    /// worker sends nothing of it, or its client takes nothing.
     pub response_idle_timeout: Duration,
     /// Largest WebSocket message accepted from a client, else close 1009
     /// (websocket.max_message_size in section 4.18).
@@ -1787,8 +1789,10 @@ async fn accept(
                         accepted,
                         false,
                     ));
+                    let socket = stream.as_raw_fd();
                     serve(
-                        stream, peer, on, None, shared, tuning, token, guard, trusted, connection,
+                        stream, socket, peer, on, None, shared, tuning, token, guard, trusted,
+                        connection,
                     )
                     .await;
                 });
@@ -1830,8 +1834,10 @@ async fn accept(
                                 accepted,
                                 true,
                             ));
+                            let socket = stream.get_ref().0.as_raw_fd();
                             serve(
                                 stream,
+                                socket,
                                 peer,
                                 on,
                                 Some(info),
@@ -2021,6 +2027,7 @@ async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyh
             // be looked at without reading, so what was read to tell is
             // put back in front of the stream.
 
+            let socket = stream.as_raw_fd();
             let mut stream = Prefixed::new(stream);
 
             if !shared.pools.current().allows_h2c(&on.listener, &Peer::Unix) {
@@ -2040,6 +2047,7 @@ async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyh
             ));
             serve(
                 stream,
+                socket,
                 Peer::Unix,
                 on,
                 None,
@@ -2227,6 +2235,7 @@ async fn refuse_http2<S: AsyncWrite + Unpin>(mut stream: S) {
 #[allow(clippy::too_many_arguments)] // one call site per listener kind, each argument a distinct fact
 async fn serve<I>(
     io: I,
+    socket: std::os::fd::RawFd,
     peer: Peer,
     on: Arc<Local>,
     tls: Option<pb::TlsInfo>,
@@ -2268,7 +2277,7 @@ async fn serve<I>(
     let hears = Arc::clone(&activity);
     let mark = Arc::clone(activity.mark());
     let io = reading::Marked::new(io, Arc::clone(&mark));
-    let mut watch = activity::Watch::new(Arc::clone(&activity), keep_alive, head_timeout);
+    let mut watch = activity::Watch::new(Arc::clone(&activity), keep_alive, head_timeout, socket);
     let guard = Arc::new(guard);
     let place = Arc::clone(&guard);
     let service = service_fn(move |mut request: http::Request<Incoming>| {
@@ -3703,9 +3712,10 @@ async fn serve<I>(
         // request's own future would double what a request holds.
 
         let answer = async move {
-            answer
-                .await
-                .map(|response| response.map(|body| activity::Tracked::new(body, busy, http2)))
+            answer.await.map(|mut response| {
+                let patience = activity::Patience::take(&mut response);
+                response.map(|body| activity::Tracked::new(body, busy, http2, patience))
+            })
         };
         debug_assert!(size_of_val(&answer) < 256);
 
@@ -3776,8 +3786,10 @@ async fn serve<I>(
             },
             () = &mut timer => {
                 let now = Instant::now();
+                let due = watch.due(now);
+                guard.stalled(watch.stalled());
 
-                let next = match watch.due(now) {
+                let next = match due {
                     activity::Due::At(when) => when,
                     activity::Due::Close => {
                         if !evicted {

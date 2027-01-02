@@ -579,6 +579,7 @@ pub(crate) async fn handle(
     };
     let stream = futures::stream::unfold(state, next_frame);
     *response.body_mut() = UnsyncBoxBody::new(StreamBody::new(stream));
+    crate::activity::Patience::note(&mut response, limits.response_idle_timeout);
     response
 }
 

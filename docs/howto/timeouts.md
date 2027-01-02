@@ -9,7 +9,7 @@ it fires:
 | `queue` | 5s | from arrival to a worker thread picking the request up | 503 `queue_timeout` with `Retry-After: 1`, or `cold_start_timeout` when the group had no worker and none started; it is [shorter while the workers are behind](#when-the-workers-are-behind) |
 | `deadline` | 60s | from arrival to the response head | 504 `deadline`; the worker is told to abandon the request, and its place is free for another once it has |
 | `body_idle` | 60s | between two chunks of a streamed request body | 408 `client_timeout` if no response has started |
-| `response_idle` | 60s | between two chunks of a streamed response | the response is cut off and the connection closed |
+| `response_idle` | 60s | between two chunks of a streamed response, and while the client [takes nothing](#clients-that-stop-reading) of a response that is there for it | the response is cut off and the connection closed; over HTTP/2 only the response is, when it is the client that takes nothing |
 | `keep_alive` | 20s | an idle keep-alive connection waiting for its next request | the connection is closed (see the [connections guide](connections.md)) |
 | `keep_alive_proxy` | 75s | the same, for a trusted proxy's connection | the connection is closed |
 
@@ -399,6 +399,30 @@ configuration file writes it, `from`, and the `host` and `path` of a
 host's or a route's cap. The admin API gives the same lists: `caps` on
 `GetStatus`, and `caps_in_force` on `GetApp` and on the plan of
 `PlanDeploy`.
+
+## Clients that stop reading
+
+A response that is larger than the buffers between the application and the
+client keeps its place in the worker until the client has taken most of it.
+A client that stops reading would keep it for good, so `response_idle` bounds
+that too: when the client takes nothing for that long, while there is some of
+the response for it to take, the response is cut off and the place is free
+for another request. It can take up to the `keep_alive` timeout longer, 20
+seconds by default, before Muru notices.
+
+Any progress starts the time again. A client on a slow line gets all of its
+response, however long that takes, as long as it reads a couple of kilobytes
+a second. An event stream with nothing to send is not cut for its client's
+sake, though `response_idle` still bounds how long the application may be
+silent.
+
+A download or a video player that is paused for longer than the timeout is
+cut off as well, and has to ask for the rest. Where that matters, give those
+paths a longer `response_idle_timeout` with a
+[requests rule](request-settings.md).
+
+The metric `muru_responses_stalled_total` counts the responses that were cut
+off so, by listener.
 
 ## Past the deadline
 
