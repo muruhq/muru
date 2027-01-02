@@ -559,7 +559,7 @@ level = 'default'                          # fast, default or best
 
 - A request writes when it ended and sets no timer. Each connection has one timer, which looks at what was written when it fires and is set for when the connection can next be due.
 
-- The same timer gives up on a response of which the client takes nothing (section 4.6, ADR 0162). Where the connection's socket is full, the client is taking something as long as the edge's writes, or the bytes the system still holds for it, change between two looks.
+- The same timer gives up on a response of which the client takes nothing (section 4.6, ADR 0162). Where the connection's socket is full, the client is taking something as long as the edge's writes, or the bytes the system still holds for it, change between two looks. The end of a response that the edge still holds after its request is over has the same time, also on a connection that was told to close, so that the client loses none of it while it goes on taking it (issue 1560).
 
 - HTTP/2 has no timeout of its own. Nobody has asked for the two protocols to differ, and a setting for it can be added without changing anything.
 

@@ -414,6 +414,14 @@ impl Watch {
         std::mem::replace(&mut self.writes, writes) != writes
     }
 
+    /// Whether the client still has the end of a response to take and has
+    /// taken some within the time a response has for it, whatever the edge
+    /// itself could write since (issue 1560).
+    fn taking(&self, now: Instant) -> bool {
+        let patience = self.activity.patience.load(Ordering::Relaxed);
+        self.untaken.is_some() && self.taken_at + Duration::from_nanos(patience) > now
+    }
+
     /// How many responses have been given up on, because the client took
     /// nothing of them, since this was last asked.
     pub fn stalled(&mut self) -> u64 {
@@ -516,7 +524,7 @@ impl Watch {
         if matches!(self.closing, Closing::Told | Closing::Waiting) {
             let first = std::mem::replace(&mut self.closing, Closing::Waiting) == Closing::Told;
 
-            return if self.wrote() || first || self.activity.in_use() {
+            return if self.wrote() || first || self.activity.in_use() || self.taking(now) {
                 Due::At(now + CLOSING)
             } else {
                 Due::Cut
@@ -552,9 +560,10 @@ impl Watch {
         }
 
         // The end of a response can still be on its way to a client that
-        // reads it slowly, which is given more time while it does read.
+        // reads it slowly, which has the time for it that it had for the
+        // rest of the response.
 
-        if self.activity.mark.blocked() && self.wrote() {
+        if self.taking(now) {
             return Due::At(next);
         }
 
@@ -850,7 +859,54 @@ mod tests {
         activity.mark.wrote();
         activity.mark.blocked_at_write(true);
         assert_eq!(watch.due(end), Due::At(end + IDLE));
-        assert_eq!(watch.due(end), Due::Close);
+        assert_eq!(watch.due(end + PATIENCE), Due::Close);
+    }
+
+    /// Issue 1560: a full socket is not written to again until a good part of
+    /// it is free, and the client can take long over that.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_the_client_takes_from_a_full_socket_gives_it_more_time() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut edge, _) = listener.accept().await.unwrap();
+
+        // Filled until nothing more is taken for a while.
+
+        let full = Duration::from_millis(200);
+        let piece = vec![0; 1 << 20];
+
+        while tokio::time::timeout(full, edge.write_all(&piece))
+            .await
+            .is_ok()
+        {}
+
+        let activity = Activity::new();
+        let socket = std::os::fd::AsRawFd::as_raw_fd(&edge);
+        let mut watch = Watch::new(Arc::clone(&activity), IDLE, HEAD, socket);
+        activity.mark.blocked_at_write(true);
+
+        let first = activity.epoch + IDLE;
+        assert_eq!(watch.due(first), Due::At(first + IDLE));
+
+        // It reads some of it, and the edge writes nothing.
+
+        let mut taken = vec![0; 1 << 20];
+        client.read_exact(&mut taken).await.unwrap();
+        tokio::time::sleep(full).await;
+        let second = first + PATIENCE - Duration::from_secs(1);
+        assert_eq!(watch.due(second), Due::At(second + IDLE));
+
+        // The same once the connection was told to close.
+
+        watch.close(second);
+        let third = second + PATIENCE - Duration::from_secs(1);
+        watch.due(third - CLOSING);
+        assert_eq!(watch.due(third), Due::At(third + CLOSING));
+        assert_eq!(watch.due(third + CLOSING), Due::Cut);
     }
 
     #[tokio::test]
