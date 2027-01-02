@@ -773,6 +773,13 @@ What the measurement shows:
   connection from the client and one for the link to the worker, and
   one in the worker.
 
+- **A WebSocket costs about the same.** One that is open and quiet takes
+  about 37 KB in the edge and 30 KB in its worker, measured apart from the
+  table with 2,000 of them on one worker process. One that has carried large
+  messages, either way, keeps buffers of about their size in the edge until
+  it closes. Those from the client are bounded by
+  [`websocket_max_message_size`](../howto/asgi.md#websockets).
+
 - **The event loops were never the limit.** At 40,000 streams, 10,000 on each
   worker, p99 of how late events arrived was about 1.6 ms. With an event every
   10 seconds instead of every second, the same 40,000 streams used under a

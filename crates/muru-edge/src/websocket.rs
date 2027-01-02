@@ -33,6 +33,13 @@ use crate::access::WebSocket;
 use crate::activity::Upgraded;
 use crate::link::{Reader, Return, Writer};
 
+/// What the WebSocket library reads from the client at a time, in a buffer
+/// it has for as long as the WebSocket is open (issue 1553). Its default,
+/// 128 KB, was most of what a quiet WebSocket cost the edge. With 16 KB a
+/// message takes no more CPU than with that, small or large; with 4 KB one
+/// of 64 KB takes up to a fifth more, and one of 1 MB over half more.
+const READ_BUFFER: usize = 16 * 1024;
+
 /// A request that asks to become a WebSocket.
 pub(crate) struct Upgrade {
     /// The client's Sec-WebSocket-Key, for HTTP/1.1; HTTP/2 has none.
@@ -252,6 +259,7 @@ pub(crate) async fn relay(relay: Relay) {
     };
 
     let config = WebSocketConfig::default()
+        .read_buffer_size(READ_BUFFER)
         .max_message_size(Some(limits.websocket_max_message_size))
         .max_frame_size(Some(limits.websocket_max_message_size));
     let mut socket = WebSocketStream::from_raw_socket(
@@ -609,7 +617,10 @@ async fn drain<S>(stream: &mut Watched<S>, wait: Duration)
 where
     S: AsyncRead + Unpin,
 {
-    let mut scratch = [0u8; 16 * 1024];
+    // On the heap, since an array here would be part of the relay's task for
+    // as long as the WebSocket is open (issue 1553).
+
+    let mut scratch = vec![0u8; 16 * 1024];
     let deadline = tokio::time::Instant::now() + wait;
 
     while !stream.frames.closed {
